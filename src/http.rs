@@ -3741,6 +3741,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (mut received, mut emptied, mut body_from, wrote) = (0usize, 0usize, None, Cell::new(0));
         let (mut drained, mut opening, mut parts, mut headed_at, mut invalid, mut parsed) = (0, None, Vec::new(), None, None, None);
         let (mut whole, mut lost, mut owed, mut client_failed, mut unread_file) = (false, None, (0, 0), None, None);
+        let mut said = (0, 0);
+        let tell = |text: &[u8]| log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while {READING_HEAD}", crate::vars::as_text(text)), &url());
+        let catches = |text: &[u8]| level.fastcgi_catch_stderr.iter().any(|c| text.windows(crate::vars::raw(c).len()).any(|w| w == &*crate::vars::raw(c)));
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
         borrow_timer(&mut s.timer);
@@ -3766,6 +3769,28 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 };
                 loop {
                     while !over {
+                        let opened = if owed != (0, 0) || said != (0, 0) || crate::fastcgi::next(&buf).is_err() || matches!(crate::fastcgi::head(&out), Ok(Some(_))) { None } else { crate::fastcgi::sizes(&buf, crate::fastcgi::STDERR) };
+                        if let Some(sizes) = opened {
+                            said = sizes;
+                            drained += 8;
+                            buf.drain(..8);
+                        }
+                        if opened.is_some() || said != (0, 0) {
+                            let end = said.0.min(buf.len());
+                            if end > 0 || opened.is_some() && said.0 > 0 {
+                                let text = crate::fastcgi::said(&buf[..end]);
+                                tell(text);
+                                caught = catches(text);
+                                if caught { return Ok::<bool, std::io::Error>(false) }
+                                if end == buf.len() && opening.is_none() { emptied = received; }
+                            }
+                            let next = end + said.1.min(buf.len() - end);
+                            said = (said.0 - end, said.1 + end - next);
+                            drained += next;
+                            buf.drain(..next);
+                            if said != (0, 0) { break }
+                            continue
+                        }
                         let (from, record) = if owed != (0, 0) { (0, None) } else {
                             let record = match crate::fastcgi::next(&buf) { Ok(record) => record, Err(why) => { invalid = Some(why); break } };
                             match crate::fastcgi::stdout(&buf) {
@@ -3793,15 +3818,17 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                             continue
                         };
                         drained += total;
-                        if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", crate::vars::as_text(&buf[content.clone()]).trim_end()), &url()); }
-                        caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(crate::vars::raw(c).len()).any(|w| w == &*crate::vars::raw(c)));
-                        if caught { return Ok::<bool, std::io::Error>(false) }
+                        if kind == crate::fastcgi::STDERR {
+                            let text = crate::fastcgi::said(&buf[content]);
+                            tell(text);
+                            caught = catches(text);
+                        }
+                        if caught { return Ok(false) }
                         buf.drain(..total);
                         over = kind == crate::fastcgi::END_REQUEST;
                     }
                     let waits = |out: &[u8]| !level.fastcgi_keep_conn && matches!(crate::fastcgi::head(out), Ok(Some(h)) if !unbuffered(&h.0));
                     if over && !(sending && waits(&out)) { headed = false; return Ok(true) }
-                    if out.is_empty() && buf.is_empty() && owed == (0, 0) { emptied = received; }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
                     if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }

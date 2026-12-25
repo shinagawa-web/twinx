@@ -66,9 +66,16 @@ pub(crate) fn whole(buf: &[u8]) -> Option<Record> {
 
 pub type Sizes = (usize, usize);
 
-pub fn stdout(buf: &[u8]) -> Option<Sizes> {
-    let [_, STDOUT, _, _, high, low, pad, _, ..] = *buf else { return None };
-    Some((usize::from(u16::from_be_bytes([high, low])), usize::from(pad)))
+pub fn stdout(buf: &[u8]) -> Option<Sizes> { sizes(buf, STDOUT) }
+
+pub fn sizes(buf: &[u8], wanted: u8) -> Option<Sizes> {
+    let [_, kind, _, _, high, low, pad, _, ..] = *buf else { return None };
+    (kind == wanted).then_some((usize::from(u16::from_be_bytes([high, low])), usize::from(pad)))
+}
+
+pub fn said(content: &[u8]) -> &[u8] {
+    let last = content.iter().rposition(|c| !b"\n\r. ".contains(c)).unwrap_or(0);
+    &content[..content.len().min(last + 1)]
 }
 
 pub type Head = (Lines, usize, u16);
