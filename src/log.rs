@@ -193,8 +193,14 @@ impl AccessLog {
     }
 }
 
-fn open(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+pub fn creating() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    std::os::unix::fs::OpenOptionsExt::mode(options.create(true), 0o644);
+    options
+}
+
+pub fn open(path: &Path) -> std::io::Result<File> {
+    creating().append(true).open(path)
 }
 
 #[derive(Debug)]

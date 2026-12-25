@@ -393,7 +393,7 @@ fn run(a: &Args) -> Result<(), String> {
     if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
     log::keep_pid();
     let pid = config.pid.clone();
-    std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
+    log::creating().write(true).truncate(true).open(&pid).and_then(|mut f| f.write_all(format!("{}\n", std::process::id()).as_bytes())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
@@ -718,7 +718,7 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
     log(&config.notice_logs, "notice", "reopening logs");
     crate::log::flush_all();
     for (path, file) in &config.logs {
-        let new = match OpenOptions::new().create(true).append(true).open(path) {
+        let new = match crate::log::open(path) {
             Ok(new) => new,
             Err(e) => { log(&config.emerg_logs, "emerg", &spool::failed("open()", path, &e)); continue }
         };
@@ -886,7 +886,7 @@ fn test(a: &Args) -> i32 {
     let file = a.prefix.join(&a.conf);
     let checked = load_read(a).and_then(|(config, read)| {
         if !a.quiet { to_stderr(&format!("twinx: the configuration file {} syntax is ok\n", file.display())) }
-        OpenOptions::new().create(true).write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
+        log::creating().write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
         open_files(&config, true);
         Ok(read)
     });
@@ -974,7 +974,7 @@ fn emerg(msg: &str, log: Option<&Path>) {
 fn report(level: &str, msg: &str, log: Option<&Path>) {
     let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
-    let file = log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    let file = log.and_then(|p| log::open(p).ok());
     let _ = file.map(|mut f| f.write_all(line.as_bytes()));
     to_stderr(&format!("twinx: [{level}] {msg}\n"));
 }
