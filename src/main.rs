@@ -534,7 +534,12 @@ fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[Soc
 fn daemon() -> Result<(), String> {
     let failed = |call: &str| format!("{call} failed ({})", std::io::Error::last_os_error());
     match unsafe { libc::fork() } { -1 => return Err(failed("fork()")), 0 => {} _ => std::process::exit(0) }
-    if unsafe { libc::setsid() } == -1 { return Err(failed("setsid()")) }
+    let session = unsafe {
+        let session = libc::setsid();
+        if session != -1 { libc::umask(0); }
+        session
+    };
+    if session == -1 { return Err(failed("setsid()")) }
     let null = OpenOptions::new().read(true).write(true).open("/dev/null").map_err(|e| format!("open(\"/dev/null\") failed ({e})"))?;
     for (fd, name) in [(0, "STDIN"), (1, "STDOUT")] {
         if unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) } == -1 { return Err(failed(&format!("dup2({name})"))) }
