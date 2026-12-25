@@ -3161,9 +3161,14 @@ fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) 
     if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
 }
 
+fn fastcgi_length(headers: &crate::vars::Lines) -> Option<usize> {
+    headers.iter().rev().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse().ok())
+}
+
 fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
-    let (cached, file) = from_cache(&mut e);
-    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
+    let told = [204, 304].contains(&e.status).then(|| fastcgi_length(&e.upstream));
+    let (cached, file) = if told.is_some() { (None, None) } else { from_cache(&mut e) };
+    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: String, statuses: String, last: usize, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -3513,7 +3518,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     if let Some(to) = accel("x-accel-redirect") {
         return accel_redirect(seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, fastcgi: true, ..Response::default() }), to);
     }
-    let length = headers.iter().rev().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse::<usize>().ok());
+    let length = fastcgi_length(&headers);
+    let told = [204, 304].contains(&status).then_some(length);
+    let length = if told.is_some() { Some(0) } else { length };
     if let Some((conn, held, addr, (before, after), whole)) = streamed {
         let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new(after)), before, start: seen.start };
         if let Some(why) = invalid.filter(|_| r.method != "HEAD" && (level.fastcgi_keep_conn || !buffered)) {
@@ -3536,7 +3543,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => store.map(Box::new),
         };
         let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store, raw: Some(raw) };
-        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, fastcgi: true, ..Response::default() });
+        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let mut body = out.split_off(at);
     recycle(out);
@@ -3559,7 +3566,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => if let Some(store) = store { store.put_body(&body); },
         }
     }
-    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, body, cut, fastcgi: true, ..Response::default() });
+    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, body, cut, told, fastcgi: true, ..Response::default() });
     if resp.cut.is_none() && resp.body.len() > level.fastcgi_buffers.0 * level.fastcgi_buffers.1 { hold(&mut resp, (level, r), (&url(), length)); }
     resp
 }
