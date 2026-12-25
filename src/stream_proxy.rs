@@ -1460,7 +1460,10 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let (mut requests, mut responses) = (1usize, 0usize);
     let mut failed = false;
     d.inbox.hold(None);
-    if d.pass(&up, &d.first, server.buffer).await { t.upstream_sent.set(d.first.len() as u64) }
+    let mut first = if server.proxy_protocol { crate::proxy_protocol::header(session.remote, session.local) } else { Vec::new() };
+    let buffer = server.buffer + first.len();
+    first.extend_from_slice(&d.first);
+    if d.pass(&up, &first, buffer).await { t.upstream_sent.set(first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
     let mut download = Pace::new(rate(&server.download_rate));
