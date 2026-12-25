@@ -959,7 +959,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 }
                 let owner = if chosen.tls.is_some() { &chosen } else { on.default() };
                 if let Some(tls) = owner.tls.as_ref() {
-                    let verify = crate::tls::client_verify(&stream, tls, (&chosen.error_log, session.number)).await;
+                    let verify = crate::tls::client_verify(&stream, tls, owner.resolver.as_ref().map(|r| (r, owner.resolver_timeout)), (&chosen.error_log, session.number)).await;
                     let cert = match &stream { crate::stream::Stream::Server(s, _) => s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.clone().into_owned()), _ => None };
                     let ssl = crate::tls::Session { verify, subject: cert.as_deref().and_then(crate::tls::subject), cert, ..crate::tls::Session::default() };
                     *session.ssl_client.borrow_mut() = Some(ssl.clone());
