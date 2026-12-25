@@ -484,7 +484,7 @@ pub struct StreamLogs {
     pub access: Vec<super::log::AccessPlain<Vec<crate::piece::Piece>>>,
 }
 
-fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host, ocsp_addrs: &mut Vec<std::net::SocketAddr>) -> Option<(ssl::Conflict, String)> {
+fn stream_tls_conflict(tls: &StreamTls, host: &dyn Host, ocsp_addrs: &mut Vec<core::net::SocketAddr>) -> Option<(ssl::Conflict, String)> {
     if let Some(e) = ssl::verify_client_missing_ca(tls.verify, tls.client_certificate.is_some(), tls.trusted_certificate.is_some()) { return Some((ssl::Conflict::Verify, e.into())) }
     if tls.ocsp.is_some() && tls.verify == 3 { return Some((ssl::Conflict::Ocsp, "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into())) }
     if tls.ocsp.is_some() {
