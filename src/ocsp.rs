@@ -1,8 +1,8 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x509_parser::prelude::*;
 
 pub use crate::conf::Ocsp;
@@ -101,7 +101,7 @@ fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Opti
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
     if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
     let url = ocsp.responder.clone().filter(|u| !u.is_empty()).or_else(|| responder(cert))?;
-    let (status, next) = verify(&fetch(&url, &request(&id))?, &id, issuer, now, true)?;
+    let (status, next) = verify(&fetch(&url, &request(&id), TIMEOUT)?, &id, issuer, now, true)?;
     if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
     Some(status)
 }
@@ -124,7 +124,7 @@ pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::p
 }
 
 pub fn staple(url: &str, (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {
-    let body = fetch(url, request)?;
+    let body = fetch(url, request, TIMEOUT)?;
     let (status, next) = verify(&body, id, &X509Certificate::from_der(issuer).ok()?.1, now, check)?;
     (status == Status::Good).then_some((body, next))
 }
@@ -170,16 +170,40 @@ fn split(url: &str) -> Option<(&str, &str)> {
     Some(rest.split_at(rest.find('/').unwrap_or(rest.len())))
 }
 
-fn fetch(url: &str, request: &[u8]) -> Option<Vec<u8>> {
+fn left(end: Instant) -> Option<Duration> {
+    end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+}
+
+fn fetch(url: &str, request: &[u8], time: Duration) -> Option<Vec<u8>> {
+    let end = Instant::now() + time;
     let (host, path) = split(url)?;
     let addr = host.parse::<SocketAddr>().ok().or_else(|| host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, 80)))?;
     let slash = if path.ends_with('/') { "" } else { "/" };
-    let mut s = TcpStream::connect_timeout(&addr, TIMEOUT).ok()?;
-    s.set_read_timeout(Some(TIMEOUT)).ok()?;
-    s.write_all(format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {host}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request))).as_bytes()).ok()?;
-    let mut answer = Vec::with_capacity(ANSWER);
-    (&s).take(ANSWER as u64).read_to_end(&mut answer).ok()?;
-    if answer.len() == ANSWER { s.peek(&mut [0]).ok()?; }
+    let mut s = TcpStream::connect_timeout(&addr, time).ok()?;
+    let request = format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {host}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request)));
+    let mut unsent = request.as_bytes();
+    while !unsent.is_empty() {
+        s.set_write_timeout(Some(left(end)?)).ok()?;
+        match s.write(unsent) {
+            Ok(0) => return None,
+            Ok(n) => unsent = &unsent[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    let mut answer = vec![0; ANSWER];
+    let mut len = 0;
+    loop {
+        s.set_read_timeout(Some(left(end)?)).ok()?;
+        let read = if len == ANSWER { s.peek(&mut [0]).map(|_| 0) } else { s.read(&mut answer[len..]) };
+        match read {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    answer.truncate(len);
     let mut lines = Vec::new();
     let mut at = 0;
     while let Some(n) = answer[at..].iter().position(|b| *b == b'\n') {
@@ -249,7 +273,7 @@ mod tests {
         let id = cert_id(&certs[0], &certs[1]);
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
         assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());
-        assert!(fetch("https://127.0.0.1/", b"").is_none());
+        assert!(fetch("https://127.0.0.1/", b"", TIMEOUT).is_none());
         assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
         assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
         assert_eq!(split("https://127.0.0.1/"), None);
@@ -276,5 +300,60 @@ mod tests {
         assert_eq!(declined("http://[x]/"), "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate");
         assert_eq!(stapled(&ders, &[], Some("HTTP://127.0.0.1:2"), &os).unwrap().unwrap().0, "HTTP://127.0.0.1:2");
         assert!(staple("http://127.0.0.1:1", (&request(&id), &id, &ders[1]), true, 0).is_none());
+    }
+
+    fn responder_at(serve: impl FnOnce(TcpStream) + Send + 'static) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        (url, std::thread::spawn(move || serve(listener.accept().unwrap().0)))
+    }
+
+    #[test]
+    fn a_request_ends_after_its_time_although_bytes_keep_coming() {
+        let (url, served) = responder_at(|mut s| {
+            for _ in 0..60 {
+                if s.write_all(b"H").is_err() { break }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let start = Instant::now();
+        assert!(fetch(&url, b"request", Duration::from_millis(500)).is_none());
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(2), "{took:?}");
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_ends_after_its_time_when_the_responder_does_not_read() {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (url, served) = responder_at(move |s| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            drop(s);
+        });
+        let start = Instant::now();
+        assert!(fetch(&(url + &"a".repeat(16 << 20)), b"request", Duration::from_millis(500)).is_none());
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        drop(done);
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn takes_an_answer_in_pieces_within_the_time() {
+        let (url, served) = responder_at(|mut s| {
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                let mut b = [0; 512];
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0);
+                asked.extend_from_slice(&b[..n]);
+            }
+            for piece in [&b"HTTP/1.0 200 OK\r\nContent-"[..], b"Type: application/ocsp-response\r\n\r\nan", b"sw", b"er"] {
+                s.write_all(piece).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        assert_eq!(fetch(&url, b"request", Duration::from_secs(10)).as_deref(), Some(&b"answer"[..]));
+        served.join().unwrap();
     }
 }
