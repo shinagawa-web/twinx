@@ -2719,7 +2719,7 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
     load(done, at, resp);
     let body = match subbing { Some(m) => { sub_clears(at, resp); substituted(at, done, resp, &m) }, None => resp.bytes().to_vec() };
     if !nested { flow.borrow_mut().push(Passing::Out(body.len())); }
-    match if nested { Box::pin(ssi_body(server, at, done, body, vars, flow)).await } else { Ok(body) } {
+    match if nested { Box::pin(ssi_answered(server, (at, done), resp, body, vars, flow)).await } else { Ok(body) } {
         Ok(body) if in_memory && body.len() > limit => (Err(Some(TOO_BIG.to_string())), failed, limit),
         got => (got, failed, limit),
     }
@@ -2758,7 +2758,8 @@ async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Resp
         (resp.body, resp.cached) = (resp.bytes()[..memory].to_vec(), None);
         resp.cut = Some(Box::new(Cut { length: None, malformed: false, failed: None }));
     }
-    match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default(), flow).await {
+    let body = resp.bytes().to_vec();
+    match ssi_answered(server, (level, r), resp, body, &RefCell::default(), flow).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
         Err(why) => {
             if let Some(why) = why { log_at(level, r, "error", &format!("{why} while sending to client"), ""); }
@@ -2771,7 +2772,14 @@ type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Ve
 
 struct Include<'a, 's> { body: Included<'a>, set: Option<String>, wait: bool, steps: Flow<'s> }
 
-async fn ssi_body<'a>(server: &'a Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
+async fn ssi_answered<'a>(server: &'a Server, at: (&Level, &Request), resp: &mut Response, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
+    let lent = lend(resp);
+    let got = ssi_body(server, at, &lent.0, body, vars, flow).await;
+    give_back(resp, lent);
+    got
+}
+
+async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: &Sent, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
     let (mut out, mut pending, mut passed) = (Vec::new(), Vec::new(), 0);
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
@@ -2784,7 +2792,7 @@ async fn ssi_body<'a>(server: &'a Server, level: &Level, r: &Request, body: Vec<
             crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
-                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, r, vars, n, &timefmt))?;
+                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &timefmt))?;
                 if matched { vars.borrow_mut().extend(captures) }
                 Ok(matched)
             }),
@@ -2803,10 +2811,10 @@ async fn ssi_body<'a>(server: &'a Server, level: &Level, r: &Request, body: Vec<
                 _ => Err(()),
             },
             crate::ssi::Piece::Command(name, params) if in_block => match name.as_str() {
-                "echo" | "set" => ssi_command(server, (level, r), (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
+                "echo" | "set" => ssi_command(server, (level, r, sent), (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
                 _ => Err(()),
             },
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r), (&name, &params), (vars, &timefmt, &blocks), &mut out) {
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &timefmt, &blocks), &mut out) {
                 Ok(Some(Include { body, set: None, wait: false, steps })) => {
                     flow.borrow_mut().extend([Passing::Out(out.len() - passed), Passing::Sub(steps)]);
                     passed = out.len();
@@ -2866,30 +2874,30 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
     Ok(last)
 }
 
-fn ssi_variable(server: &Server, r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
+fn ssi_variable(server: &Server, (r, sent): (&Request, &Sent), vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
     let name = &*twinx_engine::template::lowered(name);
     vars.borrow().get(name).cloned().or_else(|| match name {
         "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", timefmt),
-        _ => crate::vars::Var::named_in(&server.tables.names, name)?.value(r, &Sent::default(), &crate::vars::Now::default()),
+        _ => crate::vars::Var::named_in(&server.tables.names, name)?.value(r, sent, &crate::vars::Now::default()),
     })
 }
 
-fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r): (&Level, &'a Request), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, ()> {
+fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
     match name {
         "echo" => {
-            let value = ssi_variable(server, r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
+            let value = ssi_variable(server, (r, sent), vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
             out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
         }
         "set" => {
-            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, r, vars, n, timefmt))?;
+            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, (r, sent), vars, n, timefmt))?;
             vars.borrow_mut().insert(param("var").ok_or(())?.to_ascii_lowercase(), value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
-            let mut target = crate::vars::text(&crate::ssi::evaluate(given, |n| ssi_variable(server, r, vars, n, timefmt))?);
+            let mut target = crate::vars::text(&crate::ssi::evaluate(given, |n| ssi_variable(server, (r, sent), vars, n, timefmt))?);
             if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
@@ -3291,7 +3299,7 @@ pub(crate) fn passed_level(level: &Level) -> Option<Level> {
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: level.grpc_hide_header.clone(), proxy_pass_header: level.grpc_pass_header.clone(), proxy_intercept_errors: level.grpc_intercept_errors,
         proxy_ignore_headers: level.grpc_ignore_headers.clone(), proxy_bind: level.grpc_bind.clone(), proxy_socket_keepalive: level.grpc_socket_keepalive,
-        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None, proxy_limit_rate: Default::default(),
+        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None, proxy_limit_rate: Default::default(), proxy_force_ranges: false,
         passed: None, ..level.clone()
     })
 }
@@ -6240,7 +6248,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.client().filter(|_| handshake)) {
-            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
+            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.passwords()), level.proxy_ssl.certificate_cache.as_deref()) {
                 Ok(tls) => Some(tls),
                 Err(e) => { error_log(level, r, &e); return special(500) }
             },

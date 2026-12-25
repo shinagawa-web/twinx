@@ -12,6 +12,8 @@ const P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
+const SCRYPT_MAX_MEM: u64 = 32 * 1024 * 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Public<'a> {
     Rsa(&'a [u8], &'a [u8]),
@@ -78,12 +80,21 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
 pub fn illegal_scrypt(der: &[u8]) -> Option<&'static str> {
     let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der).ok()?;
     let scrypt = info.encryption_algorithm.pbes2()?.kdf.scrypt()?;
-    if scrypt.cost_parameter > 1 && scrypt.cost_parameter.is_power_of_two() && scrypt.block_size > 0 && scrypt.parallelization > 0 { return None }
-    Some(if since("1.25") {
-        "error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AB:digital envelope routines::illegal scrypt parameters"
-    } else {
-        "error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:digital envelope routines:EVP_PBE_CipherInit:keygen failure error:23077073:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 algor cipherinit error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"
+    let (n, r, p) = (scrypt.cost_parameter, u64::from(scrypt.block_size), u64::from(scrypt.parallelization));
+    let odd = n < 2 || !n.is_power_of_two() || r == 0 || p == 0;
+    if !odd && scrypt_memory(n, r, p).is_some_and(|bytes| bytes <= SCRYPT_MAX_MEM) { return None }
+    Some(match (since("1.25"), odd) {
+        (true, true) => "error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AB:digital envelope routines::illegal scrypt parameters",
+        (true, false) => "error:030000AC:digital envelope routines::memory limit exceeded error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AC:digital envelope routines::memory limit exceeded error:030000AB:digital envelope routines::illegal scrypt parameters",
+        (false, true) => "error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:digital envelope routines:EVP_PBE_CipherInit:keygen failure error:23077073:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 algor cipherinit error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib",
+        (false, false) => "error:060B50AC:digital envelope routines:EVP_PBE_scrypt:memory limit exceeded error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:digital envelope routines:EVP_PBE_CipherInit:keygen failure error:23077073:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 algor cipherinit error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib",
     })
+}
+
+fn scrypt_memory(n: u64, r: u64, p: u64) -> Option<u64> {
+    if 16 * r < 64 && n >= 1 << (16 * r) { return None }
+    let blocks = p.checked_mul(128 * r)?;
+    n.checked_add(2)?.checked_mul(128 * r)?.checked_add(blocks)
 }
 
 fn unsupported_encryption() -> &'static str {
@@ -1169,15 +1180,96 @@ UL3Vsie7L1Fijb2ATIQ8EijTA5KSlOGLyP1iDUF/7I3No744U3sD9BPEcoKygNsg
 ";
 
     fn scrypt_key(n: u8, r: u8, p: u8) -> String {
-        let (_, mut der) = block(SCRYPT_SECRET.as_bytes(), |name| name == "ENCRYPTED PRIVATE KEY").unwrap();
-        let at = der.windows(9).position(|w| w == [2, 1, 16, 2, 1, 8, 2, 1, 1]).unwrap();
-        der[at..at + 9].copy_from_slice(&[2, 1, n, 2, 1, r, 2, 1, p]);
+        changed(SCRYPT_SECRET, &[2, 1, 16, 2, 1, 8, 2, 1, 1], &[2, 1, n, 2, 1, r, 2, 1, p])
+    }
+
+    fn changed(key: &str, from: &[u8], to: &[u8]) -> String {
+        let (_, mut der) = block(key.as_bytes(), |name| name == "ENCRYPTED PRIVATE KEY").unwrap();
+        let at = der.windows(from.len()).position(|w| w == from).unwrap();
+        der[at..at + from.len()].copy_from_slice(to);
         let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let body: String = der.chunks(3).flat_map(|c| {
             let bits = c.iter().chain([&0; 2]).take(3).fold(0, |v, &b| v << 8 | usize::from(b));
             (0..4).map(move |i| if i > c.len() { '=' } else { char::from(digits[bits >> (18 - 6 * i) & 63]) })
         }).collect();
         format!("-----BEGIN ENCRYPTED PRIVATE KEY-----\n{body}\n-----END ENCRYPTED PRIVATE KEY-----\n")
+    }
+
+    const SCRYPT_65536_3_1: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGUMFAGCSqGSIb3DQEFDTBDMCIGCSsGAQQB2kcECzAVBAh85waf0/rrvwIDAQAA
+AgEDAgEBMB0GCWCGSAFlAwQBKgQQL5kcBtFMNuMbR2H1KiFarwRAjYHJ/mwe98JW
+hQtpjY1LsIiIC6q8o54FTLtxqObGXi6qZqc5GpNOq3OqTlfhyj1kZyNGoiB4RWsK
+iOpF7jy/wA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const SCRYPT_32768_7_1: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGUMFAGCSqGSIb3DQEFDTBDMCIGCSsGAQQB2kcECzAVBAhfn2kU5kiIIQIDAIAA
+AgEHAgEBMB0GCWCGSAFlAwQBKgQQ6c6OVgB4Q8sMnK0uY+ZfTARAsdgKIyRi6NJK
+rUyy5vaIvG4vzMVibuHZ5vMROkJ+lsZdeTHttru58JQzMnjQgSJAiyIS5g8mStTi
+DyPLCCKVqA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const SCRYPT_16384_15_1: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGTME8GCSqGSIb3DQEFDTBCMCEGCSsGAQQB2kcECzAUBAi3WPyNpPH8JQICQAAC
+AQ8CAQEwHQYJYIZIAWUDBAEqBBAT4NziACjUgIKpSOG+p33DBEAcNqlK3Nj9E3LC
+V03pLalpaGSIxCxD9201V+BYgdLhNbRu86zyAmjBPXlEQvE/QHY1xXeBWif5Fry0
+LyOXtjmY
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const SCRYPT_2_52428_1: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGUMFAGCSqGSIb3DQEFDTBDMCIGCSsGAQQB2kcECzAVBAg+51W0OW1djQIBAgID
+AMzMAgEBMB0GCWCGSAFlAwQBKgQQZ634GB9CASR5xCHkOkjDjgRATwiAofvMpM8m
+Ny1d+qJblXqFWChgYWnAgmE9ZmxJ0AdaWz3PXabJS7oI9g/T7CC3NE+APX7k45vl
+3XVuTAgNNg==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const SCRYPT_2_8_32764: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGTME8GCSqGSIb3DQEFDTBCMCEGCSsGAQQB2kcECzAUBAiBg4ktuJmLDAIBAgIB
+CAICf/wwHQYJYIZIAWUDBAEqBBCoQ86fnjWF8w7Srfq6U8QsBEB7kbaKD/561UOH
+5r8oRk4ctsufmmMFKUO1Wt/Gfv30kmTxZsL/fYhUX+p6lZ+n5bdvSpSotc8zNPVa
+ir8FcvqS
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const SCRYPT_32768_1_1: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGUMFAGCSqGSIb3DQEFDTBDMCIGCSsGAQQB2kcECzAVBAhnCQpdXMRNkwIDAIAA
+AgEBAgEBMB0GCWCGSAFlAwQBKgQQx1OA436/rD9FeY5rpeNShgRACoRGrlyEda7j
+tes9TrAs3pHQri5+HEBhP3wh5Aw6usjcFLaXSn36SyCtigBCtoJUyX9fRF1eL5pM
+tLw4Ue1fmw==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    #[test]
+    fn a_scrypt_key_past_the_memory_of_openssl_is_refused_per_minor() {
+        let cases: [(&str, &[u8], &[u8]); 6] = [
+            (SCRYPT_65536_3_1, &[2, 3, 1, 0, 0, 2, 1, 3, 2, 1, 1], &[2, 3, 2, 0, 0, 2, 1, 3, 2, 1, 1]),
+            (SCRYPT_32768_7_1, &[2, 3, 0, 128, 0, 2, 1, 7, 2, 1, 1], &[2, 3, 0, 128, 0, 2, 1, 8, 2, 1, 1]),
+            (SCRYPT_16384_15_1, &[2, 2, 64, 0, 2, 1, 15, 2, 1, 1], &[2, 2, 64, 0, 2, 1, 16, 2, 1, 1]),
+            (SCRYPT_2_52428_1, &[2, 1, 2, 2, 3, 0, 204, 204, 2, 1, 1], &[2, 1, 2, 2, 3, 0, 204, 205, 2, 1, 1]),
+            (SCRYPT_2_8_32764, &[2, 1, 2, 2, 1, 8, 2, 2, 127, 252], &[2, 1, 2, 2, 1, 8, 2, 2, 127, 253]),
+            (SCRYPT_32768_1_1, &[2, 3, 0, 128, 0, 2, 1, 1, 2, 1, 1], &[2, 3, 1, 0, 0, 2, 1, 1, 2, 1, 1]),
+        ];
+        std::thread::scope(|scope| for (key, below, above) in cases {
+            scope.spawn(move || {
+                assert_eq!(tried("1.31", key, "secret\n"), None, "{below:?}");
+                let key = changed(key, below, above);
+                for file in ["secret\n", "wrong-secret\n", ""] {
+                    assert_eq!(tried("1.25", &key, file), Some("error:030000AC:digital envelope routines::memory limit exceeded error:030000AB:digital envelope routines::illegal scrypt parameters error:030000AC:digital envelope routines::memory limit exceeded error:030000AB:digital envelope routines::illegal scrypt parameters"), "{above:?}");
+                    assert_eq!(tried("1.24", &key, file), Some("error:060B50AC:digital envelope routines:EVP_PBE_scrypt:memory limit exceeded error:060B40AB:digital envelope routines:PKCS5_v2_scrypt_keyivgen:illegal scrypt parameters error:06074078:digital envelope routines:EVP_PBE_CipherInit:keygen failure error:23077073:PKCS12 routines:PKCS12_pbe_crypt:pkcs12 algor cipherinit error error:2306A075:PKCS12 routines:PKCS12_item_decrypt_d2i:pkcs12 pbe crypt error error:0907B00D:PEM routines:PEM_read_bio_PrivateKey:ASN1 lib"), "{above:?}");
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn the_memory_of_scrypt_does_not_overflow() {
+        assert_eq!(scrypt_memory(16384, 8, 1), Some(16_780_288));
+        assert_eq!(scrypt_memory(1 << 63, 65535, 65535), None);
+        assert_eq!(scrypt_memory(1 << 63, 4, 1), None);
     }
 
     #[test]
