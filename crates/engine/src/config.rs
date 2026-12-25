@@ -60,6 +60,7 @@ pub struct Directive {
 
 fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
     let (mut i, mut line, mut stmt) = (0, 1, 0);
+    let mut lua = None;
     while i < b.len() {
         let c = b[i];
         match c {
@@ -67,13 +68,15 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
             b' ' | b'\t' | b'\r' => {}
             b';' => out.push((Tok::Semi, line)),
             b'{' if matches!(out.get(stmt), Some((Tok::Word(w), _)) if w.ends_with("_by_lua_block")) => {
-                let (start, mut last) = (line, line);
-                match lua_block(b, i + 1, &mut last) {
+                let start = line;
+                let (from, ends) = lua.get_or_insert_with(|| (i + 1, lua_ends(&b[i + 1..])));
+                match Some(*from + ends[i + 1 - *from]).filter(|&end| end < b.len()) {
                     Some(end) => {
-                        out.push((Tok::Word(String::from_utf8_lossy(utf8(&b[i + 1..end], start)?).into_owned()), start));
+                        let text = &b[i + 1..end];
+                        out.push((Tok::Word(String::from_utf8_lossy(utf8(text, start)?).into_owned()), start));
                         out.push((Tok::Open, start));
-                        out.push((Tok::Close, last));
-                        line = last;
+                        line += text.iter().filter(|&&c| c == b'\n').count();
+                        out.push((Tok::Close, line));
                         i = end;
                     }
                     None => out.push((Tok::Open, line)),
@@ -134,50 +137,39 @@ fn too_long(b: &[u8], start: usize, end: usize, limit: usize, quote: Option<u8>)
     })
 }
 
-fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Option<usize> {
-    let mut depth = 0;
-    while i < b.len() {
-        match b[i] {
-            b'{' => depth += 1,
-            b'}' if depth == 0 => return Some(i),
-            b'}' => depth -= 1,
-            q @ (b'"' | b'\'') => {
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    i += (b[i] == b'\\') as usize;
-                    *line += (b.get(i) == Some(&b'\n')) as usize;
-                    i += 1;
-                }
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                i += 2;
-                match long_bracket(b, i) {
-                    Some(n) => i = long_end(b, i + n + 2, n, line),
-                    None => while i < b.len() && b[i] != b'\n' { i += 1; },
-                }
-            }
-            b'[' => if let Some(n) = long_bracket(b, i) { i = long_end(b, i + n + 2, n, line) },
-            _ => {}
+fn lua_ends(b: &[u8]) -> Vec<usize> {
+    let none = b.len();
+    let mut ends = vec![none; none + 2];
+    let (mut newline, mut double, mut single) = (none, [none; 2], [none; 2]);
+    let mut long = std::collections::HashMap::new();
+    for i in (0..none).rev() {
+        let c = b[i];
+        let last = match c {
+            b'{' => ends[i + 1],
+            b'"' => double[0],
+            b'\'' => single[0],
+            b'-' if b.get(i + 1) == Some(&b'-') => match long_bracket(b, i + 2, b'[') {
+                Some(n) => long.get(&n).copied().unwrap_or(none),
+                None => newline,
+            },
+            b'[' => long_bracket(b, i, b'[').map_or(i, |n| long.get(&n).copied().unwrap_or(none)),
+            _ => i,
+        };
+        ends[i] = if c == b'}' { i } else { ends[last + 1] };
+        for (q, closes) in [(b'"', &mut double), (b'\'', &mut single)] {
+            let here = if c == q { i } else { closes[(c == b'\\') as usize] };
+            *closes = [here, closes[0]];
         }
-        *line += (b.get(i) == Some(&b'\n')) as usize;
-        i += 1;
+        if c == b'\n' { newline = i; }
+        if let Some(n) = long_bracket(b, i, b']') { long.insert(n, i + n + 1); }
     }
-    None
+    ends
 }
 
-fn long_bracket(b: &[u8], i: usize) -> Option<usize> {
-    let n = b.get(i + 1..)?.iter().take_while(|&&c| c == b'=').count();
-    (b[i] == b'[' && b.get(i + 1 + n) == Some(&b'[')).then_some(n)
-}
-
-fn long_end(b: &[u8], mut i: usize, n: usize, line: &mut usize) -> usize {
-    while i < b.len() {
-        let closes = b[i] == b']' && b.get(i + 1 + n) == Some(&b']') && b[i + 1..i + 1 + n].iter().all(|&c| c == b'=');
-        if closes { return i + 1 + n; }
-        *line += (b[i] == b'\n') as usize;
-        i += 1;
-    }
-    b.len()
+fn long_bracket(b: &[u8], i: usize, bracket: u8) -> Option<usize> {
+    if b.get(i) != Some(&bracket) { return None; }
+    let n = b[i + 1..].iter().take_while(|&&c| c == b'=').count();
+    (b.get(i + 1 + n) == Some(&bracket)).then_some(n)
 }
 
 fn utf8(raw: &[u8], line: usize) -> Result<&[u8], (String, usize)> {
@@ -1257,5 +1249,24 @@ pub(crate) mod tests {
         assert_eq!(d.iter().map(|d| (d.name.as_str(), d.at.as_str())).collect::<Vec<_>>(), [("a_by_lua_block", "t.conf:1"), ("e", "t.conf:6")]);
         assert_eq!(d[0].block.as_ref().unwrap().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["--[[", "c"]);
         assert_eq!(p("a_by_lua_block {\nngx.say(1)\n").unwrap_err(), "unexpected end of file, expecting \";\" or \"}\" in t.conf:3");
+    }
+
+    #[test]
+    fn many_unclosed_lua_blocks_are_read_in_linear_time() {
+        let started = std::time::Instant::now();
+        for body in ["-- ;", "[[ ;", "x \\\" ;"] {
+            let text = format!("a_by_lua_block {{ {body} }}\n").repeat(40_000);
+            let d = p(&text).unwrap();
+            assert_eq!(d.len(), 40_000, "{body}");
+            assert!(d.iter().all(|d| d.args.is_empty() && d.block.as_ref().unwrap().len() == 1), "{body}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_lua_block_after_an_unclosed_one_keeps_its_end() {
+        let d = p("a_by_lua_block { -- ; }\nb_by_lua_block { f('}', {}) }\nc_by_lua_block { [=[ ; }\nd_by_lua_block { g() -- ]] }\n}\ne;\n").unwrap();
+        let got: Vec<(&str, usize, &str)> = d.iter().map(|d| (d.name.as_str(), d.args.len(), d.at.as_str())).collect();
+        assert_eq!(got, [("a_by_lua_block", 0, "t.conf:1"), ("b_by_lua_block", 1, "t.conf:2"), ("c_by_lua_block", 0, "t.conf:3"), ("d_by_lua_block", 1, "t.conf:4"), ("e", 0, "t.conf:6")]);
     }
 }
