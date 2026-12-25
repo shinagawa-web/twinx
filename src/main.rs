@@ -48,6 +48,7 @@ mod ocsp;
 #[allow(dead_code)]
 mod openssl_conf;
 mod resolver;
+mod rsa;
 mod shm;
 mod spool;
 mod stream;

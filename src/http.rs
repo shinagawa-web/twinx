@@ -5947,7 +5947,7 @@ fn body_read(r: &Request) {
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
     body_read(r);
-    let (host, uri, ssl) = match upstream_uri(p.into(), r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
+    let (host, uri, ssl) = match upstream_uri(Pass { args: !p.grpc, ..p.into() }, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
     let secured = (ssl != p.ssl).then(|| Box::new(Proxy { ssl, ..p.clone() }));
     let p = secured.as_deref().unwrap_or(p);
     let (host, mut uri, up) = match &p.url {
@@ -6513,17 +6513,18 @@ pub struct Pass<'a> {
     pub uri: Option<&'a str>,
     pub url: Option<&'a Template>,
     pub grpc: bool,
+    pub args: bool,
 }
 
 impl<'a> From<&'a Proxy> for Pass<'a> {
     fn from(p: &'a Proxy) -> Pass<'a> {
-        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc }
+        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc, args: false }
     }
 }
 
 impl<'a> From<&'a PlainPass> for Pass<'a> {
     fn from(p: &'a PlainPass) -> Pass<'a> {
-        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc }
+        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc, args: false }
     }
 }
 
@@ -6536,8 +6537,10 @@ pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, S
     let schemes: &[(&str, bool)] = if p.grpc { &[("grpc://", false), ("grpcs://", true), ("", false)] } else { &[("http://", false), ("https://", true)] };
     let scheme = schemes.iter().find(|(s, _)| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s)));
     let Some((rest, ssl)) = scheme.map(|(s, ssl)| (&url[s.len()..], *ssl)) else { return Err(format!("invalid URL prefix in \"{url}\"")) };
-    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}"), uri.unwrap_or_else(|| passed(r)), ssl)) }
-    let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
+    let rooted = |uri: &str| if p.args && uri.starts_with('?') { format!("/{uri}") } else { uri.to_string() };
+    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}"), uri.map_or_else(|| passed(r), |u| rooted(&u)), ssl)) }
+    let args = p.args && !rest.starts_with('[');
+    let (host, uri) = rest.find(|c| c == '/' || args && c == '?').map_or((rest, None), |i| (&rest[..i], Some(rooted(&rest[i..]))));
     if host.is_empty() { return Err(format!("no host in upstream \"{rest}\"")) }
     Ok((host.to_string(), uri.unwrap_or_else(|| passed(r)), ssl))
 }

@@ -445,7 +445,7 @@ pub fn choose_scheme(kind: KeyKind, offered: &[SignatureScheme]) -> Option<Signa
     own.iter().find(|s| offered.contains(*s)).copied()
 }
 
-fn hash_of(scheme: SignatureScheme) -> Option<(&'static ring::digest::Algorithm, MechanismType, PkcsMgfType, &'static [u8])> {
+pub fn hash_of(scheme: SignatureScheme) -> Option<(&'static ring::digest::Algorithm, MechanismType, PkcsMgfType, &'static [u8])> {
     use ring::digest::{SHA256, SHA384, SHA512};
     match scheme {
         SignatureScheme::RSA_PSS_SHA256 | SignatureScheme::RSA_PKCS1_SHA256 | SignatureScheme::ECDSA_NISTP256_SHA256 => {
