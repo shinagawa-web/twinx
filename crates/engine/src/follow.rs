@@ -413,11 +413,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", crate::try_files::path_text(&dir));
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
-            let uri = match (&level.alias, level.alias_len) {
-                (Some(_), Some(n)) => format!("{}{opened}", env.uri().get(..n).unwrap_or_default()),
-                (Some(_), None) if *wants_dir => env.uri().into_owned(),
-                _ => opened,
-            };
+            let uri = crate::try_files::found(level, &env.uri(), &opened, *wants_dir);
             say(format!("{head} {uri} (file {path})"));
             if uri != env.uri() {
                 let target = format!("{uri}{}", env.args());
