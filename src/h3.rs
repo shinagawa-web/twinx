@@ -1012,9 +1012,9 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                     let _ = send.reset(code.into());
                     return session.cancel(sid);
                 }
-                Err(_) => return Box::pin(late((send, recv), from, session, (connected, number), (Block::default(), &wait))).await,
+                Err(_) => return Box::pin(unread((send, recv), from, session, (connected, number), (Block::default(), &wait, Broken::Late))).await,
             },
-            Some(Err(Broken::Late)) => return Box::pin(late((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait))).await,
+            Some(Err(broken @ (Broken::Late | Broken::Ended))) => return Box::pin(unread((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait, broken))).await,
             None => return,
         }
     };
@@ -1026,7 +1026,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
-            Err(_) => return Box::pin(late((send, recv), from, session, (connected, number), (Block::default(), &wait))).await,
+            Err(_) => return Box::pin(unread((send, recv), from, session, (connected, number), (Block::default(), &wait, Broken::Late))).await,
         }
     };
     session.count.add(0, spelled(&fields));
@@ -1171,20 +1171,22 @@ fn asked_host(fields: &Block, whole: bool) -> Option<Option<String>> {
     Some(named(b":authority").or_else(|| named(b"host")).and_then(|host| twinx_engine::request::valid_host(&host)))
 }
 
-async fn late((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64), (fields, wait): (Block, &Wait)) {
-    const LATE: &str = "client timed out (110: Connection timed out) while";
-    let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
-    let _ = recv.stop(NO_ERROR.into());
-    session.cancel(recv.id().into());
+async fn unread((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64), (fields, wait, broken): (Block, &Wait, Broken)) {
+    let (msg, code, status) = if broken == Broken::Ended { ("client prematurely closed connection while", INTERNAL_ERROR, 499) } else { ("client timed out (110: Connection timed out) while", GENERAL_PROTOCOL_ERROR, 408) };
+    let _ = send.reset(code.into());
+    if broken != Broken::Ended {
+        let _ = recv.stop(NO_ERROR.into());
+        session.cancel(recv.id().into());
+    }
     let (config, listen, addrs) = (&session.config, session.addrs.0, session.addrs(from));
     let default = crate::http::default_server(config, listen);
     if wait.heard == 0 {
-        return crate::http::log_connection(&default.level.error_log, "info", &format!("{LATE} waiting for request"), addrs.2, listen);
+        return crate::http::log_connection(&default.level.error_log, "info", &format!("{msg} waiting for request"), addrs.2, listen);
     }
-    session.log_request(&format!("{LATE} reading client request"), (&fields, false), &addrs);
+    session.log_request(&format!("{msg} reading client request"), (&fields, false), &addrs);
     let head = fields.fields().any(|f| !f.0.starts_with(b":")).then(|| crate::h2::request(fields.fields(), false, b"HTTP/3.0")).flatten();
     let (request, made, authority) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None), |h| (h.asked, h.made, h.authority));
-    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(408), expired: None, received: None, reset: None, fields: None, sending: None };
+    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(status), expired: None, received: None, reset: None, fields: None, sending: None };
     let (_taken, sent) = crate::h2::sending(0);
     crate::h2::exchange(session.config.clone(), (request, encode), (None, || {}), addrs, origin, |_| {}, sent).await;
 }
@@ -1310,7 +1312,7 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Broken { Reset, Bad, Field(u32), Large, Blocked(u64), Invalid, Late, Flood }
+enum Broken { Reset, Bad, Ended, Field(u32), Large, Blocked(u64), Invalid, Late, Flood }
 
 struct Headers<'a> { count: usize, most: usize, hosted: bool, session: Option<&'a Session> }
 
@@ -1543,6 +1545,7 @@ async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'
                 frames.buf.extend_from_slice(&chunk.bytes);
             }
             Ok(None) if frames.idle() => return None,
+            Ok(None) => return Some(Err(Broken::Ended)),
             Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
             _ => return Some(Err(Broken::Bad)),
         }
