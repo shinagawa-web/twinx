@@ -560,7 +560,10 @@ pub struct ServerTls {
     #[allow(dead_code)]
     pub(crate) ktls: bool,
     pub(crate) warnings: Vec<String>,
+    pub(crate) main_logs: MainLogs,
 }
+
+type MainLogs = Arc<std::sync::OnceLock<Vec<(Arc<crate::log::Log>, usize)>>>;
 
 pub use crate::conf::{BUILTIN, Stapling};
 
@@ -779,24 +782,26 @@ impl rustls::server::ResolvesServerCert for Fixed {
 struct Staple {
     source: Option<crate::ocsp::Source>,
     verify: bool,
+    certificate: String,
+    logs: MainLogs,
     state: Mutex<(Option<(Arc<rustls::sign::CertifiedKey>, i64)>, i64, bool)>,
 }
 
 impl Staple {
-    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>) -> Result<Option<Arc<Staple>>, String> {
+    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>, logs: &MainLogs) -> Result<Option<Arc<Staple>>, String> {
         if let Some(file) = &stapling.file {
             let response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
                 Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
                 None => format!("BIO_new_file(\"{}\") failed", file.display()),
             })?;
             let stapled = Arc::new(rustls::sign::CertifiedKey { ocsp: Some(response), ..key.clone() });
-            return Ok(Some(Arc::new(Staple { source: None, verify: false, state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
+            return Ok(Some(Arc::new(Staple { source: None, verify: false, certificate: shown(name), logs: logs.clone(), state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
         let source = crate::ocsp::stapled(&key.cert, trusted, stapling.responder.as_deref(), &crate::host::Os).unwrap_or_else(|e| {
             warnings.push(format!("\"ssl_stapling\" ignored, {e} \"{}\"", shown(name)));
             None
         });
-        Ok(source.map(|source| Arc::new(Staple { source: Some(source), verify: stapling.verify, state: Mutex::new((None, 0, false)) })))
+        Ok(source.map(|source| Arc::new(Staple { source: Some(source), verify: stapling.verify, certificate: shown(name), logs: logs.clone(), state: Mutex::new((None, 0, false)) })))
     }
 
     fn key(self: &Arc<Self>, key: &Arc<rustls::sign::CertifiedKey>) -> Arc<rustls::sign::CertifiedKey> {
@@ -812,7 +817,9 @@ impl Staple {
 
     fn refresh(&self, key: &rustls::sign::CertifiedKey) {
         let now = chrono::Utc::now().timestamp();
-        let fetched = self.source.as_ref().and_then(|(url, addrs, request, id, issuer)| crate::ocsp::staple((url, addrs), (request, id, issuer), self.verify, now));
+        let mut lines = Vec::new();
+        let fetched = self.source.as_ref().and_then(|(url, addrs, request, id, issuer)| crate::ocsp::staple((url, addrs), (request, id, issuer), self.verify, now, &mut lines));
+        crate::ocsp::log((self.logs.get().map_or(&[], Vec::as_slice), 0), &lines, Some(&self.certificate));
         let mut state = self.state.lock().unwrap();
         state.2 = false;
         let Some((response, next)) = fetched else { state.1 = now + 300; return };
@@ -942,8 +949,9 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let cas = if options.verify { ca_names(options.client_ca.as_deref())? } else { Vec::new() };
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
     let mut warnings = Vec::new();
+    let main_logs = MainLogs::default();
     let staples = match &options.stapling {
-        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings)).collect::<Result<_, _>>()?,
+        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings, &main_logs)).collect::<Result<_, _>>()?,
         None => Vec::new(),
     };
     let fixed = Fixed::stapled(fixed, staples);
@@ -968,7 +976,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
         crate::ktls::ask();
         config.key_log = Arc::new(crate::ktls::TrafficLog);
     }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls, warnings })
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
 }
 
 impl ServerTls {
@@ -1204,11 +1212,12 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client:
     let named = std::cell::Cell::new(None);
     let accepted = async {
         let taken = async { (handshake(tcp, config, (listen, client), addrs, &named).await, SIGNED.with(std::cell::Cell::get)) };
-        let (taken, [server, client]) = SIGNED.scope(std::cell::Cell::new([None; 2]), taken).await;
+        let (taken, [ours, theirs]) = SIGNED.scope(std::cell::Cell::new([None; 2]), taken).await;
         let (stream, tls, mut session, most) = taken?;
-        (session.sigalg, session.client_sigalg) = (sigalg(server), sigalg(client));
+        (session.sigalg, session.client_sigalg) = (sigalg(ours), sigalg(theirs));
         let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
-        peer(&mut session, chain, tls).await?;
+        let server = named.get().unwrap_or_else(|| crate::http::default_server(config, listen));
+        peer(&mut session, chain, tls, (&server.level.error_log, client.1)).await?;
         Some((kernel(stream, tls.ktls, most)?, session))
     };
     let accepted = tokio::time::timeout(left, accepted).await;
@@ -1271,26 +1280,31 @@ async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut 
     tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await.ok()
 }
 
-pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<()> {
-    session.verify = chain_verified(chain.clone(), tls).await?;
+pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> Option<()> {
+    session.verify = chain_verified(chain.clone(), tls, logs).await?;
     (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
     Some(())
 }
 
-async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<String> {
+async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> Option<String> {
     match tls.ocsp.clone().filter(|_| !chain.is_empty()) {
         Some(ocsp) => {
             let (trusted, crls, depth) = (tls.trusted.clone(), tls.crls.clone(), tls.depth);
-            tokio::task::spawn_blocking(move || verified(&chain, (&trusted, crls.as_deref(), depth), Some(&ocsp))).await.ok()
+            let (verify, lines) = tokio::task::spawn_blocking(move || {
+                let mut lines = Vec::new();
+                (verified(&chain, (&trusted, crls.as_deref(), depth), Some((&ocsp, &mut lines))), lines)
+            }).await.ok()?;
+            crate::ocsp::log(logs, &lines, None);
+            Some(verify)
         }
         None => Some(verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None)),
     }
 }
 
-pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls) -> String {
+pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls, logs: crate::ocsp::Logs<'_>) -> String {
     let crate::stream::Stream::Server(s, _) = stream else { return "NONE".to_string() };
     let chain = s.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
-    chain_verified(chain, tls).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
+    chain_verified(chain, tls, logs).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
 
 async fn refuse_old(tcp: &mut TcpStream, came: &[u8]) {
@@ -1635,9 +1649,9 @@ impl ClientCertVerifier for AnyClient {
     }
 }
 
-fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[CertificateDer<'static>], Option<&[Crl]>, usize), ocsp: Option<&crate::ocsp::Ocsp>) -> String {
+fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[CertificateDer<'static>], Option<&[Crl]>, usize), ocsp: Option<(&crate::ocsp::Ocsp, &mut Vec<crate::ocsp::Line>)>) -> String {
     let Some(leaf) = chain.first() else { return "NONE".to_string() };
-    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |o| crate::ocsp::check(o, &certs)));
+    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |(o, lines)| crate::ocsp::check(o, &certs, lines)));
     checked.map_or_else(|e| format!("FAILED:{e}"), |()| "SUCCESS".to_string())
 }
 
@@ -2541,14 +2555,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let key = certified(vec![der(CERT)], Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap())).unwrap();
         let stapling = |file: Option<&str>, responder: Option<&str>| Stapling { verify: false, responder: responder.map(str::to_string), file: file.map(|f| dir.join(f)) };
         let mut warnings = Vec::new();
-        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings).unwrap().unwrap();
+        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap().unwrap();
         let fixed = Fixed(vec![key.clone()], vec![Some(filed)]);
         assert_eq!(fixed.choose(&[]).unwrap().ocsp.as_deref(), Some(&b"response"[..]));
-        assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings).unwrap_err().starts_with("BIO_new_file("));
+        assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap_err().starts_with("BIO_new_file("));
         assert!(warnings.is_empty());
-        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings).unwrap().is_none());
+        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings, &MainLogs::default()).unwrap().is_none());
         assert_eq!(warnings, ["\"ssl_stapling\" ignored, issuer certificate not found for certificate \"/p/c.crt\""]);
-        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new(), Vec::new())), verify: false, state: Mutex::new((None, 0, false)) });
+        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new(), Vec::new())), verify: false, certificate: String::new(), logs: MainLogs::default(), state: Mutex::new((None, 0, false)) });
         assert!(fetched.key(&key).ocsp.is_none());
         while fetched.state.lock().unwrap().2 { std::thread::yield_now(); }
         assert!(fetched.state.lock().unwrap().1 > chrono::Utc::now().timestamp());
@@ -3075,11 +3089,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let config = client((false, true, [true, true]), signed.then_some((&c, &k, None)), None).unwrap();
                 let _client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &config).await.unwrap();
                 let stream = accepted.await.unwrap();
-                assert_eq!(client_verify(&stream, &tls).await, if signed { "SUCCESS" } else { "NONE" });
+                assert_eq!(client_verify(&stream, &tls, (&[], 0)).await, if signed { "SUCCESS" } else { "NONE" });
             }
             let (l, addr) = listener().await;
             let _plain = TcpStream::connect(addr).await.unwrap();
-            assert_eq!(client_verify(&Stream::Tcp(l.accept().await.unwrap().0), &tls).await, "NONE");
+            assert_eq!(client_verify(&Stream::Tcp(l.accept().await.unwrap().0), &tls, (&[], 0)).await, "NONE");
         });
     }
 

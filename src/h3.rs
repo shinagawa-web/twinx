@@ -769,11 +769,12 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
     let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
+    let number = crate::shm::connection_number();
     if let Some(tls) = server.tls.as_ref().or(crate::http::default_server(&config, listen).tls.as_ref()) {
-        if crate::tls::peer(&mut session, chain, tls).await.is_none() { return }
+        if crate::tls::peer(&mut session, chain, tls, (&server.level.error_log, number)).await.is_none() { return }
     }
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
-    let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
+    let addrs: crate::h2::Addrs = (listen, local, (peer, number), Some(Arc::new(session)));
     if data.alpn == HQ { return hq(config, conn, addrs, seat).await }
     let Ok(mut control) = conn.open_uni().await else { return };
     let mut settings = vec![CONTROL];

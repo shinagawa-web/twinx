@@ -1,6 +1,6 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use twinx_engine::tls_keys::{responder_addrs, responder_literal};
@@ -88,16 +88,27 @@ impl Zone {
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const ANSWER: usize = 16384;
+const INVALID: &str = "OCSP responder sent invalid response";
+const CLOSED: &str = "OCSP responder prematurely closed connection";
+const ABOUT: &str = " while requesting certificate status, responder: ";
 
-pub fn check(ocsp: &Ocsp, chain: &[X509Certificate]) -> Result<(), &'static str> {
+pub type Line = (&'static str, String, String);
+pub type Logs<'a> = (&'a [(Arc<crate::log::Log>, usize)], u64);
+
+pub fn log((logs, number): Logs, lines: &[Line], certificate: Option<&str>) {
+    let certificate = certificate.map_or_else(String::new, |c| format!(", certificate: \"{c}\""));
+    for (severity, said, about) in lines { crate::http::log_about(logs, severity, said, (number, &format!("{about}{certificate}\n"))) }
+}
+
+pub fn check(ocsp: &Ocsp, chain: &[X509Certificate], lines: &mut Vec<Line>) -> Result<(), &'static str> {
     let n = if ocsp.leaf { chain.len().min(2) } else { chain.len() };
     for pair in chain[..n].windows(2) {
-        match status(ocsp, &pair[0], &pair[1]).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
+        match status(ocsp, &pair[0], &pair[1], lines).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
     }
     Ok(())
 }
 
-fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Option<Status> {
+fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate, lines: &mut Vec<Line>) -> Option<Status> {
     let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
     if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
@@ -105,7 +116,8 @@ fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Opti
         Some(url) => (url, ocsp.addrs.clone()),
         None => responder(cert).map(|url| { let addrs = responder_literal(&url).into_iter().collect(); (url, addrs) })?,
     };
-    let (status, next) = verify(&fetch(&url, &addrs, &request(&id), TIMEOUT)?, &id, issuer, now, true)?;
+    let (body, about) = fetch(&url, &addrs, &request(&id), TIMEOUT, lines)?;
+    let (status, next) = verify(&body, &id, issuer, now, true).map_err(|said| lines.push(("error", said, about))).ok()?;
     if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
     Some(status)
 }
@@ -129,10 +141,16 @@ pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::p
     Ok(Some((url, addrs, request(&id), id, issuer_der.to_vec())))
 }
 
-pub fn staple((url, addrs): (&str, &[SocketAddr]), (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64) -> Option<(Vec<u8>, Option<i64>)> {
-    let body = fetch(url, addrs, request, TIMEOUT)?;
-    let (status, next) = verify(&body, id, &X509Certificate::from_der(issuer).ok()?.1, now, check)?;
-    (status == Status::Good).then_some((body, next))
+pub fn staple((url, addrs): (&str, &[SocketAddr]), (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64, lines: &mut Vec<Line>) -> Option<(Vec<u8>, Option<i64>)> {
+    let (body, about) = fetch(url, addrs, request, TIMEOUT, lines)?;
+    let issuer = X509Certificate::from_der(issuer).ok()?.1;
+    let checked = verify(&body, id, &issuer, now, check).and_then(|(status, next)| match status {
+        Status::Good => Ok(next),
+        Status::Revoked => Err("certificate status \"revoked\" in the OCSP response".to_string()),
+        Status::Unknown => Err("certificate status \"unknown\" in the OCSP response".to_string()),
+    });
+    let next = checked.map_err(|said| lines.push(("error", said, about))).ok()?;
+    Some((body, next))
 }
 
 fn sha1(data: &[u8]) -> Vec<u8> {
@@ -180,37 +198,80 @@ fn left(end: Instant) -> Option<Duration> {
     end.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-fn fetch(url: &str, addrs: &[SocketAddr], request: &[u8], time: Duration) -> Option<Vec<u8>> {
+fn fetch(url: &str, addrs: &[SocketAddr], request: &[u8], time: Duration, lines: &mut Vec<Line>) -> Option<(Vec<u8>, String)> {
     let (host, path) = split(url)?;
     let slash = if path.ends_with('/') { "" } else { "/" };
     let name = twinx_engine::tls_keys::name_and_port(host).0;
     let request = format!("GET {path}{slash}{} HTTP/1.0\r\nHost: {name}\r\n\r\n", crate::tls::escape(&crate::tls::base64(request)));
-    addrs.iter().find_map(|addr| ask(addr, &request, time))?
+    for addr in addrs {
+        let about = format!("{ABOUT}{name}, peer: {addr}");
+        match ask(addr, &request, time) {
+            Ok(body) => return body.map(|b| (b, about)),
+            Err(said) => lines.extend(said.into_iter().map(|(severity, said)| (severity, said, about.clone()))),
+        }
+    }
+    None
 }
 
-fn ask(addr: &SocketAddr, request: &str, time: Duration) -> Option<Option<Vec<u8>>> {
+type Said = Vec<(&'static str, String)>;
+
+fn error(said: impl Into<String>) -> Said {
+    vec![("error", said.into())]
+}
+
+fn timed_out() -> Said {
+    error("OCSP responder timed out (110: Connection timed out)")
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn received(e: &std::io::Error) -> Said {
+    error(format!("recv() failed {}", crate::http::os_error(e)))
+}
+
+fn unconnected(addr: &SocketAddr, e: &std::io::Error) -> Said {
+    match e.kind() {
+        _ if is_timeout(e) => timed_out(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::HostUnreachable => [received(e), error(CLOSED)].concat(),
+        kind => vec![(if kind == ErrorKind::NetworkUnreachable { "error" } else { "crit" }, format!("connect() to {addr} failed {}", crate::http::os_error(e)))],
+    }
+}
+
+fn code(status: &str) -> Option<&str> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (version, rest) = status.strip_prefix("HTTP/")?.split_once(' ')?;
+    let (major, minor) = version.split_once('.')?;
+    rest.split(' ').find(|w| !w.is_empty()).filter(|c| digits(major) && digits(minor) && digits(c) && c.len() == 3)
+}
+
+fn ask(addr: &SocketAddr, request: &str, time: Duration) -> Result<Option<Vec<u8>>, Said> {
     let end = Instant::now() + time;
-    let mut s = TcpStream::connect_timeout(addr, time).ok()?;
+    let mut s = TcpStream::connect_timeout(addr, time).map_err(|e| unconnected(addr, &e))?;
     let mut unsent = request.as_bytes();
     while !unsent.is_empty() {
-        s.set_write_timeout(Some(left(end)?)).ok()?;
-        match s.write(unsent) {
-            Ok(0) => return None,
+        let sent = s.set_write_timeout(Some(left(end).ok_or_else(timed_out)?)).and_then(|()| s.write(unsent));
+        match sent {
+            Ok(0) => return Err(Vec::new()),
             Ok(n) => unsent = &unsent[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(e) if is_timeout(&e) => return Err(timed_out()),
+            Err(e) => return Err(error(format!("send() failed {}", crate::http::os_error(&e)))),
         }
     }
     let mut answer = vec![0; ANSWER];
     let mut len = 0;
+    let mut broken = None;
     loop {
-        s.set_read_timeout(Some(left(end)?)).ok()?;
+        s.set_read_timeout(Some(left(end).ok_or_else(timed_out)?)).map_err(|e| received(&e))?;
         let read = if len == ANSWER { s.peek(&mut [0]).map(|_| 0) } else { s.read(&mut answer[len..]) };
         match read {
             Ok(0) => break,
             Ok(n) => len += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(e) if is_timeout(&e) => return Err(timed_out()),
+            Err(e) => { broken = Some(received(&e)); break }
         }
     }
     answer.truncate(len);
@@ -222,19 +283,56 @@ fn ask(addr: &SocketAddr, request: &str, time: Duration) -> Option<Option<Vec<u8
         if line.is_empty() { ended = true; break }
         lines.push(line);
     }
-    let kind = lines.iter().filter_map(|l| l.split_once(':')).find(|(n, _)| n.eq_ignore_ascii_case("content-type"));
-    let typed = kind.is_some_and(|(_, v)| v.trim().eq_ignore_ascii_case("application/ocsp-response"));
-    if !ended || (kind.is_some() && !typed) { return None }
-    let ok = lines.first()?.split(' ').nth(1) == Some("200");
-    Some((ok && typed).then(|| answer[at..].to_vec()))
+    let kind = lines.iter().filter_map(|l| l.split_once(':')).find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.trim());
+    let typed = kind.is_some_and(|v| v.eq_ignore_ascii_case("application/ocsp-response"));
+    let fault = match (lines.first(), kind) {
+        (Some(status), _) if code(status).is_none() => Some(INVALID.to_string()),
+        (None, _) if ended || !answer.iter().zip(b"HTTP/").all(|(a, b)| a == b) => Some(INVALID.to_string()),
+        (_, Some(kind)) if !typed => Some(format!("OCSP responder sent invalid \"Content-Type\" header: \"{kind}\"")),
+        _ if !ended => Some(CLOSED.to_string()),
+        _ => None,
+    };
+    if broken.is_some() || fault.is_some() { return Err([broken.unwrap_or_default(), fault.map(error).unwrap_or_default()].concat()) }
+    let ok = lines.first().and_then(|l| code(l)) == Some("200");
+    Ok((ok && typed).then(|| answer[at..].to_vec()))
 }
 
-fn verify(body: &[u8], id: &[u8], issuer: &X509Certificate, now: i64, check: bool) -> Option<(Status, Option<i64>)> {
+fn unread(body: &[u8]) -> String {
+    let nested = |e: &str| format!("d2i_OCSP_RESPONSE() failed (SSL: {e} error:0688010A:asn1 encoding routines::nested asn1 error:Type=OCSP_RESPONSE)");
+    match (body, tlv(body)) {
+        ([], _) => "d2i_OCSP_RESPONSE() failed (SSL: error:068000E0:asn1 encoding routines::too small)".to_string(),
+        (_, None) => nested("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header"),
+        (_, Some((tag, ..))) if tag != 0x30 => nested("error:068000A8:asn1 encoding routines::wrong tag"),
+        _ => "d2i_OCSP_RESPONSE() failed".to_string(),
+    }
+}
+
+fn unsuccessful(status: &[u8]) -> String {
+    let n = status.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    let name = match n { 1 => "malformedrequest", 2 => "internalerror", 3 => "trylater", 5 => "sigrequired", 6 => "unauthorized", _ => "(UNKNOWN)" };
+    format!("OCSP response not successful ({n}: {name})")
+}
+
+fn verify(body: &[u8], id: &[u8], issuer: &X509Certificate, now: i64, check: bool) -> Result<(Status, Option<i64>), String> {
+    let response = tlv(body).filter(|r| r.0 == 0x30).and_then(|r| items(r.1)).filter(|r| r.first().is_some_and(|s| s.0 == 0x0a)).ok_or_else(|| unread(body))?;
+    if response[0].1 != [0] { return Err(unsuccessful(response[0].1)) }
+    let Some(bytes) = response.get(1) else { return Err("OCSP_response_get1_basic() failed (SSL: error:1380006C:OCSP routines::no response data)".to_string()) };
+    let basic = basic(bytes.1).ok_or("OCSP_response_get1_basic() failed")?;
+    let responses = signed(&basic, issuer, now, check).ok_or("OCSP_basic_verify() failed")?;
+    let single = responses.iter().filter_map(|r| items(r.1)).find(|r| r.first().is_some_and(|c| c.2 == id)).ok_or("certificate status not found in the OCSP response")?;
+    Ok(valid(&single, now).ok_or("OCSP_check_validity() failed")?)
+}
+
+type Item<'a> = (u8, &'a [u8], &'a [u8]);
+
+fn basic(bytes: &[u8]) -> Option<Vec<Item<'_>>> {
     const BASIC: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
-    let response = items(tlv(body)?.1)?;
-    let bytes = items(tlv(response.get(1)?.1)?.1)?;
-    if response[0].1 != [0] || bytes.first()?.1 != BASIC { return None }
-    let basic = items(tlv(bytes.get(1)?.1)?.1)?;
+    let bytes = items(tlv(bytes)?.1)?;
+    if bytes.first()?.1 != BASIC { return None }
+    items(tlv(bytes.get(1)?.1)?.1).filter(|b| b.len() > 2)
+}
+
+fn signed<'a>(basic: &[Item<'a>], issuer: &X509Certificate, now: i64, check: bool) -> Option<Vec<Item<'a>>> {
     let (tbs, alg, sig) = (basic.first()?, basic.get(1)?, basic.get(2)?);
     let sent = basic.get(3).and_then(|c| items(tlv(c.1)?.1)).unwrap_or_default();
     let certs: Vec<X509Certificate> = sent.iter().filter_map(|c| X509Certificate::from_der(c.2).ok().map(|c| c.1)).collect();
@@ -248,7 +346,10 @@ fn verify(body: &[u8], id: &[u8], issuer: &X509Certificate, now: i64, check: boo
     let dates = signer.validity();
     let current = dates.not_before.timestamp() <= now && now < dates.not_after.timestamp();
     let delegated = current && signer.issuer().as_raw() == issuer.subject().as_raw() && signer.verify_signature(Some(issuer.public_key())).is_ok() && signer.extended_key_usage().ok().flatten().is_some_and(|e| e.value.ocsp_signing);
-    let single = responses.iter().filter_map(|r| items(r.1)).find(|r| r.first().is_some_and(|c| c.2 == id)).filter(|_| !check || itself || delegated)?;
+    (!check || itself || delegated).then_some(responses)
+}
+
+fn valid(single: &[Item], now: i64) -> Option<(Status, Option<i64>)> {
     let status = match single.get(1)?.0 { 0x80 => Status::Good, 0xa1 => Status::Revoked, _ => Status::Unknown };
     let time = |d: &[u8]| chrono::NaiveDateTime::parse_from_str(std::str::from_utf8(d).ok()?, "%Y%m%d%H%M%SZ").ok().map(|t| t.and_utc().timestamp());
     let this = time(single.get(2)?.1)?;
@@ -279,13 +380,20 @@ mod tests {
         let ders: Vec<Vec<u8>> = rustls::pki_types::CertificateDer::pem_slice_iter(text.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
         let ocsp = Ocsp { leaf: true, responder: None, addrs: Vec::new(), cache: None };
-        assert_eq!(check(&ocsp, &certs[1..]), Ok(()));
+        assert_eq!(check(&ocsp, &certs[1..], &mut Vec::new()), Ok(()));
         assert_eq!(responder(&certs[0]).as_deref(), Some("http://127.0.0.1:1"));
-        assert_eq!(check(&ocsp, &certs), Err("certificate status request failed"));
+        let mut lines = Vec::new();
+        assert_eq!(check(&ocsp, &certs, &mut lines), Err("certificate status request failed"));
+        let about = " while requesting certificate status, responder: 127.0.0.1, peer: 127.0.0.1:1";
+        assert_eq!(lines, [("error", "recv() failed (111: Connection refused)".into(), about.into()), ("error", CLOSED.to_string(), about.into())]);
         let id = cert_id(&certs[0], &certs[1]);
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
-        assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());
-        assert!(fetch("https://127.0.0.1/", &["127.0.0.1:1".parse().unwrap()], b"", TIMEOUT).is_none());
+        let unverified = |body: &[u8]| verify(body, &id, &certs[1], 0, true).unwrap_err();
+        assert_eq!(unverified(b"\x30\x03\x0a\x01\x01"), "OCSP response not successful (1: malformedrequest)");
+        assert!(unverified(b"").ends_with("::too small)"));
+        assert!(unverified(b"garbage").starts_with("d2i_OCSP_RESPONSE() failed (SSL: error:0680009B:"));
+        assert!(unverified(b"\x30\x03\x0a\x01\x00").ends_with("::no response data)"));
+        assert!(fetch("https://127.0.0.1/", &["127.0.0.1:1".parse().unwrap()], b"", TIMEOUT, &mut Vec::new()).is_none());
         assert_eq!(split("HTTP://127.0.0.1:8081/ocsp"), Some(("127.0.0.1:8081", "/ocsp")));
         assert_eq!(split("Http://127.0.0.1"), Some(("127.0.0.1", "")));
         assert_eq!(split("https://127.0.0.1/"), None);
@@ -311,7 +419,7 @@ mod tests {
         assert_eq!(declined("http://unix:"), "no path in the unix domain socket in OCSP responder \"unix:\" in the certificate");
         assert_eq!(declined("http://[x]/"), "invalid IPv6 address in OCSP responder \"[x]/\" in the certificate");
         assert_eq!(stapled(&ders, &[], Some("HTTP://127.0.0.1:2"), &os).unwrap().unwrap().0, "HTTP://127.0.0.1:2");
-        assert!(staple(("http://127.0.0.1:1", &["127.0.0.1:1".parse().unwrap()]), (&request(&id), &id, &ders[1]), true, 0).is_none());
+        assert!(staple(("http://127.0.0.1:1", &["127.0.0.1:1".parse().unwrap()]), (&request(&id), &id, &ders[1]), true, 0, &mut Vec::new()).is_none());
     }
 
     fn at(url: &str) -> Vec<SocketAddr> {
@@ -339,12 +447,14 @@ mod tests {
             s.write_all(text.as_bytes()).unwrap();
         });
         let good = "HTTP/1.0 200 OK\r\nContent-Type: application/ocsp-response\r\n\r\nanswer";
-        for (first, second) in [("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\nno", Some(&b"answer"[..])), ("HTTP/1.0 200 OK\r\n", Some(b"answer")), ("HTTP/1.0 404 Not Found\r\n\r\n", None)] {
+        for (first, second, said) in [("HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\nno", Some(&b"answer"[..]), vec!["OCSP responder sent invalid \"Content-Type\" header: \"text/html\""]), ("HTTP/1.0 200 OK\r\n", Some(b"answer"), vec![CLOSED]), ("garbage\r\n\r\n", Some(b"answer"), vec![INVALID]), ("HTTP/1.0 404 Not Found\r\n\r\n", None, Vec::new())] {
             let ((bad, one), (last, two)) = (answering(first), answering(good));
             let addrs = [vec![closed], at(&bad), at(&last)].concat();
-            let fetched = fetch("http://ocsp.example:8081/", &addrs, b"request", Duration::from_secs(10));
-            assert_eq!(fetched.as_deref(), second, "{first}");
-            if second.is_none() { assert!(fetch("http://ocsp.example/", &at(&last), b"request", Duration::from_secs(10)).is_some()) }
+            let mut lines = Vec::new();
+            let fetched = fetch("http://ocsp.example:8081/", &addrs, b"request", Duration::from_secs(10), &mut lines);
+            assert_eq!(fetched.as_ref().map(|f| &f.0[..]), second, "{first}");
+            assert_eq!(lines.iter().map(|l| l.1.as_str()).skip(2).collect::<Vec<_>>(), said);
+            if second.is_none() { assert!(fetch("http://ocsp.example/", &at(&last), b"request", Duration::from_secs(10), &mut Vec::new()).is_some()) }
             one.join().unwrap();
             two.join().unwrap();
         }
@@ -359,7 +469,9 @@ mod tests {
             }
         });
         let start = Instant::now();
-        assert!(fetch(&url, &at(&url), b"request", Duration::from_millis(500)).is_none());
+        let mut lines = Vec::new();
+        assert!(fetch(&url, &at(&url), b"request", Duration::from_millis(500), &mut lines).is_none());
+        assert_eq!(lines[0].1, "OCSP responder timed out (110: Connection timed out)");
         let took = start.elapsed();
         assert!(took >= Duration::from_millis(500) && took < Duration::from_secs(2), "{took:?}");
         served.join().unwrap();
@@ -373,7 +485,7 @@ mod tests {
             drop(s);
         });
         let start = Instant::now();
-        assert!(fetch(&(url.clone() + &"a".repeat(16 << 20)), &at(&url), b"request", Duration::from_millis(500)).is_none());
+        assert!(fetch(&(url.clone() + &"a".repeat(16 << 20)), &at(&url), b"request", Duration::from_millis(500), &mut Vec::new()).is_none());
         let took = start.elapsed();
         assert!(took < Duration::from_secs(4), "{took:?}");
         drop(done);
@@ -395,7 +507,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
-        assert_eq!(fetch(&url, &at(&url), b"request", Duration::from_secs(10)).as_deref(), Some(&b"answer"[..]));
+        assert_eq!(fetch(&url, &at(&url), b"request", Duration::from_secs(10), &mut Vec::new()).map(|f| f.0).as_deref(), Some(&b"answer"[..]));
         served.join().unwrap();
     }
 }
