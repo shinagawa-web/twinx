@@ -1468,6 +1468,7 @@ pub(crate) struct Response {
     cached: Option<Arc<Vec<u8>>>,
     file: Option<Box<FileBody>>,
     lead: Vec<u8>,
+    parts: Vec<(Vec<u8>, u64, u64)>,
     from_cache: bool,
     vary: bool,
     tunnel: Option<Box<(Stream, String, Instant)>>,
@@ -1505,7 +1506,7 @@ struct Slices { prefix: String, next: u64, end: u64, window: (u64, u64), etag: O
 
 impl Response {
     fn len(&self) -> usize {
-        self.file.as_ref().map_or(self.bytes().len(), |f| self.lead.len() + f.len as usize)
+        self.file.as_ref().map_or(self.bytes().len(), |f| self.lead.len() + f.len as usize + self.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>())
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1574,16 +1575,23 @@ fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<
 }
 
 fn load(r: &Request, level: &Level, resp: &mut Response) {
+    let length = resp.len();
     let Some(mut file) = resp.file.take() else { return };
-    let mut body = if file.len <= PIECE / 2 && file.coder.is_none() { buffer() } else { Vec::new() };
-    let lead = std::mem::take(&mut resp.lead);
-    body.reserve_exact(lead.len() + file.len as usize);
-    body.extend_from_slice(&lead);
-    let read = (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level)));
-    let coded = match file.coder.as_mut() { Some(coder) if read => code_whole(coder, &body), _ => Some(body) };
-    match coded.filter(|_| read) {
-        Some(body) => resp.body = body,
-        None => resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None })),
+    let mut body = if length as u64 <= PIECE / 2 && file.coder.is_none() { buffer() } else { Vec::new() };
+    let (lead, parts) = (std::mem::take(&mut resp.lead), std::mem::take(&mut resp.parts));
+    let several = !parts.is_empty();
+    body.reserve_exact(length);
+    let read = std::iter::once((lead, file.start, file.len)).chain(parts).all(|(lead, start, len)| {
+        (file.start, file.len) = (start, len);
+        let from = if several { body.len() + lead.len() } else { body.len() };
+        body.extend_from_slice(&lead);
+        let read = (0..len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (len - at).min(1 << 30) as usize, (r, level)));
+        let Some(coder) = file.coder.as_mut().filter(|_| read) else { return read };
+        code_whole(coder, &body[from..]).map(|coded| { body.truncate(from); body.extend(coded); }).is_some()
+    });
+    match read {
+        true => resp.body = body,
+        false => resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None })),
     }
 }
 
@@ -1600,17 +1608,20 @@ fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
     let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && sends_files(stream);
-    let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { file.len.min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
-    let (time, mut ending, mut lead) = (send_timeout(asked.1), Some(ending), &resp.lead[..]);
+    let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
+    let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
+    let (mut parts, none) = (resp.parts.iter(), &[][..]);
+    let (mut lead, mut raw) = if resp.parts.is_empty() { (&resp.lead[..], none) } else { (none, &resp.lead[..]) };
     let written = async {
         if direct {
-            in_chunk(chunked, lead.len() + file.len as usize, &mut size, &mut tail);
+            in_chunk(chunked, length, &mut size, &mut tail);
             if let Some(ending) = ending.take().filter(|_| chunked) { trailers = ending(resp, &mut tail); }
-            let sent = send_direct(stream, (&[head, &size, lead], &tail), &file, &mut pace, asked).await;
-            passed = pace.sent.saturating_sub(head.len() + size.len()).min(lead.len() + file.len as usize);
+            let sent = send_direct(stream, (&[head, &size, &resp.lead], &tail), &mut file, parts, &mut pace, asked).await;
+            passed = pace.sent.saturating_sub(head.len() + size.len()).min(length);
             return sent
         }
         loop {
+            if raw.is_empty() && file.len == 0 && let Some((head, start, len)) = parts.next() { (raw, file.start, file.len) = (head, *start, *len); }
             let align = file.directio as u64;
             let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
             let piece = if lead.is_empty() {
@@ -1624,18 +1635,18 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
                 if let Some(c) = &mut file.coder {
                     let Ok(is) = c.code(piece, false, false) else { return false };
                     all = is;
-                    if all && file.len == 0 && c.end().is_err() { return false }
+                    if all && file.len == 0 && parts.len() == 0 && c.end().is_err() { return false }
                     part = c.ready();
                 }
-                let last = all && file.len == 0;
-                in_chunk(chunked, part.len(), &mut size, &mut tail);
+                let last = all && file.len == 0 && parts.len() == 0;
+                in_chunk(chunked, raw.len() + part.len(), &mut size, &mut tail);
                 if let Some(ending) = ending.take_if(|_| chunked && last) { trailers = ending(resp, &mut tail); }
-                if last || !part.is_empty() {
+                if last || !raw.is_empty() || !part.is_empty() {
                     if let Some(tcp) = stream.tcp().filter(|_| last && asked.1.tcp_nodelay) { set_nodelay(tcp, asked.0); }
-                    let (before, sent) = (pace.sent, send_watched(stream, &[head, &size, part, &tail], &mut pace, time).await);
-                    passed += (pace.sent - before).saturating_sub(head.len() + size.len()).min(part.len());
+                    let (before, sent) = (pace.sent, send_watched(stream, &[head, &size, raw, part, &tail], &mut pace, time).await);
+                    passed += (pace.sent - before).saturating_sub(head.len() + size.len()).min(raw.len() + part.len());
                     if !sent || last { return sent }
-                    head = &[];
+                    (head, raw) = (&[], &[]);
                 }
                 if let Some(c) = &mut file.coder { c.written(); }
                 if all { break }
@@ -1646,56 +1657,13 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
     (written, (pace.sent, passed), trailers)
 }
 
-async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
+async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &mut FileBody, mut parts: std::slice::Iter<'_, (Vec<u8>, u64, u64)>, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
     let (tcp, ssl) = match stream { Stream::Tcp(tcp) => (tcp, ""), Stream::Ktls(k) => (k.tcp(), "SSL_"), _ => return false };
-    let lead = before.iter().map(|b| b.len()).sum::<usize>();
-    let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
-    let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
     let sent = async {
-        let mut at = 0;
-        while at < total {
-            let (from, to) = (at, at + pace.allowed(total - at).await.min(chunk));
-            let failed = loop {
-                if at >= to { break None }
-                let sent = if at < lead {
-                    let mut past = 0;
-                    tcp.try_write_vectored(&before.map(|b| {
-                        let within = |n: usize| n.saturating_sub(past).min(b.len());
-                        let part = &b[within(at)..within(to)];
-                        past += b.len();
-                        std::io::IoSlice::new(part)
-                    }))
-                } else if at < end {
-                    let start = file.start as usize + at - lead;
-                    let n = ((start + to.min(end) - at).next_multiple_of(4096) - start).min(end - at);
-                    crate::stream::sendfile(tcp, &file.file, start as u64, n)
-                } else {
-                    tcp.try_write(&after[at - end..to - end])
-                };
-                match sent {
-                    Ok(0) => break Some(std::io::ErrorKind::UnexpectedEof.into()),
-                    Ok(n) => at += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => break Some(e),
-                }
-            };
-            pace.wrote(at - from);
-            match failed {
-                None if at < total => tokio::task::yield_now().await,
-                None => {}
-                Some(e) if e.raw_os_error() == Some(libc::EBUSY) && !ssl.is_empty() => tokio::task::yield_now().await,
-                Some(e) if e.kind() == std::io::ErrorKind::WouldBlock => if !matches!(within(send_timeout(level), tcp.writable()).await, Some(Ok(()))) { return false },
-                Some(e) => {
-                    let path = path_text(&file.path);
-                    match (e.raw_os_error(), ssl) {
-                        (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
-                        (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
-                        (Some(_), "") => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
-                        (Some(n), _) => log_at(level, r, ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e)), ""),
-                    }
-                    return false
-                }
-            }
+        if !send_part((tcp, ssl), (before, if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
+        while let Some((lead, start, len)) = parts.next() {
+            (file.start, file.len) = (*start, *len);
+            if !send_part((tcp, ssl), (&[lead, &[], &[]], if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
         }
         true
     };
@@ -1705,6 +1673,58 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), fil
     if level.tcp_nopush { let _ = socket.set_tcp_cork(false); }
     if level.tcp_nodelay { set_nodelay(tcp, r); }
     sent
+}
+
+async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
+    let lead = before.iter().map(|b| b.len()).sum::<usize>();
+    let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
+    let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
+    let mut at = 0;
+    while at < total {
+        let (from, to) = (at, at + pace.allowed(total - at).await.min(chunk));
+        let failed = loop {
+            if at >= to { break None }
+            let sent = if at < lead {
+                let mut past = 0;
+                tcp.try_write_vectored(&before.map(|b| {
+                    let within = |n: usize| n.saturating_sub(past).min(b.len());
+                    let part = &b[within(at)..within(to)];
+                    past += b.len();
+                    std::io::IoSlice::new(part)
+                }))
+            } else if at < end {
+                let start = file.start as usize + at - lead;
+                let n = ((start + to.min(end) - at).next_multiple_of(4096) - start).min(end - at);
+                crate::stream::sendfile(tcp, &file.file, start as u64, n)
+            } else {
+                tcp.try_write(&after[at - end..to - end])
+            };
+            match sent {
+                Ok(0) => break Some(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Some(e),
+            }
+        };
+        pace.wrote(at - from);
+        match failed {
+            None if at < total => tokio::task::yield_now().await,
+            None => {}
+            Some(e) if e.raw_os_error() == Some(libc::EBUSY) && !ssl.is_empty() => tokio::task::yield_now().await,
+            Some(e) if e.kind() == std::io::ErrorKind::WouldBlock => if !matches!(within(send_timeout(level), tcp.writable()).await, Some(Ok(()))) { return false },
+            Some(e) => {
+                let path = path_text(&file.path);
+                match (e.raw_os_error(), ssl) {
+                    (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
+                    (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
+                    (Some(_), "") => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                    (Some(n), _) => log_at(level, r, ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                }
+                return false
+            }
+        }
+    }
+    true
 }
 
 fn sends_files(stream: &Stream) -> bool {
@@ -4177,12 +4197,21 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
         }
         return;
     }
-    load(r, level, resp);
     let boundary = format!("{:020}", crate::shm::temp_number(1));
     let ctype = resp.ctype.as_ref().map_or_else(String::new, |t| format!("Content-Type: {t}\r\n"));
+    let head = |start: u64, end: u64| format!("\r\n--{boundary}\r\n{ctype}Content-Range: bytes {start}-{}/{len}\r\n\r\n", end - 1);
+    if let Some(file) = &mut resp.file {
+        let (from, lead) = (file.start, std::mem::take(&mut resp.lead));
+        let past = |at: u64| at.saturating_sub(lead.len() as u64);
+        let mut parts = ranges.into_iter().map(|(start, end)| ([head(start, end).as_bytes(), &lead[(start - past(start)) as usize..(end - past(end)) as usize]].concat(), from + past(start), past(end) - past(start)));
+        if let Some(first) = parts.next() { (resp.lead, file.start, file.len) = first; }
+        resp.parts = parts.chain([(format!("\r\n--{boundary}--\r\n").into_bytes(), 0, 0)]).collect();
+        resp.ctype = Some(format!("multipart/byteranges; boundary={boundary}").into());
+        return;
+    }
     let mut body = Vec::new();
     for (start, end) in ranges {
-        body.extend_from_slice(format!("\r\n--{boundary}\r\n{ctype}Content-Range: bytes {start}-{}/{len}\r\n\r\n", end - 1).as_bytes());
+        body.extend_from_slice(head(start, end).as_bytes());
         body.extend_from_slice(resp.bytes().get(start as usize..end as usize).unwrap_or_default());
     }
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
@@ -12369,9 +12398,31 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let coder = Some(Box::new(Coder::recode(&table)));
         let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
-        range(&request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1, &Level::default(), &mut resp);
+        let r = request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1;
+        range(&r, &Level::default(), &mut resp);
+        let length = resp.len();
+        load(&r, &Level::default(), &mut resp);
+        assert_eq!(resp.body.len(), length);
         let body = String::from_utf8_lossy(&resp.body).into_owned();
         assert!(resp.status == 206 && body.contains("\r\n\r\nY000YYYYYY\r\n") && body.contains("\r\n\r\nY001YYYYYY\r\n"), "{body}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ranges_count_the_bytes_before_the_file() {
+        let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
+        std::fs::write(&path, b"..0123456789").unwrap();
+        for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
+            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0 }));
+            let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
+            let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
+            range(&r, &Level::default(), &mut resp);
+            let length = resp.len();
+            load(&r, &Level::default(), &mut resp);
+            let body = String::from_utf8_lossy(&resp.body).into_owned();
+            let parts: Vec<_> = body.split("\r\n\r\n").skip(1).map(|p| p.split("\r\n").next().unwrap()).collect();
+            assert_eq!((resp.status, resp.body.len(), parts), (206, length, wanted.to_vec()), "{body}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 
