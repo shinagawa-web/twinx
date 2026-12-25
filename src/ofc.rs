@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -35,7 +35,7 @@ impl From<File> for Handle {
 pub struct Cache { max: usize, inactive: u64, files: Mutex<Files> }
 
 #[derive(Debug, Default)]
-struct Files { map: HashMap<OsString, Entry>, tick: u64, due: u64 }
+struct Files { map: HashMap<Arc<OsStr>, Entry>, order: BTreeMap<u64, Arc<OsStr>>, tick: u64, due: u64 }
 
 #[derive(Debug)]
 struct Entry { state: State, walk: Option<Walk>, created: u64, accessed: u64, uses: u64, order: u64 }
@@ -54,6 +54,27 @@ fn state(got: &std::io::Result<(Arc<File>, Metadata)>, errors: bool) -> Option<S
     }
 }
 
+impl Files {
+    fn insert(&mut self, path: &OsStr, entry: Entry) {
+        let path: Arc<OsStr> = path.into();
+        self.order.insert(entry.order, path.clone());
+        self.map.insert(path, entry);
+    }
+
+    fn remove(&mut self, path: &OsStr) {
+        if let Some(e) = self.map.remove(path) { self.order.remove(&e.order); }
+    }
+}
+
+impl Entry {
+    fn used(&mut self, order: &mut BTreeMap<u64, Arc<OsStr>>, now: u64, tick: u64) {
+        self.accessed = now;
+        if self.order == tick { return }
+        if let Some(path) = order.remove(&self.order) { order.insert(tick, path); }
+        self.order = tick;
+    }
+}
+
 impl Cache {
     pub fn new(max: usize, inactive: u64) -> Cache {
         Cache { max, inactive, files: Mutex::new(Files::default()) }
@@ -63,6 +84,7 @@ impl Cache {
         let open = |p: &Path| open(p).map(|(file, meta)| (Arc::new(file), meta));
         let shared = |(file, meta)| (Handle::Shared(file), meta);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let files = &mut *files;
         files.tick += 1;
         let tick = files.tick;
         match files.map.get_mut(path.as_os_str()) {
@@ -71,8 +93,8 @@ impl Cache {
                 let valid = now.saturating_sub(e.created) < u.valid && e.walk == walk;
                 if let State::Open(file, meta) = &e.state && valid && e.uses >= u.min_uses {
                     let got = shared((file.clone(), meta.clone()));
-                    (e.accessed, e.order) = (now, tick);
-                    if now > files.due { self.expire(&mut files, now, 1) }
+                    e.used(&mut files.order, now, tick);
+                    if now > files.due { self.expire(files, now, 1) }
                     return Ok(got)
                 }
                 let got = match &e.state {
@@ -88,7 +110,7 @@ impl Cache {
                 };
                 if let Some(got) = got {
                     match state(&got, u.errors) {
-                        None => { files.map.remove(path.as_os_str()); return got.map(shared) }
+                        None => { files.remove(path.as_os_str()); return got.map(shared) }
                         Some(s) => (e.state, e.created, e.walk) = (s, now, walk),
                     }
                 }
@@ -96,29 +118,29 @@ impl Cache {
             None => {
                 let got = open(path);
                 let Some(s) = state(&got, u.errors) else { return got.map(shared) };
-                if files.map.len() >= self.max { self.expire(&mut files, now, 0) }
-                files.map.insert(path.as_os_str().to_owned(), Entry { state: s, walk, created: now, accessed: now, uses: 1, order: tick });
+                if files.map.len() >= self.max { self.expire(files, now, 0) }
+                files.insert(path.as_os_str(), Entry { state: s, walk, created: now, accessed: now, uses: 1, order: tick });
             }
         }
         let e = files.map.get_mut(path.as_os_str()).expect("the entry just used");
-        (e.accessed, e.order) = (now, tick);
+        e.used(&mut files.order, now, tick);
         let got = match &e.state {
             State::Open(f, m) => Ok(shared((f.clone(), m.clone()))),
             State::Failed(errno) => Err(std::io::Error::from_raw_os_error(*errno)),
             State::Closed => unreachable!("an entry used is open or failed"),
         };
         if e.uses < u.min_uses && matches!(e.state, State::Open(..)) { e.state = State::Closed }
-        if now > files.due { self.expire(&mut files, now, 1) }
+        if now > files.due { self.expire(files, now, 1) }
         got
     }
 
     fn expire(&self, files: &mut Files, now: u64, mut n: u32) {
         while n < 3 {
-            let Some((path, accessed)) = files.map.iter().min_by_key(|e| e.1.order).map(|(p, e)| (p, e.accessed)) else { return };
+            let Some(oldest) = files.order.first_entry() else { return };
+            let accessed = files.map[oldest.get()].accessed;
             if n != 0 && now.saturating_sub(accessed) <= self.inactive { files.due = accessed.saturating_add(self.inactive); return }
             n += 1;
-            let path = path.clone();
-            files.map.remove(&path);
+            files.map.remove(&oldest.remove());
         }
     }
 
@@ -128,7 +150,7 @@ impl Cache {
     #[cfg(test)]
     fn cached(&self) -> Vec<(std::path::PathBuf, &'static str)> {
         let files = self.files.lock().unwrap();
-        let mut all: Vec<_> = files.map.iter().map(|(p, e)| (p.into(), match e.state { State::Open(..) => "open", State::Failed(_) => "failed", State::Closed => "closed" })).collect();
+        let mut all: Vec<_> = files.map.iter().map(|(p, e)| (p.as_ref().into(), match e.state { State::Open(..) => "open", State::Failed(_) => "failed", State::Closed => "closed" })).collect();
         all.sort();
         all
     }
@@ -242,5 +264,115 @@ mod tests {
         cache.open(&p[1], ON, 126, plain).unwrap();
         assert_eq!(cache.cached(), [(p[1].clone(), "open")]);
         assert_eq!(body(&Ok((first, std::fs::metadata(&p[0]).unwrap()))), "x");
+    }
+
+    fn in_step(cache: &Cache) {
+        let files = cache.files.lock().unwrap();
+        assert_eq!(files.map.len(), files.order.len());
+        for (order, path) in &files.order {
+            let (key, e) = files.map.get_key_value(path).expect("an entry for each path in the order");
+            assert_eq!(e.order, *order);
+            assert!(Arc::ptr_eq(key, path));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Kept { Open(u64), Failed(i32), Closed }
+
+    struct Listed { path: PathBuf, kept: Kept, created: u64, accessed: u64, uses: u64, order: u64 }
+
+    struct Model { max: usize, inactive: u64, due: u64, tick: u64, list: Vec<Listed> }
+
+    impl Model {
+        fn open(&mut self, path: &Path, u: Use, now: u64) -> Result<u64, i32> {
+            self.tick += 1;
+            let fresh = std::fs::metadata(path).map(|m| m.ino()).map_err(|e| e.raw_os_error().unwrap());
+            let at = self.list.iter().position(|e| e.path == path);
+            let held = at.map(|i| &self.list[i]).filter(|e| now - e.created < u.valid);
+            let (got, renewed) = match held.map(|e| e.kept) {
+                Some(Kept::Open(ino)) => (Ok(ino), false),
+                Some(Kept::Failed(errno)) => (Err(errno), false),
+                Some(Kept::Closed) | None => (fresh, true),
+            };
+            if renewed && got.is_err() && !u.errors {
+                if let Some(i) = at { self.list.remove(i); }
+                return got
+            }
+            let i = at.unwrap_or_else(|| {
+                if self.list.len() >= self.max { self.expire(now, 0) }
+                self.list.push(Listed { path: path.into(), kept: Kept::Closed, created: now, accessed: now, uses: 0, order: 0 });
+                self.list.len() - 1
+            });
+            let e = &mut self.list[i];
+            e.uses += 1;
+            (e.accessed, e.order) = (now, self.tick);
+            if renewed { e.created = now }
+            e.kept = match got {
+                Err(errno) => Kept::Failed(errno),
+                Ok(_) if e.uses < u.min_uses => Kept::Closed,
+                Ok(ino) => Kept::Open(ino),
+            };
+            if now > self.due { self.expire(now, 1) }
+            got
+        }
+
+        fn expire(&mut self, now: u64, from: u32) {
+            for n in from..3 {
+                let Some(i) = (0..self.list.len()).min_by_key(|&i| self.list[i].order) else { return };
+                let accessed = self.list[i].accessed;
+                if n != 0 && now - accessed <= self.inactive { self.due = accessed + self.inactive; return }
+                self.list.remove(i);
+            }
+        }
+
+        fn cached(&self) -> Vec<(PathBuf, &'static str)> {
+            let mut all: Vec<_> = self.list.iter().map(|e| (e.path.clone(), match e.kept { Kept::Open(_) => "open", Kept::Failed(_) => "failed", Kept::Closed => "closed" })).collect();
+            all.sort();
+            all
+        }
+    }
+
+    fn against_the_model(name: &str, max: usize, inactive: u64, seed: u64) -> Cache {
+        let d = dir(name);
+        let names: Vec<_> = (0..300).map(|i| d.join(i.to_string())).collect();
+        for p in names.iter().step_by(2) { std::fs::write(p, "x").unwrap() }
+        let mut state = seed;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let cache = Cache::new(max, inactive);
+        let mut model = Model { max, inactive, due: 0, tick: 0, list: Vec::new() };
+        let mut now = 100;
+        for _ in 0..10_000 {
+            if random(4) == 0 { now += random(4) }
+            let among = if random(2) == 0 { 30 } else { 300 };
+            let p = &names[random(among) as usize];
+            if random(8) == 0 && std::fs::remove_file(p).is_err() { std::fs::write(p, "x").unwrap() }
+            let u = Use { valid: 20, min_uses: 1 + random(2), errors: random(2) == 0 };
+            let got = cache.open(p, u, now, plain).map(|(_, m)| m.ino()).map_err(|e| e.raw_os_error().unwrap());
+            assert_eq!(got, model.open(p, u, now));
+            assert_eq!(cache.cached(), model.cached());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        cache
+    }
+
+    #[test]
+    fn random_uses_keep_what_a_search_of_the_whole_list_keeps() {
+        against_the_model("model-max", 50, 1000, 1);
+        against_the_model("model-inactive", 1000, 25, 2);
+        against_the_model("model-both", 60, 40, 3);
+    }
+
+    #[test]
+    fn the_entries_and_their_order_hold_the_same_paths() {
+        in_step(&against_the_model("step-max", 50, 1000, 4));
+        in_step(&against_the_model("step-inactive", 1000, 25, 5));
+        let one = against_the_model("step-one", 1, 40, 6);
+        in_step(&one);
+        assert!(one.cached().len() <= 1);
     }
 }
