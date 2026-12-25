@@ -83,8 +83,8 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let backlog = |addr| backlogs.get(&addr).copied().or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
     let ipv6only_off: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ipv6only_off).filter(|o| !o.1).map(|o| o.0).collect();
     let ipv6only = |addr| !ipv6only_off.contains(&addr) && !listening(addr).ipv6only_off;
-    let sizes = first(config.servers.iter().flat_map(|s| &s.buffers));
-    let buffers = |addr| sizes.get(&addr).copied().unwrap_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)));
+    let sizes = first(config.servers.iter().flat_map(|s| &s.buffers).filter(|b| !b.1.0));
+    let buffers = |addr| sizes.get(&addr).map(|b| b.1).unwrap_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)));
     let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| !r.1).map(|r| r.0).collect();
     let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && (reused.contains(&addr) || listening(addr).reuseport);
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
@@ -131,7 +131,7 @@ pub(crate) fn distinct(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAdd
     addrs.filter(|a| seen.insert(*a)).collect()
 }
 
-fn first<'a, T: Copy + 'a>(given: impl Iterator<Item = &'a (SocketAddr, T)>) -> HashMap<SocketAddr, T> {
+pub(crate) fn first<'a, T: Copy + 'a>(given: impl Iterator<Item = &'a (SocketAddr, T)>) -> HashMap<SocketAddr, T> {
     let mut out = HashMap::new();
     for (addr, value) in given { out.entry(*addr).or_insert(*value); }
     out

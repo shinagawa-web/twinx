@@ -7,7 +7,7 @@ fn listen_backlog() {
     assert_eq!(c.servers[0].backlogs, vec![(addr, 1024)]);
     assert!(c.servers[1].backlogs.is_empty());
     let c = build_text("events {} http { server { listen 127.0.0.1:8080 sndbuf=32k; listen 127.0.0.1:8082 rcvbuf=8k sndbuf=1m; } server { listen 127.0.0.1:8081; } }").unwrap();
-    assert_eq!(c.servers[0].buffers, vec![(addr, [None, Some(32768)]), ("127.0.0.1:8082".parse().unwrap(), [Some(8192), Some(1 << 20)])]);
+    assert_eq!(c.servers[0].buffers, vec![(addr, (false, [None, Some(32768)])), ("127.0.0.1:8082".parse().unwrap(), (false, [Some(8192), Some(1 << 20)]))]);
     assert!(c.servers[1].buffers.is_empty());
     for bad in ["x", "0"] {
         let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();

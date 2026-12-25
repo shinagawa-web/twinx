@@ -216,7 +216,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub defaults_at: Vec<(K::Addr, String)>,
     pub quic_defaults: Vec<K::Addr>,
     pub backlogs: Vec<(K::Addr, i32)>,
-    pub buffers: Vec<(K::Addr, [Option<K::Size>; 2])>,
+    pub buffers: Vec<(K::Addr, (bool, [Option<K::Size>; 2]))>,
     pub ipv6only_off: Vec<(K::Addr, bool)>,
     pub reuseport: Vec<(K::Addr, bool)>,
     pub sockopts: Vec<(K::Addr, SockOpts)>,
