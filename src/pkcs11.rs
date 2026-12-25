@@ -92,8 +92,14 @@ pub struct PrivateKey {
     pub public: PublicParts,
 }
 
-fn modules() -> &'static Mutex<Vec<(PathBuf, Pkcs11)>> {
-    static MODULES: OnceLock<Mutex<Vec<(PathBuf, Pkcs11)>>> = OnceLock::new();
+struct Module {
+    path: PathBuf,
+    ctx: Pkcs11,
+    pid: u32,
+}
+
+fn modules() -> &'static Mutex<Vec<Module>> {
+    static MODULES: OnceLock<Mutex<Vec<Module>>> = OnceLock::new();
     MODULES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -101,18 +107,27 @@ fn already(e: &Error, rv: RvError) -> bool {
     matches!(e, Error::Pkcs11(r, _) if *r == rv)
 }
 
+fn initialize(ctx: &Pkcs11) -> Result<(), Error> {
+    match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+        Err(e) if already(&e, RvError::CryptokiAlreadyInitialized) => Ok(()),
+        done => done,
+    }
+}
+
 pub fn open_module(path: &Path) -> Result<Pkcs11, String> {
+    let failed = |e: Error| format!("cannot initialize PKCS#11 module \"{}\": {e}", path.display());
+    let pid = std::process::id();
     let mut list = modules().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, ctx)) = list.iter().find(|(p, _)| p == path) {
-        return Ok(ctx.clone());
+    if let Some(module) = list.iter_mut().find(|m| m.path == path) {
+        if module.pid != pid {
+            initialize(&module.ctx).map_err(failed)?;
+            module.pid = pid;
+        }
+        return Ok(module.ctx.clone());
     }
     let ctx = Pkcs11::new(path).map_err(|e| format!("cannot load PKCS#11 module \"{}\": {e}", path.display()))?;
-    match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-        Ok(()) => {}
-        Err(e) if already(&e, RvError::CryptokiAlreadyInitialized) => {}
-        Err(e) => return Err(format!("cannot initialize PKCS#11 module \"{}\": {e}", path.display())),
-    }
-    list.push((path.to_path_buf(), ctx.clone()));
+    initialize(&ctx).map_err(failed)?;
+    list.push(Module { path: path.to_path_buf(), ctx: ctx.clone(), pid });
     Ok(ctx)
 }
 
@@ -177,11 +192,7 @@ impl Token {
                 std::mem::forget(stale);
             }
             if self.pid != 0 {
-                match self.ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-                    Ok(()) => {}
-                    Err(e) if already(&e, RvError::CryptokiAlreadyInitialized) => {}
-                    Err(e) => return Err(format!("cannot initialize PKCS#11 module: {e}")),
-                }
+                initialize(&self.ctx).map_err(|e| format!("cannot initialize PKCS#11 module: {e}"))?;
             }
             self.pid = pid;
         }
