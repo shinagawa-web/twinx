@@ -100,15 +100,26 @@ pub fn bind(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+fn addresses(config: &Config) -> Vec<SocketAddr> {
+    crate::http::distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1).map(|a| a.0))
+}
+
+fn ipv6only(config: &Config, addr: SocketAddr) -> bool {
+    !config.servers.iter().any(|s| s.ipv6only_off.contains(&(addr, true)))
+}
+
+pub fn test(config: &Config) -> Result<(), String> {
+    addresses(config).into_iter().try_for_each(|addr| crate::http::try_bind(addr, socket2::Type::DGRAM, ipv6only(config, addr), false))
+}
+
 fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
-    let addrs = crate::http::distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1).map(|a| a.0));
+    let addrs = addresses(config);
     let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| r.1).map(|r| r.0).collect();
     let reuseport = |addr: SocketAddr| reused.contains(&addr);
-    let ipv6only = |addr: SocketAddr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&(addr, true)));
     let sizes = crate::http::first(config.servers.iter().flat_map(|s| &s.buffers).filter(|b| b.1.0));
     let buffers = |addr: SocketAddr| sizes.get(&addr).map(|b| b.1).unwrap_or_default();
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr), ipv6only(addr), buffers(addr)), |o| -> std::io::Result<UdpSocket> {
+    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr), ipv6only(config, addr), buffers(addr)), |o| -> std::io::Result<UdpSocket> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         resize(&socket2::SockRef::from(&o.0), buffers(addr))?;
         o.0.try_clone()
