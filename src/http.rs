@@ -1554,6 +1554,7 @@ pub(crate) struct Response {
     vary: bool,
     tunnel: Option<Box<(Stream, String, Instant)>>,
     generated: bool,
+    refused: bool,
     upstream: crate::vars::Lines,
     internal: Option<Box<(String, Goal)>>,
     upstream_addr: Option<String>,
@@ -4121,7 +4122,7 @@ fn lend(resp: &mut Response) -> (Sent, Masked) {
         upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(),
         proxy_host: resp.proxy_host.take(), ..Sent::default()
     };
-    if resp.generated { return (sent, (None, None)) }
+    if resp.generated && !resp.refused { return (sent, (None, None)) }
     let time = sent.upstream_time.as_mut().and_then(|t| t.last_mut()).map(|t| t[2].take());
     let bytes = sent.upstream_bytes.as_mut().and_then(|b| b.last_mut()).map(|b| (std::mem::take(&mut b[0]), std::mem::take(&mut b[2])));
     (sent, (time, bytes))
@@ -4194,7 +4195,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         Begun::Answered(answered) => *answered,
         Begun::Found(found) => {
             let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
-            if precondition_fails(first, &answered.0) { *answered.0 = special(412); }
+            if precondition_fails(first, &answered.0) { refuse(&mut answered.0, 412); }
             (answered, Followed::default())
         }
     };
@@ -4637,7 +4638,7 @@ async fn post_action(server: &Server, r: &Request, level: &Level, client: Option
 fn not_modified(r: &Request, level: &Level, resp: &mut Response) {
     const CONDITIONS: &[&str] = &["if-match", "if-modified-since", "if-none-match", "if-unmodified-since"];
     if resp.status != 200 || resp.unconditional || !r.headers.iter().any(|h| CONDITIONS.iter().any(|c| h.0.eq_ignore_ascii_case(c))) { return; }
-    if precondition_fails(r, resp) { return *resp = special(412); }
+    if precondition_fails(r, resp) { return refuse(resp, 412); }
     let sent = |name: &str| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
     let (modified, etag) = (sent("last-modified").and_then(|t| expires::http_time(&t)), sent("etag"));
     let (ims, inm) = (header(r, "if-modified-since"), header(r, "if-none-match"));
@@ -4645,6 +4646,13 @@ fn not_modified(r: &Request, level: &Level, resp: &mut Response) {
     if (ims.is_none() && inm.is_none()) || ims.is_some_and(|t| !same(t)) || inm.is_some_and(|v| !etag_match(v, etag.as_deref(), true)) { return; }
     (resp.status, resp.ctype, resp.body, resp.cached, resp.file, resp.rest, resp.cut, resp.told) = (304, None, Vec::new(), None, None, None, None, None);
     resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("accept-ranges") && !h.0.eq_ignore_ascii_case("content-encoding"));
+}
+
+fn refuse(resp: &mut Response, status: u16) {
+    note_subrequest(resp, false);
+    if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { b[0] = 0; }
+    let Response { upstream, upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host, .. } = std::mem::take(resp);
+    *resp = Response { refused: true, upstream, upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host, ..special(status) };
 }
 
 fn precondition_fails(r: &Request, resp: &Response) -> bool {
@@ -4666,7 +4674,8 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
             let mut headers = std::mem::take(&mut resp.headers);
             headers.retain(|h| !["etag", "last-modified", "accept-ranges", "content-range"].contains(&h.0.to_ascii_lowercase().as_str()));
             headers.push(("Content-Range".into(), format!("bytes */{len}").into()));
-            *resp = Response { headers, ..special(416) };
+            refuse(resp, 416);
+            resp.headers = headers;
             return
         }
     };
