@@ -47,9 +47,11 @@ pub fn conflicting_names(host: &dyn Host, block: &[Directive], sockets: &[Vec<(S
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
                     conflicts.push((String::new(), format!("conflicting server name \"{n}\" on {}, ignored", written(blocks[i], addr))));
-                    continue;
                 }
-                keys.into_iter().for_each(|k| { taken.entry(k).or_insert(i); });
+                for k in keys {
+                    if taken.contains_key(&k) { break }
+                    taken.insert(k, i);
+                }
             }
         }
     }
