@@ -168,21 +168,21 @@ impl Builder<'_> {
             "grpc_pass" => {
                 let proxy = self.record_pass(PassModule::Grpc, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
+                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, true, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "uwsgi_pass" => {
                 let proxy = self.record_pass(PassModule::Uwsgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
+                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, true, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "scgi_pass" => {
                 let proxy = self.record_pass(PassModule::Scgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
+                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, true);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
@@ -272,7 +272,7 @@ impl Builder<'_> {
             }
             "fastcgi_pass" => {
                 self.record_pass(PassModule::Fastcgi, d).map_err(at)?;
-                level.fastcgi_id = Some(std::ptr::from_ref(d) as usize);
+                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (None, Some(std::ptr::from_ref(d) as usize), None);
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
@@ -281,7 +281,7 @@ impl Builder<'_> {
             }
             "memcached_pass" => {
                 self.record_pass(PassModule::Memcached, d).map_err(at)?;
-                level.memcached_id = Some(std::ptr::from_ref(d) as usize);
+                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (None, None, Some(std::ptr::from_ref(d) as usize));
             }
             "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
