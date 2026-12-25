@@ -59,13 +59,12 @@ fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
         if key_end - after > 32 || b.get(equals) != Some(&b'=') { return None }
         let open = space(equals + 1);
         let quote = *b.get(open).filter(|q| **q == b'"' || **q == b'\'')?;
-        let (mut value, mut j) = (Vec::new(), open + 1);
+        let (mut value, mut j, mut quoted) = (Vec::new(), open + 1, false);
         loop {
             match *b.get(j)? {
-                c if c == quote => break,
+                c if c == quote && !quoted => break,
                 _ if value.len() == value_len => return None,
-                b'\\' if b.get(j + 1) == Some(&quote) => { value.push(quote); j += 2 }
-                c => { value.push(c); j += 1 }
+                c => { quoted = c == b'\\' && !quoted; value.push(c); j += 1 }
             }
         }
         params.push((String::from_utf8_lossy(&b[after..key_end]).to_ascii_lowercase(), crate::vars::text(&value)));
@@ -81,7 +80,14 @@ fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> R
     let (b, mut out, mut i) = (crate::vars::raw(s), Vec::new(), 0);
     while i < b.len() {
         match b[i] {
-            b'\\' if b.get(i + 1) == Some(&b'$') => { out.push(b'$'); i += 2 }
+            b'\\' => {
+                match b.get(i + 1) {
+                    Some(c @ (b'\\' | b'\'' | b'"' | b'$')) => out.push(*c),
+                    Some(c) => out.extend([b'\\', *c]),
+                    None => {}
+                }
+                i += 2;
+            }
             b'$' => {
                 let braced = b.get(i + 1) == Some(&b'{');
                 let from = i + 1 + braced as usize;
@@ -177,7 +183,7 @@ mod tests {
         assert_eq!(parse(b"<!--#echo var=\"a", 256), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
         assert_eq!(parse(b"<!--# \techo var=\"a\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a".into())])]);
         assert_eq!(parse(b"<!--#  -->", 256), [Piece::Invalid]);
-        assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a\"b".into())])]);
+        assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a\\\"b".into())])]);
     }
 
     #[test]
