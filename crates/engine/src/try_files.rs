@@ -54,14 +54,22 @@ pub fn alias_refused<K: Kind>(level: &LevelOf<K>, rewritten: bool) -> bool {
     level.alias.is_some() && rewritten
 }
 
-pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf)> {
+pub fn tried<K: Kind>(tf: &TryFiles, level: &LevelOf<K>, uri: &str, render: impl Fn(&Template) -> String, is_dir: impl Fn(&Path) -> Option<bool>) -> Option<(String, PathBuf, bool)> {
     tf.files.iter().find_map(|(t, wants_dir)| {
         let name = name(t, &render);
         let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
         let rest = alias.and_then(|n| name.strip_prefix(uri.get(..n)?)).unwrap_or(&name);
         let path = under(&dir(level, &render), rest);
-        (is_dir(&path) == Some(*wants_dir)).then_some((name, path))
+        (is_dir(&path) == Some(*wants_dir)).then(|| (found(level, uri, rest, *wants_dir), path, *wants_dir))
     })
+}
+
+pub fn found<K: Kind>(level: &LevelOf<K>, uri: &str, rest: &str, wants_dir: bool) -> String {
+    match (&level.alias, level.alias_len) {
+        (Some(_), Some(n)) => format!("{}{rest}", uri.get(..n).unwrap_or_default()),
+        (Some(_), None) if wants_dir => uri.to_string(),
+        _ => rest.to_string(),
+    }
 }
 
 pub fn unaliased(name: &str, measured: usize, alias: Option<usize>, uri: &str) -> (String, String) {
@@ -101,7 +109,7 @@ mod tests {
         let tf = try_files(&Default::default(), &["/a".into(), "/b/".into(), "/c".into(), "=404".into()]).unwrap();
         let level = LevelOf::<Plain> { root: "/r".into(), ..LevelOf::default() };
         let test = files(&[("/r/a", true), ("/r/b", true), ("/r/c", false)]);
-        assert_eq!(tried(&tf, &level, "/x", rendered, &test), Some(("/b".to_string(), PathBuf::from("/r/b"))));
+        assert_eq!(tried(&tf, &level, "/x", rendered, &test), Some(("/b".to_string(), PathBuf::from("/r/b"), true)));
         assert_eq!(tried(&tf, &level, "/x", rendered, files(&[("/r/a", true)])), None);
     }
 
@@ -111,13 +119,21 @@ mod tests {
         let level = LevelOf::<Plain> { alias: Some("/al/".into()), alias_len: Some(3), ..LevelOf::default() };
         let named = |value: &'static str| move |t: &Template| if matches!(t.0.first(), Some(Part::Var(_))) { value.to_string() } else { rendered(t) };
         let test = files(&[("/al/f", false), ("/al//l", false)]);
-        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), &test), Some(("/l/f".to_string(), PathBuf::from("/al/f"))));
-        assert_eq!(tried(&tf, &level, "/l/x", named("/l"), &test), Some(("/l".to_string(), PathBuf::from("/al//l"))));
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), &test), Some(("/l/f".to_string(), PathBuf::from("/al/f"), false)));
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l"), &test), Some(("/l//l".to_string(), PathBuf::from("/al//l"), false)));
         assert_eq!(tried(&tf, &level, "/l/x", named("/none"), &test), None);
-        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), files(&[("/al//l/f", false)])), Some(("/l/f".to_string(), PathBuf::from("/al//l/f"))));
+        assert_eq!(tried(&tf, &level, "/l/x", named("/l/f"), files(&[("/al//l/f", false)])), Some(("/l//l/f".to_string(), PathBuf::from("/al//l/f"), false)));
         assert_eq!(dir(&level, rendered), PathBuf::from("/al/"));
         let level = LevelOf::<Plain> { root: "/fixed".into(), root_vars: Some(Template::parse("/w$uri").unwrap()), ..LevelOf::default() };
         assert_eq!(dir(&level, rendered), PathBuf::from("/w/v"));
+    }
+
+    #[test]
+    fn a_directory_found_with_a_regex_alias_keeps_the_uri() {
+        let level = |alias: Option<&str>| LevelOf::<Plain> { alias: alias.map(Into::into), ..LevelOf::default() };
+        assert_eq!(found(&level(Some("/al")), "/x/q", "/d", true), "/x/q");
+        assert_eq!(found(&level(Some("/al")), "/x/q", "/f", false), "/f");
+        assert_eq!(found(&level(None), "/x/q", "/d", true), "/d");
     }
 
     #[test]

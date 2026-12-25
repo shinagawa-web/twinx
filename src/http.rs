@@ -3942,10 +3942,10 @@ fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> (Response, Option<Request>) {
     if let Some(refused) = alias_refused(level, r, prefix) { return (refused, None) }
-    if let Some((name, path)) = tried_file(tf, level, r) {
-        let to = Request { uri: name, ..r.clone() };
+    if let Some((uri, path, is_dir)) = tried_file(tf, level, r) {
+        let to = Request { uri, ..r.clone() };
         let resp = upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
-        return (resp, Some(found_request(level, r, to)));
+        return (resp, Some(found_request(level, r, to, is_dir)));
     }
     let resp = match &tf.fallback {
         Fallback::Status(code) => special(*code),
@@ -3954,12 +3954,9 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     (resp, None)
 }
 
-fn found_request(level: &Level, r: &Request, mut to: Request) -> Request {
-    match (&level.alias, level.alias_len.and_then(|n| r.uri.get(..n))) {
-        (None, _) => {}
-        (Some(_), Some(prefix)) => if !to.uri.starts_with(prefix) { to.uri.insert_str(0, prefix); },
-        (Some(_), None) if to.uri.ends_with('/') => to.uri.clone_from(&r.uri),
-        (Some(_), None) => if let Some(files) = r.shared.files.borrow_mut().as_mut() { files.alias_len = Some(0); },
+fn found_request(level: &Level, r: &Request, mut to: Request, is_dir: bool) -> Request {
+    if level.alias.is_some() && level.alias_len.is_none() && !is_dir {
+        if let Some(files) = r.shared.files.borrow_mut().as_mut() { files.alias_len = Some(0); }
     }
     if to.args_at() != r.args_at() { to.target = r.args_at().map_or_else(|| to.uri.clone(), |at| to.uri.clone() + &r.target[at..]); }
     to
@@ -3972,7 +3969,7 @@ fn try_files_name(t: &Template, level: &Level, r: &Request) -> String {
     twinx_engine::try_files::unaliased(&name, measured, alias, &r.uri).1
 }
 
-fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
+fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf, bool)> {
     twinx_engine::try_files::tried(tf, level, &r.uri, |t| t.render(r, &Sent::default()), |p| tested(level, r, p).ok().map(|m| m.is_dir()))
 }
 
