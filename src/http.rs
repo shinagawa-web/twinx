@@ -1621,7 +1621,7 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
             return sent
         }
         loop {
-            if file.len == 0 && let Some((head, start, len)) = parts.next() { (raw, file.start, file.len) = (head, *start, *len); }
+            if raw.is_empty() && file.len == 0 && let Some((head, start, len)) = parts.next() { (raw, file.start, file.len) = (head, *start, *len); }
             let align = file.directio as u64;
             let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
             let piece = if lead.is_empty() {
@@ -4201,8 +4201,9 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     let ctype = resp.ctype.as_ref().map_or_else(String::new, |t| format!("Content-Type: {t}\r\n"));
     let head = |start: u64, end: u64| format!("\r\n--{boundary}\r\n{ctype}Content-Range: bytes {start}-{}/{len}\r\n\r\n", end - 1);
     if let Some(file) = &mut resp.file {
-        let from = file.start;
-        let mut parts = ranges.into_iter().map(|(start, end)| (head(start, end).into_bytes(), from + start, end - start));
+        let (from, lead) = (file.start, std::mem::take(&mut resp.lead));
+        let past = |at: u64| at.saturating_sub(lead.len() as u64);
+        let mut parts = ranges.into_iter().map(|(start, end)| ([head(start, end).as_bytes(), &lead[(start - past(start)) as usize..(end - past(end)) as usize]].concat(), from + past(start), past(end) - past(start)));
         if let Some(first) = parts.next() { (resp.lead, file.start, file.len) = first; }
         resp.parts = parts.chain([(format!("\r\n--{boundary}--\r\n").into_bytes(), 0, 0)]).collect();
         resp.ctype = Some(format!("multipart/byteranges; boundary={boundary}").into());
@@ -12404,6 +12405,24 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(resp.body.len(), length);
         let body = String::from_utf8_lossy(&resp.body).into_owned();
         assert!(resp.status == 206 && body.contains("\r\n\r\nY000YYYYYY\r\n") && body.contains("\r\n\r\nY001YYYYYY\r\n"), "{body}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ranges_count_the_bytes_before_the_file() {
+        let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
+        std::fs::write(&path, b"..0123456789").unwrap();
+        for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
+            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0 }));
+            let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
+            let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
+            range(&r, &Level::default(), &mut resp);
+            let length = resp.len();
+            load(&r, &Level::default(), &mut resp);
+            let body = String::from_utf8_lossy(&resp.body).into_owned();
+            let parts: Vec<_> = body.split("\r\n\r\n").skip(1).map(|p| p.split("\r\n").next().unwrap()).collect();
+            assert_eq!((resp.status, resp.body.len(), parts), (206, length, wanted.to_vec()), "{body}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 
