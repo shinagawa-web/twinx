@@ -1539,6 +1539,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let mut download = Pace::new(rate(&server.download_rate));
     d.inbox.limit(rate(&server.upload_rate));
     let mut waiting: Option<Vec<u8>> = None;
+    let mut idle = tokio::time::Instant::now();
     let counts = |requests: usize, responses: usize| format!("packets from/to client:{requests}/{responses}, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     loop {
         while let Some(data) = d.inbox.take() {
@@ -1581,8 +1582,15 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 session.error(&server.error_log, INFO, "disconnected on shutdown", false);
                 break
             }
-            () = tokio::time::sleep(server.timeout) => {
-                if !d.inbox.is_empty() { continue }
+            () = tokio::time::sleep_until(after(idle, server.timeout)) => {
+                if let Some(end) = download.ready.max(d.inbox.pause()).filter(|end| *end > idle) {
+                    idle = end;
+                    continue
+                }
+                if !d.inbox.is_empty() {
+                    idle = tokio::time::Instant::now();
+                    continue
+                }
                 if answered(responses) {
                     session.info(&server.error_log, || format!("udp timed out, {}", counts(requests, responses)), false);
                 } else {
@@ -1593,6 +1601,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                 break
             }
         }
+        idle = tokio::time::Instant::now();
     }
     session.free(failed);
     let mut u = session.upstream.borrow_mut();
@@ -1608,7 +1617,7 @@ pub struct Pace {
     pub rate: u64,
     start: u64,
     done: u64,
-    ready: Option<tokio::time::Instant>,
+    pub ready: Option<tokio::time::Instant>,
 }
 
 fn wall_seconds() -> u64 {
@@ -1625,7 +1634,6 @@ impl Pace {
         loop {
             if let Some(at) = self.ready {
                 tokio::time::sleep_until(at).await;
-                self.ready = None;
             }
             if let Some(n) = self.left() { return want.min(n) }
         }
@@ -1634,7 +1642,6 @@ impl Pace {
     pub fn left(&mut self) -> Option<usize> {
         if self.rate == 0 { return Some(usize::MAX) }
         if self.ready.is_some_and(|at| tokio::time::Instant::now() < at) { return None }
-        self.ready = None;
         let limit = i128::from(self.rate) * i128::from(wall_seconds() - self.start + 1) - i128::from(self.done);
         if limit > 0 { return Some(usize::try_from(limit).unwrap_or(usize::MAX)) }
         let wait = u64::try_from(-limit * 1000 / i128::from(self.rate) + 1).unwrap_or(u64::MAX);
@@ -1664,21 +1671,16 @@ struct Way {
     flush: bool,
     end: Reading,
     pace: Pace,
-    held: Option<tokio::time::Instant>,
 }
 
 impl Way {
     fn new(rate: u64, buffer: usize) -> Way {
-        Way { buffer: vec![0; buffer], pos: 0, last: 0, flush: false, end: Reading::Open, pace: Pace::new(rate), held: None }
+        Way { buffer: vec![0; buffer], pos: 0, last: 0, flush: false, end: Reading::Open, pace: Pace::new(rate) }
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>, from: &mut (impl AsyncRead + Unpin)) -> Option<usize> {
-        self.held = None;
         if !matches!(self.end, Reading::Open) || self.last == self.buffer.len() { return None }
-        let Some(allowed) = self.pace.left() else {
-            self.held = self.pace.ready;
-            return None;
-        };
+        let allowed = self.pace.left()?;
         let to = self.buffer.len().min(self.last.saturating_add(allowed));
         let mut room = ReadBuf::new(&mut self.buffer[self.last..to]);
         let got = match Pin::new(from).poll_read(cx, &mut room) {
@@ -1737,17 +1739,18 @@ pub enum Piped {
     TimedOut,
 }
 
+fn after(from: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    from.checked_add(timeout).unwrap_or(from + Duration::from_secs(86400 * 365 * 30))
+}
+
 pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
     let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
-    let after = |timeout: Duration| {
-        let now = tokio::time::Instant::now();
-        now.checked_add(timeout).unwrap_or(now + Duration::from_secs(86400 * 365 * 30))
-    };
-    let mut deadline = after(timeout);
+    let mut deadline = after(tokio::time::Instant::now(), timeout);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
     loop {
         let ended = std::future::poll_fn(|cx| {
+            let polled = tokio::time::Instant::now();
             let mut moved = false;
             if let Some(n) = upward.poll_read(cx, client) {
                 add(&traffic.received, n);
@@ -1777,14 +1780,17 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                 None => {}
             }
             if moved {
-                deadline = after(timeout);
+                deadline = after(tokio::time::Instant::now(), timeout);
                 return Poll::Ready(None);
             }
-            let next = [upward.held, downward.held].into_iter().flatten().fold(deadline, |a, b| a.min(b));
+            let pauses = [upward.pace.ready, downward.pace.ready];
+            deadline = pauses.into_iter().flatten().fold(deadline, |a, b| a.max(after(b, timeout)));
+            let pause = pauses.into_iter().flatten().filter(|at| *at > polled).min();
+            let next = pause.unwrap_or(deadline);
             if timer.deadline() != next { timer.as_mut().reset(next) }
             match timer.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(()) if next == deadline => Poll::Ready(Some(Piped::TimedOut)),
+                Poll::Ready(()) if pause.is_none() => Poll::Ready(Some(Piped::TimedOut)),
                 Poll::Ready(()) => {
                     timer.as_mut().reset(deadline);
                     Poll::Ready(None)
