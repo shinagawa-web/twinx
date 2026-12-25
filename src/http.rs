@@ -5711,7 +5711,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(e) = stale.take_if(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
     if let Some(e) = stale.take_if(|e| level.proxy_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
-        let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
+        let (p, tag, level, mut update, prefix) = (p.clone(), level as *const Level as usize, level.clone(), updater(r), prefix.to_string());
+        if let Some(shared) = Rc::get_mut(&mut update.shared) { shared.updated = Some(tag); }
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (cache.cloned(), key.to_string());
         *r.shared.background.borrow_mut() = Some(crate::clock::spawn_local(async move {
@@ -5825,7 +5826,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let upgrade = r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("upgrade"));
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or(Cow::Borrowed(host), |t| t.value(r, &sent))).to_string());
-    let tag = level as *const Level as usize;
+    let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
     let (mut last, mut waited, mut left) = (None, false, false);

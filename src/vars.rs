@@ -25,6 +25,7 @@ pub struct Shared {
     pub trailers: RefCell<Vec<(String, String)>>,
     pub cache_status: RefCell<Option<&'static str>>,
     pub updater: bool,
+    pub updated: Option<usize>,
     pub subrequest: bool,
     pub depth: u8,
     pub background: RefCell<Option<tokio::task::JoinHandle<()>>>,
@@ -119,12 +120,12 @@ impl Vars {
 impl Shared {
     pub fn next(&mut self) {
         let Shared {
-            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
+            number, unread, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, unlocated, steps, internal, body_read, timedout, reset_timedout, limit_req, limited, limit_conn, realip, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
-        (*updater, *subrequest, *depth) = (false, false, 0);
+        (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
         (err_status.set(0), evaluating.set(0));
         for flag in [nodelay, rewritten, unlocated, internal, body_read, timedout, reset_timedout, cycled] { flag.set(false); }
         vars.get_mut().forget();
@@ -1095,7 +1096,7 @@ pub(crate) mod tests {
     fn nothing_of_a_request_is_left_for_the_next() {
         let mut shared = Shared::default();
         let fresh = format!("{shared:?}");
-        (shared.number, shared.fd, shared.updater, shared.subrequest, shared.depth) = (7, Some(3), true, true, 1);
+        (shared.number, shared.fd, shared.updater, shared.updated, shared.subrequest, shared.depth) = (7, Some(3), true, Some(1), true, 1);
         shared.limit_rate.set(5);
         shared.steps.set(1);
         shared.err_status.set(502);
