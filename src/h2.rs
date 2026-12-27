@@ -555,10 +555,14 @@ fn head_text<T: AsRef<[u8]>>(line: &[u8], headers: impl Iterator<Item = (T, T)>)
 pub(crate) struct Decoded { pub asked: Asked, pub made: usize, pub authority: Option<Authority>, pub chunked: bool }
 
 pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8]) -> Option<Decoded> {
-    request_of(fields, end, version, false)
+    request_of(fields, end, version, false, false)
 }
 
-fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8], sound: bool) -> Option<Decoded> {
+pub(crate) fn request_cut_off<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, version: &[u8]) -> Option<Decoded> {
+    request_of(fields, false, version, false, true)
+}
+
+fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, end: bool, version: &[u8], sound: bool, cut_off: bool) -> Option<Decoded> {
     let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
     let (mut cookies, mut host, mut length, mut before, mut crumb, mut from, mut before_path) = (false, None, None, 0, None, None, false);
     for (name, value) in fields.clone() {
@@ -578,7 +582,7 @@ fn request_of<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone, en
     let scheme_char = |(i, &c): (usize, &u8)| c.is_ascii_alphabetic() || i > 0 && (c.is_ascii_digit() || b"+-.".contains(&c));
     let valid = scheme.iter().enumerate().all(scheme_char) && path.iter().all(|&c| c > 0x20 && c != 0x7f);
     let missing = end && length.and_then(|l| std::str::from_utf8(l).ok()?.parse::<u64>().ok()).is_some_and(|n| n > 0);
-    if !valid || missing || host.is_none() && authority.is_none() || authority.zip(host).is_some_and(|(a, h)| a != h) { return None }
+    if !valid || !cut_off && (missing || host.is_none() && authority.is_none() || authority.zip(host).is_some_and(|(a, h)| a != h)) { return None }
     let mut head = Block::spare();
     head.add(&[method, b" ", path, b" ", version], &[]);
     fields.clone().filter(|(name, _)| !name.starts_with(b":") && *name != b"cookie").for_each(|(name, value)| head.add(&[name], &[value]));
@@ -1024,7 +1028,7 @@ impl Connection {
         let (fields, error) = match done { Err(code) if dropped && !refused => (Block::default(), Some(code)), done => (done.map(|()| decoder.fields)?, None) };
         if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
-        let head = if dropped { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true) };
+        let head = if dropped { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true, false) };
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| h.chunked);
         let head = head.map(|h| (h.asked, h.made, h.authority));

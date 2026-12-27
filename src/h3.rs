@@ -988,14 +988,15 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session);
     let mut wait = Wait::default();
-    let (block, over, skip) = loop {
+    let (block, over, seen) = loop {
         let read = read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await;
         if matches!(&read, Err(broken) if !matches!(broken, Broken::Blocked(_) | Broken::Flood)) { session.count.add(0, spelled(&scan.seen(&frames.buf))); }
         match read {
             Err(Broken::Flood) => return session.flooded(" while reading client request", None),
-            Ok((HEADERS, block)) => break (block, false, false),
-            Err(Broken::Large) => break (Vec::new(), true, true),
-            Err(Broken::Invalid) => break (Vec::new(), false, true),
+            Ok((HEADERS, block)) => break (block, false, None),
+            Err(Broken::Large) => break (Vec::new(), true, Some(Block::default())),
+            Err(Broken::Invalid) => break (Vec::new(), false, Some(Block::default())),
+            Err(Broken::Order(..)) => break (Vec::new(), false, Some(scan.seen(&frames.buf))),
             Ok(_) => {}
             Err(Broken::Reset) => {
                 let _ = send.reset(NO_ERROR.into());
@@ -1021,7 +1022,8 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
             Err(broken @ (Broken::Late | Broken::Ended)) => return Box::pin(unread((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait, broken))).await,
         }
     };
-    let fields = if skip { Block::default() } else {
+    let skip = seen.is_some();
+    let mut fields = if let Some(seen) = seen { seen } else {
         match session.fields(&block, sid, &mut recv, &mut wait).await {
             Ok(Some(fields)) => fields,
             Ok(None) => Block::default(),
@@ -1032,10 +1034,10 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
             Err(_) => return Box::pin(unread((send, recv), from, session, (connected, number), (Block::default(), &wait, Broken::Late))).await,
         }
     };
-    session.count.add(0, spelled(&fields));
+    if !skip { session.count.add(0, spelled(&fields)); }
     let length = framed(block.len());
     recycle_small(block);
-    let empty = fields.ends.is_empty();
+    let empty = skip || fields.ends.is_empty();
     let ended = empty || frames.idle() && {
         let over = finished(&mut recv, &mut frames.buf).await;
         session.count.add(frames.buf.len(), 0);
@@ -1044,7 +1046,11 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let first = first_refusal(fields.fields(), number_of * size, session);
     let large = over || first == Some(Broken::Large);
     let declared: Option<u64> = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
-    let head = if large || first.is_some() || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
+    let disordered = if let Some(Broken::Order(at, _)) = first { fields.ends.truncate(at); true } else { false };
+    let head = if disordered { crate::h2::request_cut_off(fields.fields(), b"HTTP/3.0") } else if first.is_some() || large || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
+    if let Some(Broken::Order(_, why)) = first && (why != OUT_OF_ORDER || head.is_some()) {
+        session.log_request(&format!("client sent {why} while reading client request"), (&fields, false), &session.addrs(from));
+    }
     let named = fields.fields().any(|f| f.0 == b"host");
     let fields = (!ended).then_some(fields);
     let (request, made, authority, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None, false), |h| (h.asked, h.made, h.authority, h.chunked));
@@ -1061,7 +1067,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (taken, sent) = crate::h2::sending(buffer.saturating_add(crate::h2::PIPE + 1).saturating_sub(crate::h2::WAITING));
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
-    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, authority, large.then_some(494)), telling(0), sent.clone())));
+    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, authority, if large { Some(494) } else { disordered.then_some(400) }), telling(0), sent.clone())));
     let exchanging = async move {
         tokio::select! {
             biased;
@@ -1316,13 +1322,18 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Broken { Reset, Bad, Ended, Field(u32), Large, Blocked(u64), Invalid, Late, Flood }
+enum Broken { Reset, Bad, Ended, Field(u32), Large, Blocked(u64), Invalid, Order(usize, &'static str), Late, Flood }
 
-struct Headers<'a> { count: usize, most: usize, hosted: bool, session: Option<&'a Session> }
+const OUT_OF_ORDER: &str = "out of order pseudo-headers";
+
+#[derive(Default)]
+struct Order { read: usize, pseudo: [bool; 4], over: bool, broken: bool }
+
+struct Headers<'a> { count: usize, most: usize, hosted: bool, order: Order, session: Option<&'a Session> }
 
 impl From<usize> for Headers<'_> {
     fn from(most: usize) -> Self {
-        Headers { count: 0, most, hosted: false, session: None }
+        Headers { count: 0, most, hosted: false, order: Order::default(), session: None }
     }
 }
 
@@ -1333,7 +1344,25 @@ impl<'a> From<&'a Session> for Headers<'a> {
 }
 
 impl Headers<'_> {
+    fn ordered(&mut self, name: &[u8], value: &[u8]) -> Result<(), Broken> {
+        let Some(session) = self.session else { return Ok(()) };
+        let at = self.order.read;
+        self.order.read += 1;
+        if self.order.broken { return Ok(()) }
+        if name.starts_with(b":") {
+            let known = [&b":method"[..], b":scheme", b":path", b":authority"].iter().position(|p| *p == name);
+            if self.order.over && (known.is_some() || plain(name)) { return Err(Broken::Order(at, OUT_OF_ORDER)) }
+            self.order.broken = value.is_empty() || known.is_none_or(|i| std::mem::replace(&mut self.order.pseudo[i], true));
+            return Ok(())
+        }
+        if self.order.over || !plain(name) && session.ignores(name) { return Ok(()) }
+        self.order.over = true;
+        let absent = ["no \":method\" header", "no \":scheme\" header", "no \":path\" header"].into_iter().zip(self.order.pseudo).find(|(_, seen)| !seen);
+        absent.map_or(Ok(()), |(why, _)| Err(Broken::Order(at, why)))
+    }
+
     fn add(&mut self, name: &[u8], value: &[u8]) -> Result<(), Broken> {
+        self.ordered(name, value)?;
         if header(name) {
             if self.count >= self.most { return Err(Broken::Large) }
             self.count += 1;
@@ -1440,6 +1469,10 @@ fn line(buf: &[u8], at: &mut usize, limit: usize, table: &Table, base: u64, to: 
     }
     to.ends.push((named, to.bytes.len()));
     Ok(())
+}
+
+fn plain(name: &[u8]) -> bool {
+    name.strip_prefix(b":").unwrap_or(name).iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 fn header(name: &[u8]) -> bool {
@@ -1617,6 +1650,11 @@ impl Session {
 
     fn max_headers(&self, host: &[u8]) -> usize {
         crate::http::server_when_read(&self.config, self.addrs.0, self.addrs.3.as_deref(), Some(&crate::vars::text(host))).level.max_headers
+    }
+
+    fn ignores(&self, name: &[u8]) -> bool {
+        let level = &crate::http::server_when_read(&self.config, self.addrs.0, self.addrs.3.as_deref(), None).level;
+        level.ignore_invalid_headers && !(level.underscores_in_headers && name.iter().all(|c| *c == b'_' || plain(&[*c])))
     }
 
     fn header_timeout(&self, fields: &Block) -> std::time::Duration {
