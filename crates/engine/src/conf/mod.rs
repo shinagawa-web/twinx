@@ -1422,10 +1422,9 @@ impl Builder<'_> {
         cache::place(&mut self.temp_paths, path, Some(levels), at)
     }
 
-    fn default_redirect(&self, p: &PassFacts) -> Option<CookieRewrite> {
+    fn default_redirect(&self, p: &PassFacts, written: &str) -> Option<CookieRewrite> {
         let text = |s: String| Template::new(vec![Part::Text(s)]);
-        let url = format!("{}://{}{}", p.scheme, p.host, p.uri.as_deref().unwrap_or("/"));
-        let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
+        let (url, replacement) = if p.uri.as_deref().is_some_and(|u| !u.is_empty()) { (written.to_string(), self.location.clone()) } else { (format!("{written}/"), "/".to_string()) };
         (!p.variable).then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
     }
 

@@ -287,7 +287,7 @@ impl Builder<'_> {
             self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name, own_tls[module]);
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
-            level.proxy_redirect = level.pass_facts.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
+            level.proxy_redirect = level.pass_facts.as_ref().zip(level.proxy_pass.as_ref()).and_then(|(p, written)| self.default_redirect(p, &written.value)).map(|r| vec![r]).or(Some(Vec::new()));
         }
         for (i, d) in ifs {
             let mut inner = ReadLevel { try_files: None, script: Vec::new(), ..level.clone() };

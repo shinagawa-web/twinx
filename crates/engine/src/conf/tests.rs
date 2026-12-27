@@ -49,7 +49,7 @@ fn passes_are_recorded_by_directive() {
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
         let id = std::ptr::from_ref(&d) as usize;
         groups.push(b.passes[&id].group.clone());
-        assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));
+        assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()), target)), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()), target)));
     }
     let implicit = |key: &str| PassGroup::Implicit(key.into());
     assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000"), implicit("127.0.0.1:11211")]);
