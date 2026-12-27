@@ -104,18 +104,18 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 { return Err(format!("invalid number of the map parameters in {at}")) }
         let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
-        let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
         if d.name == "default" {
             if map.default.is_some() { return Err(format!("duplicate default map parameter in {at}")) }
             map.default = Some(value);
             continue
         }
-        if let Some(re) = key.strip_prefix('~') {
+        if let Some(re) = d.name.strip_prefix('~') {
             let (caseless, re) = re.strip_prefix('*').map_or((false, re), |re| (true, re));
             let regex = Regex::new(re, caseless).map_err(|e| format!("{e} in {at}"))?;
             map.regexes.push((regex, value));
             continue
         }
+        let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
         if checked && !hostname_or_wildcard(key) { return Err(format!("invalid hostname or wildcard \"{key}\" in {at}")) }
         let key = key.to_ascii_lowercase();
         let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
