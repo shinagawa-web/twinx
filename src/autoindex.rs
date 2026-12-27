@@ -23,14 +23,27 @@ pub struct Html {
     pub offset: i64,
 }
 
-pub fn list(dir: std::fs::ReadDir, uri: &[u8], format: Format, html_as: Html, callback: &str) -> std::io::Result<Vec<u8>> {
+#[derive(Debug)]
+pub struct Unread {
+    pub call: &'static str,
+    pub path: Option<std::path::PathBuf>,
+    pub error: std::io::Error,
+}
+
+pub fn list(dir: std::fs::ReadDir, uri: &[u8], format: Format, html_as: Html, callback: &str) -> Result<Vec<u8>, Unread> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
     for de in dir {
-        let de = de?;
+        let de = de.map_err(|e| Unread { call: "readdir()", path: None, error: e })?;
         let name = de.file_name().as_bytes().to_vec();
         if name.starts_with(b".") { continue }
-        let meta = match std::fs::metadata(de.path()) { Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(_) => std::fs::symlink_metadata(de.path())?, Ok(m) => m };
+        let unread = |call, error| Unread { call, path: Some(de.path()), error };
+        let meta = match std::fs::metadata(de.path()) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => std::fs::symlink_metadata(de.path()).map_err(|e| unread("lstat()", e))?,
+            Err(e) => return Err(unread("stat()", e)),
+        };
         entries.push(Entry { name, dir: meta.is_dir(), file: meta.is_file(), mtime: meta.mtime(), size: meta.size() });
     }
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
