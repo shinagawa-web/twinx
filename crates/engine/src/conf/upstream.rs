@@ -29,7 +29,7 @@ fn peers(host: &dyn Host, args: &[String], analysis: bool) -> Result<Vec<Peer>, 
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or_else(invalid)?;
         slot.1 = if name == "fail_timeout" { seconds(value).ok().map(|t| t.as_secs()) } else { value.parse().ok() }.ok_or_else(invalid)?;
-        if name == "weight" && slot.1 == 0 { return Err(invalid()); }
+        if name == "weight" && !(1..=i64::MAX as u64).contains(&slot.1) { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
     let name: Arc<str> = args[0].as_str().into();
