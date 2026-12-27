@@ -1809,6 +1809,7 @@ pub(crate) struct Response {
     http09: bool,
     status_line: Option<Box<Box<[u8]>>>,
     pool_missing: Option<String>,
+    aborted: bool,
     logged: Option<u16>,
     slices: Option<Box<Slices>>,
 }
@@ -2943,6 +2944,7 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
         error_log(at, done, &format!("thread pool \"{name}\" not found"));
         return (Err(None), false, limit);
     }
+    if resp.aborted { return (Err(None), false, limit); }
     let mut stubbed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if gzipped {
         finish(resp, (at, done)).await;
@@ -4563,7 +4565,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
         h.1 = format!("{scheme}://{host}{port}{}", h.1).into();
     }
-    let (adding, subbing, including) = (adds(level, &resp), subs(level, &resp), ssis(level, &resp));
+    let (adding, subbing, including) = (adds(level, &resp) && !resp.aborted, subs(level, &resp), ssis(level, &resp));
     let encoded = subbing && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t)).filter(|to| charset_from(level, r, t, to).is_some())).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
@@ -4655,7 +4657,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
     let status = resp.status;
     let silent = [408, 444, 499].contains(&status);
-    let mut cut = resp.cut.is_some() && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
+    let mut cut = (resp.cut.is_some() || resp.aborted) && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
     let silent = silent || cut && resp.cut.as_ref().is_some_and(|c| c.malformed);
     let whole = || resp.cut.as_ref().filter(|_| cut).map_or(Some(resp.len()), |c| c.length);
     let length = resp.told.unwrap_or_else(|| resp.rest.as_ref().map_or_else(whole, |rest| rest.length)).filter(|_| !resp.unknown_length);
@@ -4711,9 +4713,10 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             out.extend(crate::vars::bytes(&text));
         }
     }
+    if cut && resp.aborted && !multiplexed(&r.line) && (out.len() as u64) < level.postpone_output { out.clear(); }
     let head_len = out.len();
     if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(flow, false); }
-    let body_len = if r.method == "HEAD" || silent { 0 } else { resp.bytes().len() };
+    let body_len = if r.method == "HEAD" || silent || resp.aborted { 0 } else { resp.bytes().len() };
     if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
         let mut trailers = if resp.proxied { r.shared.trailers.borrow().clone() } else { Vec::new() };
@@ -6149,16 +6152,24 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
     let offset = if level.autoindex_localtime { i64::from(crate::clock::local().offset().local_minus_utc()) } else { 0 };
     let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
-    let failed = |at: &str, status: u16, e: &std::io::Error| { log_at(level, r, at, &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(e)), ""); special(status) };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
             let (status, at) = opendir_error(&e);
-            return failed(at, status, &e);
+            log_at(level, r, at, &format!("opendir() \"{}\" failed {}", path_text(&dir), os_error(&e)), "");
+            return special(status);
         }
     };
-    let listed = crate::autoindex::list(entries, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| failed("error", if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }, &e));
-    listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
+    let answer = Response { status: 200, ctype: Some(ctype.into()), unknown_length: true, generated: true, ..Response::default() };
+    match crate::autoindex::list(entries, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback) {
+        Ok(body) => Response { body, ..answer },
+        Err(_) if r.method == "HEAD" => answer,
+        Err(e) => {
+            let path = e.path.map_or_else(|| { let dir = path_text(&dir); dir.strip_suffix('/').filter(|d| !d.is_empty()).unwrap_or(&dir).to_string() }, |p| path_text(&p).to_string());
+            log_at(level, r, "crit", &format!("{} \"{path}\" failed {}", e.call, os_error(&e.error)), "");
+            Response { aborted: true, ..answer }
+        }
+    }
 }
 
 fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
