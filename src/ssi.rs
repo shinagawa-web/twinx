@@ -121,7 +121,7 @@ pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
 pub type Captures = Vec<(String, Vec<u8>)>;
 
 #[derive(Debug, PartialEq)]
-pub enum Fault { OpenPattern(String), Other }
+pub enum Fault { OpenPattern(String), BadPattern(String), Other }
 
 impl From<()> for Fault {
     fn from((): ()) -> Fault { Fault::Other }
@@ -143,7 +143,7 @@ pub fn test(given: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
             let pattern = crate::vars::text(&expand(pattern, &lookup, false)?);
-            let re = twinx_engine::pattern::BytesRegex::as_written(&pattern).map_err(|_| ())?;
+            let re = twinx_engine::pattern::BytesRegex::as_written(&pattern).map_err(Fault::BadPattern)?;
             match re.captures(&left, steps).map_err(|_| ())? {
                 Some(c) => {
                     let numbered = (0..c.count()).map(|i| (i.to_string(), c.get(i).to_vec()));
