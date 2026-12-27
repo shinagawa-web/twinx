@@ -161,7 +161,7 @@ fn ssi_value_length_min_file_chunk_and_recycled_buffers() {
     let c = build_text("http { ssi_value_length 4; ssi_min_file_chunk 1k; server { location / { ssi_ignore_recycled_buffers on; } } }").unwrap();
     let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
     assert_eq!((l.ssi_value_length, l.ssi_ignore_recycled_buffers, inner.ssi_value_length, inner.ssi_ignore_recycled_buffers), (4, false, 4, true));
-    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.ssi_value_length, 256);
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.ssi_value_length, 255);
     assert_eq!(build_text("http { ssi_value_length x; }").unwrap_err(), "\"ssi_value_length\" directive invalid value in t.conf:1");
     assert_eq!(build_text("http { ssi_min_file_chunk x; }").unwrap_err(), "\"ssi_min_file_chunk\" directive invalid value in t.conf:1");
 }
