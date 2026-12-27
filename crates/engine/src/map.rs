@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::backtrack::Steps;
@@ -97,6 +97,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
     let mut map = Map { source, volatile: false, hostnames, default: None, exact: Keys::default(), heads: Keys::default(), tails: Keys::default(), regexes: Vec::new() };
     let mut checked = false;
+    let mut dotted = HashSet::new();
     for d in block {
         let at = &d.at;
         if d.block.is_some() { return Err(format!("unexpected \"{{\" in {at}")) }
@@ -120,8 +121,11 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         let key = key.to_ascii_lowercase();
         let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
         let tail = hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
-        let taken = map.exact.has(&key) || star.is_some_and(|s| map.heads.has(s.0)) || tail.is_some_and(|t| map.tails.has(t));
+        let dot = star.filter(|s| checked && s.1 && !s.0.is_empty()).map(|s| s.0);
+        let same = map.exact.has(&key) || star.is_some_and(|s| map.heads.has(s.0)) || tail.is_some_and(|t| map.tails.has(t));
+        let taken = same || dot.is_some_and(|k| map.exact.has(k)) || star.is_none() && tail.is_none() && dotted.contains(&key);
         if taken { return Err(format!("conflicting parameter \"{key}\" in {at}")) }
+        dotted.extend(dot.map(str::to_string));
         match (star, tail) {
             (Some((head, bare)), _) => map.heads.add(head, (bare, value)),
             (None, Some(tail)) => map.tails.add(tail, value),
