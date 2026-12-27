@@ -198,6 +198,7 @@ impl Session<'_> {
 }
 
 const BUFFER: usize = 4096;
+const POP3_BUFFER: usize = 128;
 const TAG: usize = 32;
 
 fn info(server: &Server, text: &str) {
@@ -217,11 +218,13 @@ struct Io {
     deadline: tokio::time::Instant,
     limit: usize,
     cr_ends: bool,
+    held: Vec<u8>,
+    login: Vec<u8>,
 }
 
 impl Io {
     fn new(stream: Stream, timeout: Duration) -> Io {
-        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, deadline: tokio::time::Instant::now() + timeout, limit: BUFFER, cr_ends: false }
+        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, deadline: tokio::time::Instant::now() + timeout, limit: BUFFER, cr_ends: false, held: Vec::new(), login: Vec::new() }
     }
 
     fn restart(&mut self) {
@@ -247,17 +250,24 @@ impl Io {
         Ok(self.buf[self.pos - 1])
     }
 
+    fn too_long(&mut self, room: usize) -> Closed {
+        self.held.extend_from_slice(&self.buf[self.pos..self.pos + room]);
+        Closed::TooLong
+    }
+
     async fn line(&mut self) -> Result<Vec<u8>, Closed> {
+        let room = self.limit.saturating_sub(self.held.len());
         loop {
             if let Some(i) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
-                if i >= self.limit { return Err(Closed::TooLong) }
+                if i >= room { return Err(self.too_long(room)) }
+                if !self.held.is_empty() { self.held.extend_from_slice(&self.buf[self.pos..=self.pos + i]) }
                 let line = &self.buf[self.pos..self.pos + i];
                 let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
                 self.pos += i + 1;
                 if self.cr_ends && line.contains(&b'\r') { return Err(Closed::Invalid) }
                 return Ok(line)
             }
-            if self.buf.len() - self.pos >= self.limit { return Err(Closed::TooLong) }
+            if self.buf.len() - self.pos >= room { return Err(self.too_long(room)) }
             self.fill().await?;
         }
     }
@@ -291,7 +301,7 @@ impl Io {
     async fn secure(self, server: &Server) -> Result<Io, Closed> {
         let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
         let (stream, session) = tokio::time::timeout_at(self.deadline, Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout))).await.ok().flatten().ok_or(Closed::Error)?;
-        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit, cr_ends: self.cr_ends };
+        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, deadline: self.deadline, limit: self.limit, cr_ends: self.cr_ends, held: Vec::new(), login: self.login };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
             io.send(cert_reply(server.protocol, status == 496)).await?;
             return Err(Closed::Error)
@@ -304,12 +314,12 @@ impl Io {
 async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8>>, Closed> {
     let mut words: Vec<Vec<u8>> = Vec::new();
     let mut word: Option<Vec<u8>> = None;
-    let mut taken = 0;
+    io.held.clear();
     macro_rules! byte {
         () => {{
             let b = io.byte().await?;
-            taken += 1;
-            if taken >= io.limit && b != b'\n' {
+            io.held.push(b);
+            if io.held.len() >= io.limit && b != b'\n' {
                 *tag = words.first().cloned();
                 return Err(Closed::TooLong)
             }
@@ -325,7 +335,7 @@ async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8
                 b = byte!();
             }
             let skipped = skipped.strip_suffix(b"\r").unwrap_or(&skipped);
-            if skipped.ends_with(b"+}") && io.pos.max(taken) > b"{1+}\n".len() {
+            if skipped.ends_with(b"+}") && io.pos.max(io.held.len()) > b"{1+}\n".len() {
                 *tag = words.first().cloned();
                 return Err(Closed::LiteralFollows)
             }
@@ -444,6 +454,7 @@ async fn authenticate(server: &Server, io: &mut Io, args: &[Vec<u8>], salt: &str
         ("LOGIN", 1 | 2) => {
             let login = if args.len() == 2 { base64(&args[1]) } else { io.send(&ask(USERNAME)).await?; base64(&io.line().await?) };
             let Some(login) = login else { return Ok(None) };
+            io.login.clone_from(&login);
             io.send(&ask(PASSWORD)).await?;
             base64(&io.line().await?).map(|passwd| Credentials { login, passwd, method: "plain" })
         }
@@ -451,7 +462,9 @@ async fn authenticate(server: &Server, io: &mut Io, args: &[Vec<u8>], salt: &str
         ("PLAIN", 2) => plain(&args[1]),
         ("CRAM-MD5", 1) if auth & CRAM_MD5 != 0 => {
             io.send(&ask(&crate::tls::base64(salt.as_bytes()))).await?;
-            cram_md5(&io.line().await?)
+            let line = io.line().await?;
+            if let Some(sent) = base64(&line) { io.login = sent.split(|&b| b == b' ').next().unwrap_or_default().to_vec() }
+            cram_md5(&line)
         }
         ("EXTERNAL", 1 | 2) if auth & EXTERNAL != 0 => {
             let login = if args.len() == 2 { base64(&args[1]) } else { io.send(&ask(USERNAME)).await?; base64(&io.line().await?) };
@@ -912,6 +925,11 @@ async fn proxy(of: Context<'_>, addr: SocketAddr, mut client: Io, (mut up, reply
 
 const INTERNAL: &[u8] = b"* BAD internal server error\r\n";
 
+fn too_long(server: &Server, client: &Client, io: &Io) {
+    let text = [b"client sent too long command \"", io.held.as_slice(), b"\""].concat();
+    Context::new(server, client, &io.login, io.ssl.is_some()).log("info", text, "in auth state");
+}
+
 fn too_many(server: &Server, errors: &mut u64) -> bool {
     *errors += 1;
     let over = *errors >= server.max_errors;
@@ -926,7 +944,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         let mut started = None;
         let words = match imap_words(&mut io, &mut started).await {
             Err(Closed::TooLong) => {
-                info(server, "client sent too long command");
+                too_long(server, client, &io);
                 let tag = started.map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
                 io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
                 io.close().await;
@@ -949,6 +967,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             "LOGIN" if args.len() == 2 && !only => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "plain" }),
             "AUTHENTICATE" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
                 Err(Closed::TooLong) => {
+                    too_long(server, client, &io);
                     io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
                     io.close().await;
                     return Ok(())
@@ -972,6 +991,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             continue
         };
         attempt += 1;
+        io.login.clone_from(&c.login);
         match auth_http(server, &c, (salt, attempt, client), io.ssl.as_deref(), None).await {
             Auth::Fail { message, wait, .. } => {
                 let reply = [tag.as_slice(), b"NO ", &message, b"\r\n"].concat();
@@ -1009,10 +1029,11 @@ fn pop3_argument(line: &[u8]) -> Option<Vec<u8>> {
 async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Result<(), Closed> {
     const INVALID: &[u8] = b"-ERR invalid command\r\n";
     let (mut attempt, mut errors, mut user) = (0, 0, None);
+    io.limit = POP3_BUFFER;
     io.cr_ends = true;
     loop {
         let line = match io.line().await {
-            Err(Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+            Err(Closed::TooLong) => { too_long(server, client, &io); io.send(INVALID).await?; io.close().await; return Ok(()) }
             Err(Closed::Invalid) => {
                 user = None;
                 io.send(INVALID).await?;
@@ -1030,13 +1051,13 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         };
         let only = io.ssl.is_none() && server.starttls == Starttls::Only;
         let credentials = match command.as_str() {
-            "USER" if args.len() == 1 && !only => { user = Some(args[0].clone()); io.send(b"+OK\r\n").await?; continue }
+            "USER" if args.len() == 1 && !only => { user = Some(args[0].clone()); io.login.clone_from(&args[0]); io.send(b"+OK\r\n").await?; continue }
             "PASS" if args.len() == 1 && !only && user.is_some() => user.take().map(|login| Credentials { login, passwd: args[0].clone(), method: "plain" }),
             "APOP" if args.len() == 2 && !only && server.auth & APOP != 0 => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "apop" }),
             "AUTH" if args.is_empty() && !only => { io.send(&server.replies.methods).await?; continue }
             "AUTH" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
                 Err(Closed::Invalid) if !too_many(server, &mut errors) => None,
-                Err(Closed::Invalid | Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                Err(e @ (Closed::Invalid | Closed::TooLong)) => { if matches!(e, Closed::TooLong) { too_long(server, client, &io) } io.send(INVALID).await?; io.close().await; return Ok(()) }
                 credentials => credentials?,
             },
             "USER" | "PASS" | "APOP" | "AUTH" => None,
@@ -1053,6 +1074,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
         };
         let Some(c) = credentials else { io.send(INVALID).await?; continue };
         attempt += 1;
+        io.login.clone_from(&c.login);
         match auth_http(server, &c, (salt, attempt, client), io.ssl.as_deref(), None).await {
             Auth::Fail { message, wait, .. } => {
                 let reply = [b"-ERR ", message.as_slice(), b"\r\n"].concat();
@@ -1092,7 +1114,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
     io.cr_ends = true;
     loop {
         let line = match io.line().await {
-            Err(Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+            Err(Closed::TooLong) => { too_long(server, client, &io); io.send(INVALID).await?; io.close().await; return Ok(()) }
             Err(Closed::Invalid) => {
                 io.send(INVALID).await?;
                 if too_many(server, &mut errors) { io.close().await; return Ok(()) }
@@ -1114,10 +1136,10 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             "AUTH" if only => INVALID,
             "AUTH" if args.is_empty() => ARGUMENT,
             "AUTH" => match authenticate(server, &mut io, &args, salt, "334 ").await {
-                Ok(Some(c)) => match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) },
+                Ok(Some(c)) => { io.login.clone_from(&c.login); match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) } }
                 Ok(None) => INVALID,
                 Err(Closed::Invalid) if !too_many(server, &mut errors) => INVALID,
-                Err(Closed::Invalid | Closed::TooLong) => { io.send(INVALID).await?; io.close().await; return Ok(()) }
+                Err(e @ (Closed::Invalid | Closed::TooLong)) => { if matches!(e, Closed::TooLong) { too_long(server, client, &io) } io.send(INVALID).await?; io.close().await; return Ok(()) }
                 Err(e) => return Err(e),
             },
             "MAIL" if server.auth & NONE == 0 => {
