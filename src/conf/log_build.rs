@@ -48,11 +48,12 @@ impl BuiltLogs {
         config.logs = paths.into_iter().map(|(path, log)| (path, Arc::clone(&self.files[log]))).collect();
         for &(log, level) in main {
             let file = &self.files[log];
+            let level = level.unwrap_or(4);
             config.emerg_logs.push(file.clone());
-            if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
-            if level.is_none_or(|l| l <= 5) { config.crit_logs.push(file.clone()) }
-            if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
-            if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file.clone()) }
+            if level <= 6 { config.alert_logs.push(file.clone()) }
+            if level <= 5 { config.crit_logs.push(file.clone()) }
+            if level <= 3 { config.warn_logs.push(file.clone()) }
+            if level <= 2 { config.notice_logs.push(file.clone()) }
         }
         for file in &self.files {
             let _ = file.alerts.set(config.alert_logs.iter().map(Arc::downgrade).collect());

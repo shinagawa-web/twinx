@@ -4,7 +4,7 @@ use super::*;
 fn working_directory_and_alert_logs() {
     let c = build_text("working_directory wd; error_log a.log; error_log b.log emerg; error_log c.log alert; http { }").unwrap();
     assert_eq!(c.working_directory, Some(PathBuf::from("wd")));
-    assert_eq!((c.alert_logs.len(), c.notice_logs.len()), (2, 1));
+    assert_eq!((c.alert_logs.len(), c.notice_logs.len()), (2, 0));
     assert_eq!(build_text("ssl_object_cache_inheritable x;").unwrap_err(), "invalid value \"x\" in \"ssl_object_cache_inheritable\" directive, it must be \"on\" or \"off\" in t.conf:1");
     assert_eq!(build_text("http { }").unwrap().working_directory, None);
     assert!(build_text("working_directory;").is_err());
