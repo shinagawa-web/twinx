@@ -4453,7 +4453,7 @@ fn add_headers(level: &Level, r: &Request, resp: &mut Response, added: bool, rep
 const ADDED: &[u16] = &[200, 201, 204, 206, 301, 302, 303, 304, 307, 308];
 
 fn expire(level: &Level, r: &Request, resp: &mut Response, added: bool) {
-    let expires = level.expires.as_ref().filter(|_| added).and_then(|e| expires::parse(&rendered(e, r, resp)));
+    let expires = level.expires.as_ref().filter(|_| added).and_then(|(modified, e)| expires::read(&rendered(e, r, resp), *modified).ok());
     let modified = |resp: &Response| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| chrono::DateTime::parse_from_rfc2822(&h.1).ok()).map(|t| t.timestamp());
     if let Some((e, cc)) = expires.and_then(|e| expires::headers(e, modified(resp))) {
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
