@@ -930,10 +930,10 @@ fn too_long(server: &Server, client: &Client, io: &Io) {
     Context::new(server, client, &io.login, io.ssl.is_some()).log("info", text, "in auth state");
 }
 
-fn too_many(server: &Server, errors: &mut u64) -> bool {
+fn too_many(of: Context<'_>, errors: &mut u64) -> bool {
     *errors += 1;
-    let over = *errors >= server.max_errors;
-    if over { info(server, "client sent too many invalid commands") }
+    let over = *errors >= of.server.max_errors;
+    if over { of.log("info", "client sent too many invalid commands", "in auth state") }
     over
 }
 
@@ -951,7 +951,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 return Ok(())
             }
             Err(Closed::LiteralFollows) => {
-                too_many(server, &mut errors);
+                too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors);
                 let tag = started.map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
                 io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
                 io.close().await;
@@ -980,7 +980,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 io.send(&reply).await?;
                 match next {
                     Next::Stay => continue,
-                    Next::Invalid if !too_many(server, &mut errors) => continue,
+                    Next::Invalid if !too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) => continue,
                     Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; continue }
                 }
@@ -1037,7 +1037,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             Err(Closed::Invalid) => {
                 user = None;
                 io.send(INVALID).await?;
-                if too_many(server, &mut errors) { io.close().await; return Ok(()) }
+                if too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) { io.close().await; return Ok(()) }
                 continue
             }
             line => line?,
@@ -1056,7 +1056,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
             "APOP" if args.len() == 2 && !only && server.auth & APOP != 0 => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "apop" }),
             "AUTH" if args.is_empty() && !only => { io.send(&server.replies.methods).await?; continue }
             "AUTH" if !only => match authenticate(server, &mut io, args, salt, "+ ").await {
-                Err(Closed::Invalid) if !too_many(server, &mut errors) => None,
+                Err(Closed::Invalid) if !too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) => None,
                 Err(e @ (Closed::Invalid | Closed::TooLong)) => { if matches!(e, Closed::TooLong) { too_long(server, client, &io) } io.send(INVALID).await?; io.close().await; return Ok(()) }
                 credentials => credentials?,
             },
@@ -1066,7 +1066,7 @@ async fn pop3(server: &Server, mut io: Io, salt: &str, client: &Client) -> Resul
                 io.send(&reply).await?;
                 match next {
                     Next::Stay => continue,
-                    Next::Invalid if !too_many(server, &mut errors) => continue,
+                    Next::Invalid if !too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) => continue,
                     Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; continue }
                 }
@@ -1117,7 +1117,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             Err(Closed::TooLong) => { too_long(server, client, &io); io.send(INVALID).await?; io.close().await; return Ok(()) }
             Err(Closed::Invalid) => {
                 io.send(INVALID).await?;
-                if too_many(server, &mut errors) { io.close().await; return Ok(()) }
+                if too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) { io.close().await; return Ok(()) }
                 continue
             }
             line => line?,
@@ -1138,7 +1138,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
             "AUTH" => match authenticate(server, &mut io, &args, salt, "334 ").await {
                 Ok(Some(c)) => { io.login.clone_from(&c.login); match login(server, io, c, (salt, &mut attempt, client), &state).await? { Some(back) => { io = back; continue } None => return Ok(()) } }
                 Ok(None) => INVALID,
-                Err(Closed::Invalid) if !too_many(server, &mut errors) => INVALID,
+                Err(Closed::Invalid) if !too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) => INVALID,
                 Err(e @ (Closed::Invalid | Closed::TooLong)) => { if matches!(e, Closed::TooLong) { too_long(server, client, &io) } io.send(INVALID).await?; io.close().await; return Ok(()) }
                 Err(e) => return Err(e),
             },
@@ -1161,7 +1161,7 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
                 io.send(&reply).await?;
                 match next {
                     Next::Stay => {}
-                    Next::Invalid if !too_many(server, &mut errors) => {}
+                    Next::Invalid if !too_many(Context::new(server, client, &io.login, io.ssl.is_some()), &mut errors) => {}
                     Next::Quit | Next::Invalid => { io.close().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; state = Smtp { esmtp: state.esmtp, ..Smtp::default() }; }
                 }
@@ -1526,8 +1526,9 @@ mod tests {
         assert_eq!([next(Protocol::Imap, "a STARTTLS"), next(Protocol::Pop3, "STLS"), next(Protocol::Smtp, "HELO")], [Next::Stay, Next::Stay, Next::Stay]);
         let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
         s.max_errors = 2;
-        let mut errors = 0;
-        assert_eq!([too_many(&s, &mut errors), too_many(&s, &mut errors)], [false, true]);
+        let (mut errors, c) = (0, client(None));
+        let of = Context::new(&s, &c, b"", false);
+        assert_eq!([too_many(of, &mut errors), too_many(of, &mut errors)], [false, true]);
     }
 
     #[test]
