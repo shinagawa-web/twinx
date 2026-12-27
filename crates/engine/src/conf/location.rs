@@ -57,7 +57,7 @@ impl Builder<'_> {
         (path, text)
     }
 
-    pub fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn location_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { pages, types, .. } = p;
         let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
@@ -85,8 +85,9 @@ impl Builder<'_> {
             "error_page" => pages.get_or_insert_default().push(error_page(&self.names, &d.args).map_err(at)?),
             "index" => {
                 let mut index = Vec::new();
+                let earlier = d.args.len() - block[i].args.len();
                 for (k, a) in d.args.iter().enumerate() {
-                    if a.starts_with('/') && k + 1 < d.args.len() { self.obsolete.push(format!("only the last index in \"index\" directive should be absolute in {}", d.at)) }
+                    if a.starts_with('/') && k >= earlier && k + 1 < d.args.len() { self.obsolete.push(format!("only the last index in \"index\" directive should be absolute in {}", d.at)) }
                     if a.is_empty() { return Err(at(format!("index \"{}\" in \"index\" directive is invalid", if crate::nginx_version::since("1.28") { a } else { &d.args[0] }))); }
                     index.push(self.template(a).map_err(at)?);
                 }
