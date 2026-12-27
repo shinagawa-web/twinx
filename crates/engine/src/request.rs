@@ -179,6 +179,7 @@ fn plain_path(target: &str) -> Option<usize> {
 }
 
 fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
+    if to.line.starts_with([' ', '\t']) { return Err(400); }
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
     let (method, target, version) = if let Some(plain) = plain_line(to.line) { plain } else if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
