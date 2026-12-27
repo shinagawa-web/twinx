@@ -48,6 +48,6 @@ macro_rules! ssi_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssi_types: Vec<String>,
     pub ssi_last_modified: bool,
     pub ssi_silent_errors: bool,
-    pub ssi_value_length: K::Size = 256,
+    pub ssi_value_length: K::Size = 255,
     pub ssi_ignore_recycled_buffers: bool,
 } } }
