@@ -3054,7 +3054,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                     let uri = r.shared.subrequest.then_some(&*r.uri);
                     log_line(&level.error_log, "error", r.shared.number, format_args!("{said} while sending response to client{}", About(r, "", uri)));
                 })?;
-                if matched { vars.borrow_mut().extend(captures) }
+                if let Some(captures) = captures { vars.borrow_mut().capture(captures) }
                 Ok(matched)
             }),
             crate::ssi::Piece::Command(..) if !state.output => Ok(()),
@@ -3086,7 +3086,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                     flow.borrow_mut().extend([Passing::Out(out.len() - passed), if set.is_some() { Passing::Unsent(steps) } else { Passing::Sub(steps) }]);
                     pending.push((usize::MAX, body));
                     let got = settle(&mut out, std::mem::take(&mut pending)).await?;
-                    match set { Some(v) => { vars.borrow_mut().insert(v, got); } None => out.extend(got) }
+                    match set { Some(v) => vars.borrow_mut().set(&v, got), None => out.extend(got) }
                     passed = out.len();
                     Ok(())
                 }
@@ -3159,7 +3159,7 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
         }
         "set" => {
             let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, (r, sent), vars, n, dates))?;
-            vars.borrow_mut().insert(param("var").ok_or(())?.to_ascii_lowercase(), value);
+            vars.borrow_mut().set(param("var").ok_or(())?, value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
@@ -3171,7 +3171,7 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
             let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or(())).transpose()?;
             let in_memory = param("set").is_some();
             if r.shared.depth > MAX_SUBREQUESTS {
-                if let Some(name) = param("set") { vars.borrow_mut().entry(name.to_ascii_lowercase()).or_default(); }
+                if let Some(name) = param("set") { vars.borrow_mut().declare(name); }
                 log_line(&level.error_log, "error", r.shared.number, format_args!("subrequests cycle while processing \"{uri}\" while sending response to client{}", About(r, "", Some(&r.uri))));
                 return Err(());
             }
