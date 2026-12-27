@@ -120,8 +120,8 @@ impl Builder<'_> {
                 if before("1.19") && d.args == ["false"] { self.obsolete.push(at("invalid parameter \"false\", use \"off\" instead".into())) }
                 if before("1.19") && (d.args == ["off"] || d.args == ["false"]) { *redirects = Some(None); return Ok(true) }
                 let rule = if d.args == ["default"] {
-                    let proxy = level.pass_facts.as_ref().filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
-                    Some(self.default_redirect(proxy).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)
+                    let (proxy, written) = level.pass_facts.as_ref().zip(level.proxy_pass.as_ref()).filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
+                    Some(self.default_redirect(proxy, &written.value).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)
                 } else {
                     cookie_rewrite(&self.names, &d.args, false).map_err(at)?
                 };
