@@ -13,11 +13,6 @@ pub fn parse_time(s: &str) -> Option<i64> {
 
 const INVALID: &str = "invalid value";
 
-pub fn parse(v: &str) -> Option<Expires> {
-    let (modified, v) = v.strip_prefix("modified ").map_or((false, v), |rest| (true, rest.trim()));
-    read(v, modified).ok()
-}
-
 pub fn read(v: &str, modified: bool) -> Result<Expires, &'static str> {
     let fixed = [("epoch", Expires::Fixed(1, "no-cache")), ("max", Expires::Fixed(2_145_916_555, "max-age=315360000")), ("off", Expires::Off)];
     if let Some((_, e)) = fixed.into_iter().find(|f| f.0 == v) { return if modified { Err(INVALID) } else { Ok(e) }; }
@@ -67,15 +62,15 @@ mod tests {
 
     #[test]
     fn parses_values() {
-        assert_eq!(parse("epoch"), Some(Expires::Fixed(1, "no-cache")));
-        assert_eq!(parse("off"), Some(Expires::Off));
-        assert_eq!(parse("2048"), Some(Expires::Access(2048)));
-        assert_eq!(parse("-1h"), Some(Expires::Access(-3600)));
-        assert_eq!(parse("+1d"), Some(Expires::Access(86_400)));
-        assert_eq!(parse("modified 1m30s"), Some(Expires::Modified(90)));
-        assert_eq!(parse("@15h30m33s"), Some(Expires::Daily(55_833)));
-        for bad in ["", "bad", "modified epoch", "@25h", "1x"] {
-            assert_eq!(parse(bad), None, "{bad}");
+        assert_eq!(read("epoch", false), Ok(Expires::Fixed(1, "no-cache")));
+        assert_eq!(read("off", false), Ok(Expires::Off));
+        assert_eq!(read("2048", false), Ok(Expires::Access(2048)));
+        assert_eq!(read("-1h", false), Ok(Expires::Access(-3600)));
+        assert_eq!(read("+1d", false), Ok(Expires::Access(86_400)));
+        assert_eq!(read("1m30s", true), Ok(Expires::Modified(90)));
+        assert_eq!(read("@15h30m33s", false), Ok(Expires::Daily(55_833)));
+        for bad in ["", "bad", "modified epoch", "modified 1h", "modified +1h", "@25h", "1x"] {
+            assert!(read(bad, false).is_err(), "{bad}");
         }
     }
 }

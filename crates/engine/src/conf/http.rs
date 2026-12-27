@@ -140,14 +140,15 @@ pub const HTTP_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub fn expires<V>(args: &[String], parse: impl FnOnce(&str) -> Result<crate::template::Template<V>, String>) -> Result<crate::template::Template<V>, String> {
+pub fn expires<V>(args: &[String], parse: impl FnOnce(&str) -> Result<crate::template::Template<V>, String>) -> Result<(bool, crate::template::Template<V>), String> {
     let refused = |why: &str| format!("\"expires\" directive {why}");
     let last = args.last().map_or("", String::as_str);
-    if args.len() > 1 && args[0] != "modified" { return Err(refused("invalid value")); }
-    let t = parse(&args.join(" "))?;
+    let modified = args.len() > 1;
+    if modified && args[0] != "modified" { return Err(refused("invalid value")); }
+    let t = parse(last)?;
     let literal = t.0.iter().all(|p| matches!(p, crate::template::Part::Text(_)));
-    if literal { crate::expires::read(last, args.len() > 1).map_err(refused)?; }
-    Ok(t)
+    if literal { crate::expires::read(last, modified).map_err(refused)?; }
+    Ok((modified, t))
 }
 
 pub fn disable_symlinks<V>(args: &[String], parse: impl Fn(&str) -> Result<crate::template::Template<V>, String>) -> Result<(u8, Option<crate::template::Template<V>>), String> {
@@ -315,7 +316,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub body_buffer: u64 = 16 << 10,
     pub body_in_file_only: bool,
     pub body_clean: bool,
-    pub expires: Option<Template>,
+    pub expires: Option<(bool, Template)>,
     pub post_action: Option<String>,
     pub absolute_redirect: bool = true,
     pub server_tokens: bool = true,
