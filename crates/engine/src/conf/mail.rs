@@ -93,6 +93,7 @@ pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec
 impl Builder<'_> {
     pub fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
         use crate::mail::Starttls;
+        self.zone_clash = crate::limit::zone_clash(block, None, 8 * self.host.page_size(), &mut self.declared_zones)?;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
         let mut servers = Vec::new();
         let mut seen: Vec<Socket> = Vec::new();
@@ -187,6 +188,7 @@ impl Builder<'_> {
         let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set, mut keys_set) = ([false; 3], [false; 2], false, false, false, false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
+            if let Some((_, e)) = self.zone_clash.as_ref().filter(|c| c.0 == std::ptr::from_ref(d) as usize) { return Err(e.clone()) }
             once_in(&block[..i], d, &["server_name"])?;
             duplicate_values(&block[..i], d, &mut self.obsolete);
             let at = |m: String| crate::units::at(d, m);

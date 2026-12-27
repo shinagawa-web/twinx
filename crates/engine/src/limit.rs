@@ -106,7 +106,7 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
     Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
 }
 
-type Declared = (String, &'static str, Option<u64>);
+pub type Declared = (String, &'static str, Option<u64>);
 
 fn declared_zones(d: &Directive, names: Option<&Names>, min_size: u64) -> Result<Vec<Declared>, String> {
     let one = std::slice::from_ref(d);
@@ -128,15 +128,15 @@ fn upstream_zone(d: &Directive) -> Option<Declared> {
     }
 }
 
-pub fn zone_clash(block: &[Directive], names: Option<&Names>, min_size: u64) -> Result<Option<(usize, String)>, String> {
-    match different_use(block, names, min_size) {
+pub fn zone_clash(block: &[Directive], names: Option<&Names>, min_size: u64, other_blocks: &mut Vec<Declared>) -> Result<Option<(usize, String)>, String> {
+    match different_use(block, names, min_size, other_blocks) {
         Some((d, e)) if ["ssl_session_cache", "ssl_ocsp_cache"].contains(&d.name.as_str()) => Ok(Some((std::ptr::from_ref(d) as usize, e))),
         Some((_, e)) => Err(e),
         None => Ok(None),
     }
 }
 
-fn different_use<'a>(block: &'a [Directive], names: Option<&Names>, min_size: u64) -> Option<(&'a Directive, String)> {
+fn different_use<'a>(block: &'a [Directive], names: Option<&Names>, min_size: u64, other_blocks: &mut Vec<Declared>) -> Option<(&'a Directive, String)> {
     let mut declared: Vec<Declared> = Vec::new();
     for d in block {
         let inner = d.block.iter().flatten();
@@ -150,14 +150,16 @@ fn different_use<'a>(block: &'a [Directive], names: Option<&Names>, min_size: u6
             _ => declared_zones(d, names, min_size).ok()?.into_iter().map(|z| (d, z)).collect(),
         };
         for (at, zone) in found {
+            let elsewhere = other_blocks.iter().any(|z| z.0 == zone.0);
             match declared.iter().find(|z| z.0 == zone.0) {
-                Some(first) if first.1 != zone.1 => return Some((at, crate::units::at(at, format!("the shared memory zone \"{}\" is already declared for a different use", zone.0)))),
+                first if elsewhere || first.is_some_and(|f| f.1 != zone.1) => return Some((at, crate::units::at(at, format!("the shared memory zone \"{}\" is already declared for a different use", zone.0)))),
                 Some(first) if first.2 != zone.2 || ["limit_req", "limit_conn", "cache"].contains(&zone.1) => return None,
                 Some(_) => {}
                 None => declared.push(zone),
             }
         }
     }
+    other_blocks.append(&mut declared);
     None
 }
 
