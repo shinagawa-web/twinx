@@ -990,23 +990,23 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let mut wait = Wait::default();
     let (block, over, skip) = loop {
         let read = read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await;
-        if matches!(&read, Some(Err(broken)) if !matches!(broken, Broken::Blocked(_) | Broken::Flood)) { session.count.add(0, spelled(&scan.seen(&frames.buf))); }
+        if matches!(&read, Err(broken) if !matches!(broken, Broken::Blocked(_) | Broken::Flood)) { session.count.add(0, spelled(&scan.seen(&frames.buf))); }
         match read {
-            Some(Err(Broken::Flood)) => return session.flooded(" while reading client request", None),
-            Some(Ok((HEADERS, block))) => break (block, false, false),
-            Some(Err(Broken::Large)) => break (Vec::new(), true, true),
-            Some(Err(Broken::Invalid)) => break (Vec::new(), false, true),
-            Some(Ok(_)) => {}
-            Some(Err(Broken::Reset)) => {
+            Err(Broken::Flood) => return session.flooded(" while reading client request", None),
+            Ok((HEADERS, block)) => break (block, false, false),
+            Err(Broken::Large) => break (Vec::new(), true, true),
+            Err(Broken::Invalid) => break (Vec::new(), false, true),
+            Ok(_) => {}
+            Err(Broken::Reset) => {
                 let _ = send.reset(NO_ERROR.into());
                 return session.cancel(sid);
             }
-            Some(Err(Broken::Bad)) => return conn.close(FRAME_UNEXPECTED.into(), b""),
-            Some(Err(Broken::Field(code))) => {
+            Err(Broken::Bad) => return conn.close(FRAME_UNEXPECTED.into(), b""),
+            Err(Broken::Field(code)) => {
                 let _ = send.reset(code.into());
                 return session.cancel(sid);
             }
-            Some(Err(Broken::Blocked(required))) => match session.wait(required, &mut recv, &mut wait).await {
+            Err(Broken::Blocked(required)) => match session.wait(required, &mut recv, &mut wait).await {
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = send.reset(NO_ERROR.into());
@@ -1018,8 +1018,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 }
                 Err(_) => return Box::pin(unread((send, recv), from, session, (connected, number), (Block::default(), &wait, Broken::Late))).await,
             },
-            Some(Err(broken @ (Broken::Late | Broken::Ended))) => return Box::pin(unread((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait, broken))).await,
-            None => return,
+            Err(broken @ (Broken::Late | Broken::Ended)) => return Box::pin(unread((send, recv), from, session, (connected, number), (scan.seen(&frames.buf), &wait, broken))).await,
         }
     };
     let fields = if skip { Block::default() } else {
@@ -1185,6 +1184,7 @@ async fn unread((mut send, mut recv): (SendStream, RecvStream), from: (SocketAdd
     let (config, listen, addrs) = (&session.config, session.addrs.0, session.addrs(from));
     let default = crate::http::default_server(config, listen);
     if wait.heard == 0 {
+        let msg = if broken == Broken::Ended { "client closed connection while" } else { msg };
         return crate::http::log_connection(&default.level.error_log, "info", &format!("{msg} waiting for request"), addrs.2, listen);
     }
     session.log_request(&format!("{msg} reading client request"), (&fields, false), &addrs);
@@ -1533,25 +1533,24 @@ async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Opti
     }
 }
 
-async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'_>, (session, wait): (&Session, &mut Wait)) -> Option<Result<(u64, Vec<u8>), Broken>> {
+async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'_>, (session, wait): (&Session, &mut Wait)) -> Result<(u64, Vec<u8>), Broken> {
     loop {
-        if let Some(next) = frames.next(&mut Some(&mut *scan), true) { return Some(next) }
+        if let Some(next) = frames.next(&mut Some(&mut *scan), true) { return next }
         let chunk = tokio::select! {
             biased;
             chunk = recv.read_chunk(usize::MAX, true) => chunk,
-            () = async { tokio::time::sleep_until(wait.deadline(|| session.header_timeout(&scan.seen(&frames.buf)))).await } => return Some(Err(Broken::Late)),
+            () = async { tokio::time::sleep_until(wait.deadline(|| session.header_timeout(&scan.seen(&frames.buf)))).await } => return Err(Broken::Late),
         };
         match chunk {
             Ok(Some(chunk)) => {
                 wait.heard += chunk.bytes.len();
                 frames.count.add(chunk.bytes.len(), 0);
-                if frames.count.flooded() { return Some(Err(Broken::Flood)) }
+                if frames.count.flooded() { return Err(Broken::Flood) }
                 frames.buf.extend_from_slice(&chunk.bytes);
             }
-            Ok(None) if frames.idle() => return None,
-            Ok(None) => return Some(Err(Broken::Ended)),
-            Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
-            _ => return Some(Err(Broken::Bad)),
+            Ok(None) => return Err(Broken::Ended),
+            Err(quinn::ReadError::Reset(_)) => return Err(Broken::Reset),
+            _ => return Err(Broken::Bad),
         }
     }
 }
@@ -1629,7 +1628,6 @@ impl Session {
         let (config, listen) = (&self.config, self.addrs.0);
         let host = asked_host(fields, whole);
         let server = crate::http::server_when_read(config, listen, addrs.3.as_deref(), host.as_ref().and_then(|h| h.as_deref()));
-        let level = if host.as_ref().is_some_and(Option::is_some) { &server.level } else { &crate::http::default_server(config, listen).level };
         let mut about = format!(", client: {}, server: {}", addrs.2.0.ip(), server.name);
         let named = |wanted: &[u8]| fields.fields().find(|f| f.0 == wanted).map(|f| crate::vars::text(f.1));
         if let Some((method, path)) = host.and(named(b":method").zip(named(b":path"))) {
@@ -1637,7 +1635,7 @@ impl Session {
             if let Some(host) = named(b"host") { about += &format!(", host: \"{host}\""); }
         }
         about.push('\n');
-        crate::http::log_about(&level.error_log, "info", msg, (addrs.2.1, &about));
+        crate::http::log_about(&server.level.error_log, "info", msg, (addrs.2.1, &about));
     }
 
     fn flooded(&self, action: &str, request: Option<(&Block, (SocketAddr, bool))>) {
