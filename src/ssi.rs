@@ -110,7 +110,7 @@ pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
     if format == "%s" { return Some(now.to_string().into_bytes()) }
     let format = std::ffi::CString::new(format).ok()?;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 2048];
     let len = unsafe {
         if gmt { libc::gmtime_r(&now, &mut tm) } else { libc::localtime_r(&now, &mut tm) };
         libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), &tm)
@@ -247,5 +247,7 @@ mod tests {
         assert!(date(true, "%s").unwrap().iter().all(u8::is_ascii_digit));
         assert!(String::from_utf8(date(true, TIMEFMT).unwrap()).unwrap().ends_with(" GMT"));
         assert!(date(false, "").is_none());
+        assert_eq!(date(true, &"x".repeat(2047)).unwrap().len(), 2047);
+        assert!(date(true, &"x".repeat(2048)).is_none());
     }
 }
