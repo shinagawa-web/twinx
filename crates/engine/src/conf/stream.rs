@@ -181,7 +181,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(Vec<crate
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
         let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
         match name {
-            "weight" => peer.weight = number().ok().filter(|&w| w > 0).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
+            "weight" => peer.weight = number().ok().filter(|w| (1..=i64::MAX as u64).contains(w)).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
             "max_fails" => peer.max_fails = number()?,
             "max_conns" => peer.max_conns = number()?,
             "fail_timeout" => peer.fail_timeout = seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?,
