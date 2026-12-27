@@ -749,7 +749,7 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        self.zone_clash = crate::limit::zone_clash(block, None, min)?;
+        self.zone_clash = crate::limit::zone_clash(block, None, min, &mut self.declared_zones)?;
         let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::piece::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
