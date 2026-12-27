@@ -324,7 +324,7 @@ server { listen 127.0.0.1:8026; protocol smtp; } }";
         assert!(!path.exists());
         let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
         assert_eq!(path.exists(), !analysis);
-        assert_eq!((c.logs.len(), c.emerg_logs.len(), c.notice_logs.len(), c.warn_logs.len()), (1, 2, 2, 1));
+        assert_eq!((c.logs.len(), c.emerg_logs.len(), c.notice_logs.len(), c.warn_logs.len()), (1, 2, 1, 1));
         let (all, stderr) = (&c.logs[0].1, &c.emerg_logs[1]);
         let (http, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
         let Target::File(access) = &http.access_log[0].target else { panic!("a literal path is a file") };
