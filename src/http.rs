@@ -3032,7 +3032,7 @@ async fn ssi_answered<'a>(server: &'a Server, at: (&Level, &Request), resp: &mut
 
 async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: &Sent, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
     let (mut out, mut pending, mut passed) = (Vec::new(), Vec::new(), 0);
-    let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
+    let (mut dates, mut errmsg) = (Dates { format: crate::ssi::TIMEFMT.to_string(), failed: Default::default() }, crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
     let (mut blocks, mut block) = (std::collections::HashMap::new(), None::<(String, Vec<u8>)>);
     for piece in crate::ssi::parse(&body, level.ssi_value_length) {
@@ -3043,7 +3043,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
             crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
-                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &timefmt)).map_err(|fault| {
+                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &dates)).map_err(|fault| {
                     let said = match fault {
                         crate::ssi::Fault::OpenPattern(expr) => format!("invalid expression in \"{expr}\""),
                         crate::ssi::Fault::BadPattern(said) => said,
@@ -3058,7 +3058,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
             crate::ssi::Piece::Command(..) if !state.output => Ok(()),
             crate::ssi::Piece::Command(name, params) if name == "config" => params.into_iter().try_for_each(|(k, v)| match k.as_str() {
                 "errmsg" => { errmsg = crate::vars::into_bytes(v); Ok(()) }
-                "timefmt" => { timefmt = v; Ok(()) }
+                "timefmt" => { dates.format = v; Ok(()) }
                 _ => Err(()),
             }),
             crate::ssi::Piece::Command(name, params) if name == "block" => match &params[..] {
@@ -3070,10 +3070,10 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                 _ => Err(()),
             },
             crate::ssi::Piece::Command(name, params) if in_block => match name.as_str() {
-                "echo" | "set" => ssi_command(server, (level, r, sent), (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
+                "echo" | "set" => ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates, &blocks), sink).map(drop),
                 _ => Err(()),
             },
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &timefmt, &blocks), &mut out) {
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates, &blocks), &mut out) {
                 Ok(Some(Include { body, set: None, wait: false, steps })) => {
                     flow.borrow_mut().extend([Passing::Out(out.len() - passed), Passing::Sub(steps)]);
                     passed = out.len();
@@ -3092,12 +3092,15 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                 Err(()) => Err(()),
             },
         };
+        if dates.failed.get() { return Err(None) }
         if done.is_err() && !level.ssi_silent_errors { block.as_mut().map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
     }
     flow.borrow_mut().push(Passing::Out(out.len() - passed));
     settle(&mut out, pending).await?;
     Ok(out)
 }
+
+struct Dates { format: String, failed: std::cell::Cell<bool> }
 
 struct Conditional { output: bool, chosen: bool, open: bool }
 
@@ -3133,30 +3136,32 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
     Ok(last)
 }
 
-fn ssi_variable(server: &Server, (r, sent): (&Request, &Sent), vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
+fn ssi_variable(server: &Server, (r, sent): (&Request, &Sent), vars: &RefCell<crate::ssi::Vars>, name: &str, dates: &Dates) -> Option<Vec<u8>> {
     let name = &*twinx_engine::template::lowered(name);
     vars.borrow().get(name).cloned().or_else(|| match name {
-        "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", timefmt),
+        "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", &dates.format).or_else(|| { dates.failed.set(true); None }),
         _ => crate::vars::Var::named_in(&server.tables.names, name)?.value(r, sent, &crate::vars::Now::default()),
     })
 }
 
-fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, ()> {
+fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (name, params): (&str, &[(String, String)]), (vars, dates, blocks): (&'a RefCell<crate::ssi::Vars>, &Dates, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
     match name {
         "echo" => {
-            let value = ssi_variable(server, (r, sent), vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
+            let found = ssi_variable(server, (r, sent), vars, param("var").ok_or(())?, dates);
+            if dates.failed.take() { return Err(()) }
+            let value = found.or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
             out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
         }
         "set" => {
-            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, (r, sent), vars, n, timefmt))?;
+            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, (r, sent), vars, n, dates))?;
             vars.borrow_mut().insert(param("var").ok_or(())?.to_ascii_lowercase(), value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
-            let mut target = crate::vars::text(&crate::ssi::evaluate(given, |n| ssi_variable(server, (r, sent), vars, n, timefmt))?);
+            let mut target = crate::vars::text(&crate::ssi::evaluate(given, |n| ssi_variable(server, (r, sent), vars, n, dates))?);
             if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
