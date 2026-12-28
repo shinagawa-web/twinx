@@ -458,7 +458,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     lines.extend(default_line(&chosen, r.host.as_deref()));
     let mut to: std::borrow::Cow<'_, crate::vars::Request> = std::borrow::Cow::Owned(r);
     let shared = to.shared.clone();
-    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }, client, &server.level), &shared.steps);
+    let (mut followed, going) = follow::explained(server, &mut Explained(crate::http::Scope { to: &mut to, level: &server.level, now: crate::vars::Now::default() }, client), &shared.steps);
     let first = followed.steps.iter().position(|s| matches!(s, Step::Location(_))).filter(|_| !going.server_moved).map(|i| followed.steps.remove(i));
     lines.push(location_line(server, if let Some(Step::Location(found)) = first { found } else { location }));
     lines.extend(followed.steps.into_iter().map(|s| match s { Step::Location(found) => location_line(server, found), Step::Said(line) => line }));
@@ -495,11 +495,13 @@ fn location_line(server: &ReadServer, location: Option<usize>) -> String {
     location.map(|i| &server.locations[i]).map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
-struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAddr>, &'l ReadLevel);
+struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAddr>);
 
 impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
     fn enter(&mut self, level: &'l ReadLevel) {
-        if std::ptr::eq(level, self.2) { *self.0.to.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, "")) }
+        *self.0.to.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, ""));
+        self.0.to.shared.browser.set(level.browser.as_ref());
+        self.0.to.shared.userid.set(Some(&level.userid));
         self.0.to.shared.referers.set(level.referers.as_ref());
         self.0.to.shared.secure_link.set(level.secure_link.as_ref());
         self.0.enter(level)
@@ -646,7 +648,7 @@ fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars:
         match name {
             "fastcgi_script_name" => return Some(script.clone()),
             "fastcgi_path_info" => return Some(path_info.clone()),
-            "document_root" => return Some(document_root.clone()),
+            "document_root" => return Some(document_root.clone()).filter(|_| !later(&Var::DocumentRoot, r)),
             _ => {}
         }
         let Ok(t) = crate::vars::Template::parse_in(names, &format!("${{{name}}}")) else { return None };
@@ -705,12 +707,22 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         return [&link.variable, &link.md5].into_iter().flatten().flat_map(|t| &t.0)
             .any(|p| matches!(p, Part::Var(v) if !matches!(v, Var::SecureLink | Var::SecureLinkExpires) && later(v, r)))
     }
-    let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
+    if let Var::DocumentRoot = v {
+        let files = r.shared.files.borrow();
+        let Some(files) = files.as_ref() else { return true };
+        let vars = if files.alias.is_some() { &files.alias_vars } else { &files.root_vars };
+        return vars.iter().flat_map(|t| &t.0).any(|p| matches!(p, Part::Var(v) if later(v, r)))
+    }
+    if let Var::UidSet = v { return r.shared.userid.get().is_some_and(|u| u.enable >= twinx_engine::userid::Enable::V1) }
+    if let Var::FastcgiScriptName | Var::FastcgiPathInfo = v { return r.shared.files.borrow().is_none() }
+    if let Var::ContentLength = v { return crate::vars::header(r, "transfer-encoding").is_some() }
+    let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
         | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)
-        | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
+        | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..)
+        | Var::Geoip(_) | Var::SliceRange | Var::RequestBody | Var::RequestBodyFile | Var::TcpInfo(_) | Var::ProxyProtocol(..) | Var::ProxyProtocolTlv(_))
 }
 
 fn default_line(chosen: &Chosen, host: Option<&str>) -> Option<String> {
@@ -1530,6 +1542,47 @@ mod tests {
         let conf = "location / {\nsecure_link $arg_h;\nsecure_link_md5 $uri$status;\nif ($secure_link = \"\") {\nreturn 403;\n}\nadd_header X-E $secure_link_expires;\n}\nlocation /none {\nif ($secure_link = \"\") { }\n}";
         assert_eq!(ifs_of(conf, "http://a:8080/s?h=x", &[]), ["if t:7 unevaluated ($secure_link =  )".to_string(), format!("header t:10 {ADDED_FOR} unevaluated X-E: $secure_link_expires")]);
         assert_eq!(ifs_of(conf, "http://a:8080/none", &[]), ["if t:13 ($secure_link =  )"]);
+    }
+
+    #[test]
+    fn evaluates_the_browser_variables_with_the_user_agent_given() {
+        let conf = "modern_browser gecko 1.0;\nmodern_browser msie 5.0;\nancient_browser Lynx;\nlocation / {\nif ($modern_browser) { }\nif ($ancient_browser) { }\nif ($msie) { }\n}\nlocation /v {\nmodern_browser_value new;\nif ($modern_browser = new) { }\n}";
+        let (modern, ancient, msie) = ("if t:8 ($modern_browser)", "if t:9 ($ancient_browser)", "if t:10 ($msie)");
+        assert_eq!(ifs_of(conf, "http://a:8080/", &["User-Agent: Mozilla/5.0 (X11; rv:109.0) Gecko"]), [modern]);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &["User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows)"]), [modern, msie]);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &["User-Agent: Lynx/2"]), [ancient]);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), [ancient]);
+        assert_eq!(ifs_of(conf, "http://a:8080/v", &["User-Agent: Mozilla/5.0 (X11; rv:109.0) Gecko"]), ["if t:14 ($modern_browser = new)"]);
+    }
+
+    #[test]
+    fn evaluates_uid_got_with_the_cookie_given() {
+        let conf = "userid on;\nuserid_name u;\nlocation / {\nif ($uid_got) { }\nif ($uid_set) { }\nif ($uid_reset) { }\n}\nlocation /off {\nuserid off;\nif ($uid_got) { }\nif ($uid_set) { }\n}";
+        let cookie = "Cookie: u=fwAAAWH9mGQAAAAAAwMDAg==";
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[cookie]), ["if t:7 ($uid_got)", "if t:8 unevaluated ($uid_set)"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), ["if t:8 unevaluated ($uid_set)"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/off", &[cookie]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn evaluates_the_document_root_of_the_level() {
+        let conf = "root /h;\nlocation / {\nroot /l;\nadd_header X-D $document_root;\nadd_header X-S $fastcgi_script_name;\n}\nlocation /h {\nadd_header X-D $document_root;\n}\nlocation ~ ^/a/(.*)$ {\nalias /al/$1/$arg_d;\nadd_header X-D $document_root;\n}\nlocation /if {\nif ($uri) {\nroot /i;\nadd_header X-D $document_root;\n}\n}";
+        let said = |url: &str| headers_of(conf, url).iter().map(|l| l.split_once(ADDED_FOR).unwrap().1.to_string()).collect::<Vec<_>>();
+        assert_eq!(said("http://a:8080/f"), [" X-D: /l", " X-S: /f"]);
+        assert_eq!(said("http://a:8080/h"), [" X-D: /h"]);
+        assert_eq!(said("http://a:8080/a/q?d=z"), [" X-D: /al/q/z"]);
+        assert_eq!(said("http://a:8080/if"), [" X-D: /i"]);
+    }
+
+    #[test]
+    fn leaves_what_the_options_do_not_give_unevaluated() {
+        let conf = "location / {\nroot /x/$status;\nadd_header A $document_root;\nadd_header B $realpath_root;\nadd_header C $slice_range;\nadd_header D $request_body;\nadd_header E $request_body_file;\nadd_header F $tcpinfo_rtt;\nadd_header G $proxy_protocol_addr;\nadd_header H $geoip_country_code;\nfastcgi_param R $document_root;\nfastcgi_pass 127.0.0.1:9000;\n}";
+        let headers = headers_of(conf, "http://a:8080/");
+        assert_eq!((headers.len(), headers.iter().filter(|l| l.contains(" unevaluated ")).count()), (8, 8), "{headers:?}");
+        assert_eq!(fastcgi_of(conf, "http://a:8080/", &[])[1], "fastcgi_param t:14 unevaluated R: $document_root");
+        let length = "location / {\nif ($content_length = \"\") { }\n}";
+        assert_eq!(ifs_of(length, "http://a:8080/", &[]), ["if t:5 ($content_length =  )"]);
+        assert_eq!(ifs_of(length, "http://a:8080/", &["Transfer-Encoding: chunked"]), ["if t:5 unevaluated ($content_length =  )"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
