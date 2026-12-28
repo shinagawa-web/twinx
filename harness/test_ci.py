@@ -1984,5 +1984,25 @@ class ReleaseCounts(unittest.TestCase):
         self.assertTrue(self.failing(nginx, [("a", "ok"), ("a", "not ok")]))
 
 
+class GeneratedTests(unittest.TestCase):
+    def test_the_committed_file_is_what_the_generator_writes(self):
+        extra = Path("harness", "nginx-tests", "extra")
+        generators = sorted((run_tests.REPO / "scripts").glob("twinx-*-t.py"))
+        self.assertTrue(generators)
+        for generator in generators:
+            with self.subTest(generator.name), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                (tmp / "scripts").mkdir()
+                (tmp / extra).mkdir(parents=True)
+                (tmp / "crates").symlink_to(run_tests.REPO / "crates")
+                script = shutil.copy(generator, tmp / "scripts")
+                subprocess.run([sys.executable, script], check=True, capture_output=True)
+                written = list((tmp / extra).iterdir())
+                self.assertEqual(len(written), 1)
+                committed = run_tests.REPO / extra / written[0].name
+                self.assertTrue(written[0].read_bytes() == committed.read_bytes(),
+                                f"run scripts/{generator.name}: {committed.name} is not what it writes")
+
+
 if __name__ == "__main__":
     unittest.main()
