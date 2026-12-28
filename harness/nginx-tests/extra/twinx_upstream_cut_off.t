@@ -40,6 +40,9 @@ my %buffering = (
 	fastcgi => 'fastcgi_buffering',
 );
 
+my $part = "7\x0d\x0apartial\x0d\x0a";
+my $last = "0\x0d\x0a\x0d\x0a";
+
 my @cases;
 
 for my $s (@servers) {
@@ -49,14 +52,15 @@ for my $s (@servers) {
 	for my $buffering ('on', 'off') {
 		my $cut = $end eq 'reset' || $proto eq 'chunked';
 		push @cases, [ "/$proto/$end/$buffering",
-			"$pass $buffering{$proto} $buffering;", $cut ];
+			"$pass $buffering{$proto} $buffering;", $cut,
+			$end eq 'reset' && $buffering eq 'on' ? '' : $part ];
 
 		next unless $proto eq 'fastcgi';
 
 		$cut = $end eq 'reset' || $buffering eq 'on';
 		push @cases, [ "/$proto/$end/$buffering/keep",
 			"$pass fastcgi_buffering $buffering; fastcgi_keep_conn on;",
-			$cut ];
+			$cut, $part ];
 	}
 }
 
@@ -101,18 +105,12 @@ Connection: close
 EOF
 
 for my $i (0 .. $#cases) {
-	my ($uri, undef, $cut) = @{$cases[$i]};
+	my ($uri, undef, $cut, $body) = @{$cases[$i]};
 	my $r = http_end($started[$i]);
 
-	my $chunked = $r =~ /^HTTP\/1.1 200 .*Transfer-Encoding: chunked\x0d\x0a/s;
-	my $ended = $r =~ /\x0d\x0a7\x0d\x0apartial\x0d\x0a0\x0d\x0a\x0d\x0a\z/;
-	my $last = $r =~ /\x0d\x0a0\x0d\x0a\x0d\x0a\z/;
+	$r =~ s/^HTTP\/1.1 200 .*?Transfer-Encoding: chunked.*?\x0d\x0a\x0d\x0a//s;
 
-	if ($cut) {
-		ok($chunked && !$last, "$uri cut off");
-	} else {
-		ok($chunked && $ended, "$uri ended");
-	}
+	is($r, $cut ? $body : $body . $last, $uri . ($cut ? ' cut off' : ' ended'));
 }
 
 sub readn {
