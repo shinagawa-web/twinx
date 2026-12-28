@@ -46,6 +46,21 @@ fn word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
 fn space(c: u8) -> bool { matches!(c, b' ' | 9..=13) }
 
+fn unspaced(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = s { s = rest }
+    s
+}
+
+pub(crate) fn braces(rest: &[u8]) -> Option<(&[u8], Option<&[u8]>, usize)> {
+    let end = rest.iter().position(|&c| c == b'}')?;
+    let loose = crate::nginx_version::since("1.28");
+    let part = |s| if loose { unspaced(s) } else { s };
+    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    let (low, high) = match rest[..end].iter().position(|&c| c == b',') { Some(i) => (part(&rest[..i]), Some(part(&rest[i + 1..end]))), None => (part(&rest[..end]), None) };
+    let counted = if low.is_empty() { loose && high.is_some_and(digits) } else { digits(low) && high.is_none_or(|h| h.is_empty() || digits(h)) };
+    counted.then_some((low, high, end))
+}
+
 #[derive(Debug)]
 pub struct Invalid { reason: String, at: usize }
 
@@ -207,11 +222,8 @@ impl Parser<'_> {
             Some(b'?') => (0, Some(1)),
             Some(b'{') => {
                 let rest = &self.p[self.at + 1..];
-                let Some(end) = rest.iter().position(|&c| c == b'}') else { return Ok(None) };
-                let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+                let Some((low, high, end)) = braces(rest) else { return Ok(None) };
                 let number = |s: &[u8]| s.iter().try_fold(0usize, |n, c| Some(n * 10 + usize::from(c - b'0')).filter(|n| *n <= 65535));
-                let (low, high) = match rest[..end].iter().position(|&c| c == b',') { Some(i) => (&rest[..i], Some(&rest[i + 1..end])), None => (&rest[..end], None) };
-                if !digits(low) || high.is_some_and(|h| !h.is_empty() && !digits(h)) { return Ok(None) }
                 let (min, max) = (number(low), match high { None => number(low).map(Some), Some([]) => Some(None), Some(h) => number(h).map(Some) });
                 let (Some(min), Some(max)) = (min, max) else { self.at += 1; return self.err("number too big in {} quantifier") };
                 self.at += end + 1;
@@ -1331,6 +1343,25 @@ mod tests {
     }
 
     #[test]
+    fn braces_without_a_minimum_or_with_blanks_count_from_1_28() {
+        let at = |minor, pattern: &str, text: &str| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+            Backtrack::new(pattern, false).unwrap().find(text.as_bytes(), &Steps::default()).unwrap().is_some()
+        });
+        for (braces, repeats) in [("{,3}", 0..=3), ("{ ,3 }", 0..=3), ("{ 1, 3 }", 1..=3), ("{\t2 , }", 2..=5), ("{ 2 }", 2..=2)] {
+            let pattern = format!("^a{braces}$(?!b)");
+            for n in 0..=5 { assert_eq!(at("1.28", &pattern, &"a".repeat(n)), repeats.contains(&n), "{pattern} on {n}"); }
+            assert!(!at("1.28", &pattern, &format!("a{braces}")), "{pattern}");
+            for minor in ["1.18", "1.21", "1.27"] {
+                assert!(at(minor, &pattern, &format!("a{braces}")) && !at(minor, &pattern, "aa"), "{pattern} at {minor}");
+            }
+        }
+        for braces in ["{,}", "{ }", "{}", "{ , }", "{1 2}", "{1,2 3}", "{\n1}", "{,3"] {
+            for minor in ["1.27", "1.28"] { assert!(at(minor, &format!("^a{braces}$(?!b)"), &format!("a{braces}")), "{braces:?} at {minor}"); }
+        }
+        assert_eq!(refused("{,3}"), "pcre2_compile() failed: quantifier does not follow a repeatable item in \"{,3}\" at \"}\"");
+    }
+
+    #[test]
     fn matches_a_bounded_varying_lookbehind_from_1_28() {
         let at = |minor, pattern: &str, text: &str| crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
             Backtrack::new(pattern, false).map_err(|e| e.shown(pattern)).map(|re| re.find(text.as_bytes(), &Steps::default()).unwrap().map(|spans| spans.into_iter().map(|s| s.map_or("-".to_string(), |s| text[s].to_string())).collect::<Vec<_>>()))
@@ -1387,7 +1418,7 @@ mod tests {
         assert!(refused(&"(".repeat(9999)).contains("parentheses are too deeply nested"));
         assert!(refused("\\p{L}(?!a)").contains("\\p is not supported by twinx"));
         for p in ["\\", "(?", "(?<", "(?<n", "[", "[[:", "[a-", "[\\", "\\x{", "\\g", "\\g{", "\\k", "\\c", "(?P", "(?i", "(?#", "a{2,1}", "a{99999}", "(*UTF8)a", "(?R)", "(?(1)a)", "\\g+", "\\g{-9}", "\\g0", "[\\w-.]", "[[:digit:]-a]", "[a-\\d]", "\\b+a", "^*a", "\\K*", "(?=\\Ka)a", "(?<!a\\K)", "\\N{x}", "(a)\\2{0}"] { assert!(Backtrack::new(p, false).is_err(), "{p}"); }
-        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,2}", "(?#x)", "(?=a)*", "(?:^)*", "(?i:\\b){2}", "[\\w-]", "\\N{2}", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
+        for p in ["", "|", "()", "(?i)", "\\Q", "\\E", "a{", "a{,", "a{,}", "a{,2}", "(?#x)", "(?=a)*", "(?:^)*", "(?i:\\b){2}", "[\\w-]", "\\N{2}", "[]]", "[\\Q]\\E]"] { assert!(Backtrack::new(p, false).is_ok(), "{p}"); }
     }
 
     #[test]

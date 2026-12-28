@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::backtrack::{Backtrack, Spans, Steps};
+use crate::backtrack::{Backtrack, Spans, Steps, braces};
 use crate::vars::{as_text, bytes, raw, text};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +223,7 @@ fn class(p: &str) -> Option<(String, &str)> {
 
 fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
     let (mut out, mut rest, mut spaced, mut lines, mut outer) = (String::new(), p, false, false, Vec::new());
-    while let Some(i) = rest.find(['\\', '[', '$', '(', ')', '#']) {
+    while let Some(i) = rest.find(['\\', '[', '$', '(', ')', '#', '{']) {
         out += &rest[..i];
         let after = &rest[i + 1..];
         rest = match rest.as_bytes()[i] {
@@ -254,6 +254,19 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
                 }
             }
             b')' => { lines = outer.pop().unwrap_or_default(); out.push(')'); after }
+            b'{' => match braces(after.as_bytes()) {
+                Some((low, high, end)) => {
+                    out += &format!("{{{}", if low.is_empty() { "0".into() } else { text(low) });
+                    if let Some(high) = high { out += &format!(",{}", text(high)) }
+                    out.push('}');
+                    &after[end + 1..]
+                }
+                None => {
+                    let counts = after.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_whitespace() || c == ',');
+                    out += if counts.len() < after.len() && counts.starts_with('}') { "\\{" } else { "{" };
+                    after
+                }
+            },
             b'#' if spaced => return Err(regex::Error::Syntax("comment".into())),
             b'#' => { out.push('#'); after }
             _ => {
@@ -390,6 +403,33 @@ mod tests {
         for p in ["^/a(b+)$", "[*+]", "[a++]", "\\Qa++\\E"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Plain(..)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Plain(..)), "{p}"); }
         for p in ["/(?!a)", "(a)\\1", "a++b", "(?>a)", "(?'n'a)", "a{X}"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Back(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Back(_)), "{p}"); }
         assert_eq!(Regex::new("/(?!a)(", false).unwrap_err(), "pcre2_compile() failed: missing closing parenthesis in \"/(?!a)(\"");
+    }
+
+    #[test]
+    fn braces_without_a_minimum_or_with_blanks_count_from_1_28() {
+        for (braces, repeats) in [("{,3}", 0..=3), ("{ ,3 }", 0..=3), ("{ 1, 3 }", 1..=3), ("{\t2 , }", 2..=5), ("{ 2 }", 2..=2), ("{,3}+", 0..=3), ("{ 1, 3 }?", 1..=3)] {
+            let pattern = format!("^a{braces}$");
+            let text = format!("a{}", braces.trim_end_matches(['+', '?']));
+            for minor in ["1.18", "1.21", "1.27", "1.28", "1.30"] {
+                crate::nginx_version::with(crate::nginx_version::NginxVersion::find(minor).ok(), || {
+                    let counted = crate::nginx_version::since("1.28");
+                    let (all, bytes) = (Regex::new(&pattern, false).unwrap(), BytesRegex::as_written(&pattern).unwrap());
+                    let found = |s: &str| {
+                        let found = all.is_match(s, &Steps::default()).unwrap();
+                        assert_eq!(bytes.is_match(s.as_bytes(), &Steps::default()).unwrap(), found, "{pattern} on {s} at {minor}");
+                        found
+                    };
+                    for n in 2..=5 { assert_eq!(found(&"a".repeat(n)), counted && repeats.contains(&n), "{pattern} on {n} at {minor}"); }
+                    assert_eq!(found(""), counted && repeats.contains(&0), "{pattern} at {minor}");
+                    assert_eq!(found(&text), !counted, "{pattern} at {minor}");
+                });
+            }
+        }
+        for braces in ["{,}", "{ }", "{}", "{ , }", "{1 2}", "{\n1}", "[{,3}]{4}", "\\{,3}", "\\Q{,3}\\E"] {
+            let text = match braces { "[{,3}]{4}" => "{,3}", b => b.trim_start_matches(['\\', 'Q']).trim_end_matches("\\E") };
+            assert!(Regex::new(&format!("^a{braces}$"), false).unwrap().is_match(&format!("a{text}"), &Steps::default()).unwrap(), "{braces:?}");
+        }
+        assert!(Regex::new("^\\x{41}{2}$", false).unwrap().is_match("AA", &Steps::default()).unwrap());
     }
 
     #[test]
