@@ -1245,7 +1245,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let level = found.1;
         let framing = parsed.and_then(|()| framing(&r));
         if framing.is_ok() { realip(&server.level, &r); }
-        let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
+        let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && http11(&r.line) && header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
@@ -2899,6 +2899,7 @@ async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Res
 }
 
 fn mirror(server: &Server, level: &Level, r: &Request) {
+    if mirrored(level) { r.shared.body_taken.set(true); }
     let Some(config) = r.shared.config.get().filter(|_| !level.mirror.is_empty()) else { return };
     let Some(at) = config.servers.iter().position(|s| std::ptr::eq(s, server)) else { return };
     for uri in &level.mirror {
@@ -3503,6 +3504,7 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 }
 
 async fn fastcgi_answer(f: &Proxy, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
+    r.shared.body_taken.set(true);
     let mut resp = fastcgi(f, level, r, client).await;
     fastcgi_store(level, r, prefix, &mut resp);
     resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
@@ -4407,6 +4409,7 @@ fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&
 }
 
 async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
+    discard_unread(r);
     let set = r.shared.vars.borrow().get("memcached_key").map(crate::vars::bytes);
     let Some(key) = set else { error_log(level, r, "the \"$memcached_key\" variable is not set"); return special(500) };
     let key = crate::memcached::escape(&key);
@@ -4765,7 +4768,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         Begun::Answered(answered) => *answered,
         Begun::Found(found) => {
             let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
-            if precondition_fails(first, &answered.0) { refuse(&mut answered.0, 412); }
+            if precondition_fails(first, &answered.0) { discard_unread(first); refuse(&mut answered.0, 412); }
             (answered, Followed::default())
         }
     };
@@ -4872,6 +4875,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     if ranged != 416 && resp.status == 416 {
         if !spent && error_page_for(&level.error_page, 416, true).is_some() {
+            discard_unread(r);
             return Box::pin(exchange_from(stream, server, first, parsed, Begun::Answered(Box::new(((resp, level, last), Followed { redirected, pages, spent, unsatisfied: true, closes }))), local, ahead)).await;
         }
         add_headers(level, r, &mut resp, false, false);
@@ -5854,7 +5858,9 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
     let mut to = Cow::Borrowed(r);
     let rewrite = !r.shared.server_scripted.take() && !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
+        Ok(()) if !rewrite && r.internal() && too_large(server, r, found) => (Box::new(special(413)), found.1, None),
         Ok(()) if rewrite => match server_rewrite(server, &mut to, found) {
+            Ok(found) if too_large(server, &to, found) => (Box::new(special(413)), found.1, None),
             Ok(found) => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         },
@@ -5886,6 +5892,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
         let moved;
         (resp, level, moved) = match found {
             _ if redirects > 10 || unnamed => (Box::new(special(500)), level, None),
+            Ok(found) if too_large(server, &to, found) => (Box::new(special(413)), found.1, None),
             Ok(found) => Box::pin(respond(server, &to, Ok(()), found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         };
@@ -5897,6 +5904,17 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
         }
     }
     (resp, level, match to { Cow::Borrowed(_) => None, Cow::Owned(to) => Some(Box::new(to)) })
+}
+
+fn too_large(server: &Server, r: &Request, (_, level, _): Found<'_>) -> bool {
+    let named = || server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, level));
+    let large = !r.shared.subrequest && !r.shared.discarded.get() && !r.shared.unlocated.get() && matches!(framing(r), Ok(Some(n)) if n > level.max_body) && !named();
+    if large { discard_unread(r); }
+    large
+}
+
+fn discard_unread(r: &Request) {
+    if !r.shared.body_taken.get() && !multiplexed(&r.line) { r.shared.discarded.set(true); }
 }
 
 fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
@@ -6744,6 +6762,7 @@ fn passed(r: &Request) -> String {
 }
 
 fn body_read(r: &Request) {
+    r.shared.body_taken.set(true);
     if r.shared.unread.borrow().is_none() { r.shared.body_read.set(true) }
 }
 
