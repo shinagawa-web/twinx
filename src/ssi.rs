@@ -6,7 +6,53 @@ pub const ERROR: &[u8] = b"[an error occurred while processing the directive]";
 pub enum Piece {
     Text(Vec<u8>),
     Command(String, Vec<(String, String)>),
-    Invalid,
+    Invalid(Option<String>),
+}
+
+impl Piece {
+    pub fn lowered(mut self) -> Piece {
+        if let Piece::Command(_, params) = &mut self { params.iter_mut().for_each(|p| p.0.make_ascii_lowercase()) }
+        self
+    }
+}
+
+type Names = &'static [&'static str];
+
+fn parameters(command: &str) -> Option<(Names, Names)> {
+    Some(match command {
+        "include" => (&["virtual", "file", "wait", "set", "stub"], &[]),
+        "echo" => (&["var", "default", "encoding"], &["var"]),
+        "config" => (&["errmsg", "timefmt"], &[]),
+        "set" => (&["var", "value"], &["var", "value"]),
+        "if" | "elif" => (&["expr"], &["expr"]),
+        "block" => (&["name"], &["name"]),
+        "else" | "endif" | "endblock" => (&[], &[]),
+        _ => return None,
+    })
+}
+
+pub fn known(command: &str) -> bool { parameters(command).is_some() }
+
+const MAX_PARAMS: usize = 16;
+
+pub fn misused(command: &str, params: &[(String, String)]) -> Option<String> {
+    let (names, needed) = parameters(command)?;
+    if params.len() > MAX_PARAMS { return Some(format!("too many SSI command parameters: \"{command}\"")) }
+    for (i, (key, _)) in params.iter().enumerate() {
+        if !names.contains(&key.as_str()) { return Some(format!("invalid parameter name: \"{key}\" in \"{command}\" SSI command")) }
+        if params[..i].iter().any(|p| p.0 == *key) { return Some(format!("duplicate \"{key}\" parameter in \"{command}\" SSI command")) }
+    }
+    let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
+    if let Some(absent) = needed.iter().find(|n| param(n).is_none()) { return Some(format!("mandatory \"{absent}\" parameter is absent in \"{command}\" SSI command")) }
+    if command != "include" { return None }
+    match (param("virtual"), param("file"), param("wait")) {
+        (Some(uri), Some(file), _) => Some(format!("inclusion may be either virtual=\"{uri}\" or file=\"{file}\"")),
+        (None, None, _) => Some("no parameter in \"include\" SSI command".to_string()),
+        _ if param("set").is_some() && param("stub").is_some() => Some("\"set\" and \"stub\" cannot be used together in \"include\" SSI command".to_string()),
+        (None, Some(file), Some(_)) => Some(format!("\"wait\" cannot be used with file=\"{file}\"")),
+        (_, _, Some(wait)) if !["no", "yes"].iter().any(|w| wait.eq_ignore_ascii_case(w)) => Some(format!("invalid value \"{wait}\" in the \"wait\" parameter")),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
@@ -43,15 +89,15 @@ pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
         text.extend_from_slice(&body[at..at + i]);
         let start = at + i + 5;
         match command(&body[start..], value_len) {
-            Some((piece, used)) => {
+            Ok((piece, used)) => {
                 if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
                 pieces.push(piece);
                 at = start + used;
             }
-            None => match find(&body[start..], b"-->") {
+            Err(said) => match find(&body[start..], b"-->") {
                 Some(end) => {
                     if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
-                    pieces.push(Piece::Invalid);
+                    pieces.push(Piece::Invalid(said));
                     at = start + end + 3;
                 }
                 None => { text.extend_from_slice(&body[at + i..]); at = body.len() }
@@ -67,43 +113,55 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
+fn command(b: &[u8], value_len: usize) -> Result<(Piece, usize), Option<String>> {
+    use crate::vars::text;
     let blank = |c: &u8| matches!(c, b' ' | b'\r' | b'\n' | b'\t');
     let space = |from: usize| from + b[from..].iter().take_while(|c| blank(c)).count();
     let name_end = |from: usize, equals: bool| Some(from + 1 + b.get(from + 1..)?.iter().take_while(|c| !blank(c) && **c != b'-' && !(equals && **c == b'=')).count());
+    let symbol = |at: usize| b.get(at).map(|c| format!("unexpected \"{}\" symbol", text(&[*c])));
     let start = space(0);
-    let end = name_end(start, false)?;
-    if end - start > 32 { return None }
-    let name = String::from_utf8_lossy(&b[start..end]).into_owned();
-    let (mut params, mut i) = (Vec::new(), end);
+    let end = name_end(start, false).ok_or(None)?;
+    if end - start > 32 { return Err(Some(format!("the \"{}...\" SSI command is too long", text(&b[start..start + 33])))) }
+    let name = text(&b[start..end]);
+    let (mut params, mut i) = (Vec::<(String, String)>::new(), end);
     loop {
         let after = space(i);
-        if b[after..].starts_with(b"-->") { return Some((Piece::Command(name, params), after + 3)) }
-        if after == i || b.get(after) == Some(&b'-') { return None }
-        let key_end = name_end(after, true)?;
+        if b[after..].starts_with(b"-->") { return Ok((Piece::Command(name, params), after + 3)) }
+        if b.get(after) == Some(&b'-') {
+            let odd = after + 1 + usize::from(b.get(after + 1) == Some(&b'-'));
+            return Err(symbol(odd).map(|s| format!("{s} in \"{name}\" SSI command")));
+        }
+        if after == i {
+            let last = params.last().map(|(key, value)| format!(" after \"{value}\" value of \"{key}\" parameter")).unwrap_or_default();
+            return Err(symbol(after).map(|s| format!("{s}{last} in \"{name}\" SSI command")));
+        }
+        let key_end = name_end(after, true).ok_or(None)?;
+        if key_end - after > 32 { return Err(Some(format!("too long \"{}...\" parameter in \"{name}\" SSI command", text(&b[after..after + 33])))) }
+        let key = text(&b[after..key_end]);
         let equals = space(key_end);
-        if key_end - after > 32 || b.get(equals) != Some(&b'=') { return None }
+        if b.get(equals) != Some(&b'=') { return Err(symbol(equals).map(|s| format!("{s} after \"{key}\" parameter in \"{name}\" SSI command"))) }
         let open = space(equals + 1);
-        let quote = *b.get(open).filter(|q| **q == b'"' || **q == b'\'')?;
+        let quote = *b.get(open).ok_or(None)?;
+        if quote != b'"' && quote != b'\'' { return Err(symbol(open).map(|s| format!("{s} before value of \"{key}\" parameter in \"{name}\" SSI command"))) }
         let (mut value, mut j, mut quoted) = (Vec::new(), open + 1, false);
         loop {
-            match *b.get(j)? {
+            match *b.get(j).ok_or(None)? {
                 c if c == quote && !quoted => break,
-                _ if value.len() == value_len => return None,
+                _ if value.len() == value_len => return Err(Some(format!("too long \"{}...\" value of \"{key}\" parameter in \"{name}\" SSI command", text(&b[open + 1..=j])))),
                 c => { quoted = c == b'\\' && !quoted; value.push(c); j += 1 }
             }
         }
-        params.push((String::from_utf8_lossy(&b[after..key_end]).to_ascii_lowercase(), crate::vars::text(&value)));
+        params.push((key, text(&value)));
         i = j + 1;
     }
 }
 
-pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>, ()> {
+pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     expand(s, &lookup, true)
 }
 
-fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> Result<Vec<u8>, ()> {
-    let (b, mut out, mut i) = (crate::vars::raw(s), Vec::new(), 0);
+fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> Result<Vec<u8>, String> {
+    let (mut b, mut out, mut i) = (crate::vars::raw(s).to_vec(), Vec::new(), 0);
     while i < b.len() {
         match b[i] {
             b'\\' => {
@@ -119,7 +177,9 @@ fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> R
                 let from = i + 1 + braced as usize;
                 let to = from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
                 if !strict && to == from { out.push(b'$'); i += 1; continue }
-                if to == from || braced && b.get(to) != Some(&b'}') { return Err(()) }
+                if braced && from < b.len() && b.get(to) != Some(&b'}') { return Err(format!("the closing bracket in \"{}\" variable is missing", crate::vars::text(&b[from..to]))) }
+                if to == from || braced && from == b.len() { return Err(format!("invalid variable name in \"{}\"", crate::vars::text(&b))) }
+                b[from..to].make_ascii_lowercase();
                 out.extend(lookup(std::str::from_utf8(&b[from..to]).unwrap_or_default()).unwrap_or_default());
                 i = to + braced as usize;
             }
@@ -148,31 +208,29 @@ pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
 pub struct Captures { numbered: Vec<Vec<u8>>, named: Vec<(String, Vec<u8>)> }
 
 #[derive(Debug, PartialEq)]
-pub enum Fault { OpenPattern(String), BadPattern(String), Other }
+pub enum Fault { Expression(String), Said(String), Other }
 
-impl From<()> for Fault {
-    fn from((): ()) -> Fault { Fault::Other }
+impl From<String> for Fault {
+    fn from(said: String) -> Fault { Fault::Said(said) }
 }
 
 pub fn test(given: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Option<Captures>), Fault> {
     let expr = given.trim_start_matches([' ', '\t']);
     let end = expr.find([' ', '\t', '=', '!']).unwrap_or(expr.len());
     if end == 0 { return Err(Fault::Other) }
+    let invalid = || Fault::Expression(format!("{}{}{}", &given[..given.len() - expr.len()], expr[..end].to_ascii_lowercase(), &expr[end..]));
     let left = expand(&expr[..end], &lookup, true)?;
     let rest = expr[end..].trim_start_matches([' ', '\t']);
     if rest.is_empty() { return Ok((!left.is_empty(), None)) }
-    let (negative, right) = match rest.strip_prefix("!=") { Some(r) => (true, r), None => (false, rest.strip_prefix('=').ok_or(())?) };
+    let (negative, right) = match rest.strip_prefix("!=") { Some(r) => (true, r), None => (false, rest.strip_prefix('=').ok_or_else(invalid)?) };
     let right = right.trim_start_matches([' ', '\t']);
-    if right.len() > 1 && right.starts_with('/') && !right.ends_with('/') {
-        let spaces = &given[..given.len() - expr.len()];
-        return Err(Fault::OpenPattern(format!("{spaces}{}{}", expr[..end].to_ascii_lowercase(), &expr[end..])));
-    }
+    if right.len() > 1 && right.starts_with('/') && !right.ends_with('/') { return Err(invalid()) }
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
             let pattern = crate::vars::text(&expand(pattern, &lookup, false)?);
             use twinx_engine::pattern::{BytesCaptures, BytesRegex};
-            let re = BytesRegex::as_written(&pattern).map_err(Fault::BadPattern)?;
-            let captures = re.captures(&left, steps).map_err(|_| ())?.map(|c| {
+            let re = BytesRegex::as_written(&pattern).map_err(Fault::Said)?;
+            let captures = re.captures(&left, steps).map_err(|_| Fault::Other)?.map(|c| {
                 let set = |i: &usize| match &c { BytesCaptures::Plain(c) => c.get(*i).is_some(), BytesCaptures::Back(_, spans) => spans[*i].is_some() };
                 let count = (0..c.count()).rev().find(set).map_or(0, |last| last + 1);
                 let named = re.names().enumerate().filter_map(|(i, n)| Some((n?.to_string(), c.get(i).to_vec())));
@@ -230,17 +288,17 @@ mod tests {
 
     #[test]
     fn bad_commands_are_invalid_and_unended_ones_text() {
-        assert_eq!(parse(b"<!--#echo var=v -->z", 256), [Piece::Invalid, Piece::Text(b"z".to_vec())]);
+        assert_eq!(parse(b"<!--#echo var=v -->z", 256), [Piece::Invalid(Some("unexpected \"v\" symbol before value of \"var\" parameter in \"echo\" SSI command".into())), Piece::Text(b"z".to_vec())]);
         assert_eq!(parse(b"<!--#echo var=\"a", 256), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
         assert_eq!(parse(b"<!--# \techo var=\"a\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a".into())])]);
-        assert_eq!(parse(b"<!--#  -->", 256), [Piece::Invalid]);
+        assert_eq!(parse(b"<!--#  -->", 256), [Piece::Invalid(Some("unexpected \">\" symbol in \"-\" SSI command".into()))]);
         assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a\\\"b".into())])]);
     }
 
     #[test]
     fn values_longer_than_the_limit_are_invalid() {
         assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcd\" -->", 4), [Piece::Command("set".into(), vec![("var".into(), "v".into()), ("value".into(), "abcd".into())])]);
-        assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcde\" -->x", 4), [Piece::Invalid, Piece::Text(b"x".to_vec())]);
+        assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcde\" -->x", 4), [Piece::Invalid(Some("too long \"abcde...\" value of \"value\" parameter in \"set\" SSI command".into())), Piece::Text(b"x".to_vec())]);
     }
 
     #[test]
@@ -266,7 +324,7 @@ mod tests {
         assert!(matched);
         assert_eq!(captures, Some(Captures { numbered: vec![b"reee".to_vec(), b"r".to_vec(), b"eee".to_vec()], named: vec![("n".into(), b"eee".to_vec())] }));
         assert!(test("", &Default::default(), lookup).is_err() && test("$a ~ b", &Default::default(), lookup).is_err() && test("$a = /(/", &Default::default(), lookup).is_err());
-        assert_eq!(test("$A != /X", &Default::default(), lookup), Err(Fault::OpenPattern("$a != /X".into())));
+        assert_eq!(test("$A != /X", &Default::default(), lookup), Err(Fault::Expression("$a != /X".into())));
         assert_eq!(test("$a = /", &Default::default(), lookup), Ok((false, None)));
         assert_eq!(test("$a = /(e)\\1(?!e)/", &Default::default(), lookup).unwrap().1.unwrap().numbered[0], b"ee");
     }
