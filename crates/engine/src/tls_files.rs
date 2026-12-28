@@ -458,8 +458,16 @@ fn ended(bytes: &[u8]) -> &[u8] {
     &bytes[..unended(bytes).unwrap_or(bytes.len())]
 }
 
-fn end_line(line: &str) -> Option<&str> {
-    line.starts_with("-----END ").then(|| line.trim_end_matches(|c: char| c <= ' ' || !c.is_ascii()))
+fn trimmed(line: &str) -> &str {
+    line.trim_end_matches(|c: char| c <= ' ' || !c.is_ascii())
+}
+
+pub(crate) fn begin_line(line: &str) -> Option<&str> {
+    trimmed(line).strip_prefix("-----BEGIN ")?.strip_suffix("-----")
+}
+
+pub(crate) fn end_line(line: &str) -> Option<&str> {
+    line.starts_with("-----END ").then(|| trimmed(line))
 }
 
 fn bad_base64() -> String {
@@ -534,7 +542,7 @@ fn blocks(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let mut found = Vec::new();
     'blocks: while let Some(line) = lines.next() {
-        let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
+        let Some(name) = begin_line(line) else { continue };
         let end = format!("-----END {name}-----");
         let mut body = Vec::new();
         for line in lines.by_ref() {
@@ -553,7 +561,7 @@ fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let (name, body, headers) = 'blocks: loop {
         let Some(line) = lines.next() else { return Some(if !skips && unended(bytes).is_some() { bad_end_line() } else { no_start_line(kind) }) };
-        let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
+        let Some(name) = begin_line(line) else { continue };
         if !kind.named(name) { continue }
         let end = format!("-----END {name}-----");
         let mut body = Vec::new();
