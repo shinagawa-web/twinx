@@ -20,7 +20,7 @@ pub use twinx_engine::piece::template_with;
 use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
-use crate::upstream::{Shared, State, now};
+use crate::upstream::{Placed, Shared, State, now};
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
@@ -70,14 +70,15 @@ pub struct Group {
     pub memory: std::sync::OnceLock<Arc<crate::shm::Zone>>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
-    state: Shared,
+    state: Arc<Shared>,
+    placed: Option<Vec<Placed<Found>>>,
 }
 
 struct Held(Arc<Group>, usize);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(s) = self.0.state.lock().get_mut(self.1) { s.conns = s.conns.saturating_sub(1) }
+        if let Some(s) = self.0.state.lock().get_mut(self.0.slot(self.1)) { s.conns = s.conns.saturating_sub(1) }
     }
 }
 
@@ -90,14 +91,18 @@ pub struct Hashing {
 }
 
 fn whole(peer: &Peer) -> i64 {
-    i64::try_from(peer.weight).unwrap_or(i64::MAX)
+    signed(peer.weight)
+}
+
+fn signed(weight: u64) -> i64 {
+    i64::try_from(weight).unwrap_or(i64::MAX)
 }
 
 impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
-        let state = Shared::new(peers.iter().map(whole));
+        let state = Arc::new(Shared::new(peers.iter().map(whole)));
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, state }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, state, placed: None }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -110,8 +115,19 @@ impl Group {
             peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string(), addr, weight, backup, ..r.peer.clone() }));
         }
         let mut group = Group::new(self.name.clone(), peers);
+        group.state = self.state.clone();
+        group.placed = Some(self.place(resolved));
         group.balance = match &self.balance { Balance::Consistent(key, _) => Balance::Consistent(key.clone(), points(&group.peers).unwrap_or_default()), b => b.clone() };
         group
+    }
+
+    fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed<Found>> {
+        let previous = self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        self.state.place(previous.as_ref().and_then(|g| g.placed.as_deref()), resolved, |f| signed(f.1))
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        self.state.slot(self.placed.as_deref(), i)
     }
 
     fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
@@ -197,7 +213,7 @@ impl Group {
     fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
         match (hashing, &self.balance) {
             (Some(h), Balance::Random(two)) => self.pick_random(tried, h, *two),
-            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.state.lock()[0])).then_some(0),
+            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.state.lock()[self.slot(0)])).then_some(0),
             (Some(h), _) => self.pick_hashed(tried, h),
             (None, Balance::LeastConn) => self.pick_least(tried),
             (None, _) => self.pick(tried),
@@ -219,33 +235,33 @@ impl Group {
     }
 
     fn hold(self: &Arc<Self>, i: usize) -> Held {
-        if let Some(s) = self.state.lock().get_mut(i) { s.conns += 1 }
+        if let Some(s) = self.state.lock().get_mut(self.slot(i)) { s.conns += 1 }
         Held(self.clone(), i)
     }
 
     fn turn(&self, live: &[usize], state: &mut [State]) -> Option<usize> {
         let mut total = 0;
         for &i in live {
-            let s = &mut state[i];
+            let s = &mut state[self.slot(i)];
             s.current += s.effective;
             total += s.effective;
             s.effective += i64::from(s.effective < whole(&self.peers[i]));
         }
-        let best = *live.iter().rev().max_by_key(|&&i| state[i].current)?;
-        state[best].current -= total;
+        let best = *live.iter().rev().max_by_key(|&&i| state[self.slot(i)].current)?;
+        state[self.slot(best)].current -= total;
         Some(best)
     }
 
     fn pick_least(&self, tried: &[usize]) -> Option<usize> {
         let (mut state, now) = (self.state.lock(), now());
-        let ratio = |a: usize, b: usize| u128::from(state[a].conns) * u128::from(self.peers[b].weight);
+        let ratio = |a: usize, b: usize| u128::from(state[self.slot(a)].conns) * u128::from(self.peers[b].weight);
         for backup in [false, true] {
-            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[i], now)).collect();
+            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[self.slot(i)], now)).collect();
             let Some(&first) = live.first() else { continue };
             let least = live.iter().copied().fold(first, |best, i| if ratio(i, best) < ratio(best, i) { i } else { best });
             let tied: Vec<usize> = live.into_iter().filter(|&i| ratio(i, least) == ratio(least, i)).collect();
             let best = if tied.len() < 2 { least } else { self.turn(&tied, &mut state)? };
-            return self.chosen(best, &mut state[best], now)
+            return self.chosen(best, &mut state[self.slot(best)], now)
         }
         None
     }
@@ -261,17 +277,17 @@ impl Group {
             let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
             let mut w = u64::from(u32::from_le_bytes(random)) % total;
             let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
-            if !tried.contains(&p) && self.usable(p, &state[p], now) && prev != Some(p) {
+            if !tried.contains(&p) && self.usable(p, &state[self.slot(p)], now) && prev != Some(p) {
                 match prev {
                     None if two => prev = Some(p),
-                    Some(q) if u128::from(state[p].conns) * u128::from(self.peers[q].weight) > u128::from(state[q].conns) * u128::from(self.peers[p].weight) => break q,
+                    Some(q) if u128::from(state[self.slot(p)].conns) * u128::from(self.peers[q].weight) > u128::from(state[self.slot(q)].conns) * u128::from(self.peers[p].weight) => break q,
                     _ => break p,
                 }
             }
             h.tries += 1;
             if h.tries > 20 { drop(state); return self.pick(tried) }
         };
-        self.chosen(best, &mut state[best], now)
+        self.chosen(best, &mut state[self.slot(best)], now)
     }
 
     fn pick_hashed(&self, tried: &[usize], h: &mut Hashing) -> Option<usize> {
@@ -283,7 +299,7 @@ impl Group {
             match &self.balance {
                 Balance::Consistent(_, points) if !points.is_empty() => {
                     let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
-                    let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && !tried.contains(&i) && self.usable(i, &state[i], now)).collect();
+                    let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && !tried.contains(&i) && self.usable(i, &state[self.slot(i)], now)).collect();
                     if let Some(best) = self.turn(&live, &mut state) { break best }
                     h.hash = h.hash.wrapping_add(1);
                 }
@@ -295,22 +311,22 @@ impl Group {
                     h.rehash += 1;
                     let mut w = h.hash % total;
                     let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
-                    if !tried.contains(&p) && self.usable(p, &state[p], now) { break p }
+                    if !tried.contains(&p) && self.usable(p, &state[self.slot(p)], now) { break p }
                 }
             }
             h.tries += 1;
             if h.tries > 20 { drop(state); return self.pick(tried) }
         };
-        self.chosen(best, &mut state[best], now)
+        self.chosen(best, &mut state[self.slot(best)], now)
     }
 
     fn pick(&self, tried: &[usize]) -> Option<usize> {
         let (mut state, now) = (self.state.lock(), now());
-        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[i], now)).collect::<Vec<_>>();
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried.contains(&i) && self.usable(i, &state[self.slot(i)], now)).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
         let best = self.turn(&live, &mut state)?;
-        self.chosen(best, &mut state[best], now)
+        self.chosen(best, &mut state[self.slot(best)], now)
     }
 
     fn resuming(&self, i: usize, base: &Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {
@@ -324,9 +340,12 @@ impl Group {
     }
 
     fn free(&self, i: usize, failure: bool) {
-        if self.single() { return }
+        if self.single() {
+            if self.placed.is_some() { self.state.lock()[self.slot(i)].fails = 0 }
+            return
+        }
         let (mut state, now) = (self.state.lock(), now());
-        let Some(s) = state.get_mut(i) else { return };
+        let Some(s) = state.get_mut(self.slot(i)) else { return };
         if failure {
             (s.fails, s.accessed, s.checked) = (s.fails + 1, now, now);
             let p = &self.peers[i];

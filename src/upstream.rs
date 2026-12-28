@@ -220,14 +220,13 @@ pub struct Upstream {
     addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Arc<Shared>,
-    slots: Mutex<Vec<Weak<usize>>>,
-    placed: Option<Vec<Placed>>,
+    placed: Option<Vec<Placed<Found>>>,
     cache: Arc<Mutex<Cache>>,
     out: AtomicUsize,
 }
 
 type Found = (SocketAddr, i64, bool);
-type Placed = (usize, Found, Arc<usize>);
+pub type Placed<F> = (usize, F, Arc<usize>);
 
 fn same(a: &[Found], b: &[Found]) -> bool {
     let (mut a, mut b) = (a.to_vec(), b.to_vec());
@@ -258,6 +257,7 @@ pub struct Shared {
     state: Mutex<Vec<State>>,
     zone: OnceLock<Zone>,
     fixed: usize,
+    slots: Mutex<Vec<Weak<usize>>>,
 }
 
 pub struct Locked<'a>(&'a Shared, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
@@ -285,7 +285,7 @@ pub fn now() -> u64 {
 impl Shared {
     pub fn new(weights: impl Iterator<Item = i64>) -> Shared {
         let state: Vec<State> = weights.map(|effective| State { effective, ..State::default() }).collect();
-        Shared { fixed: state.len(), state: Mutex::new(state), zone: OnceLock::new() }
+        Shared { fixed: state.len(), state: Mutex::new(state), zone: OnceLock::new(), slots: Mutex::default() }
     }
 
     pub fn share(&self, name: &str) -> Result<(), String> {
@@ -311,13 +311,39 @@ impl Shared {
         });
         Locked(self, held, state)
     }
+
+    pub fn place<F: Copy + PartialEq>(&self, previous: Option<&[Placed<F>]>, resolved: &[Vec<F>], weight: impl Fn(&F) -> i64) -> Vec<Placed<F>> {
+        let mut left = previous.unwrap_or_default().to_vec();
+        let (mut state, mut slots) = (self.lock(), self.slots.lock().unwrap());
+        let found = resolved.iter().enumerate().flat_map(|(r, found)| found.iter().map(move |&f| (r, f)));
+        found.map(|(r, f)| {
+            if let Some(at) = left.iter().position(|p| (p.0, p.1) == (r, f)) { return left.swap_remove(at) }
+            let free = slots.iter().position(|s| s.strong_count() == 0).unwrap_or(slots.len());
+            let slot = Arc::new(self.fixed + free);
+            let fresh = State { effective: weight(&f), ..State::default() };
+            if free == slots.len() {
+                slots.push(Arc::downgrade(&slot));
+                state.push(fresh);
+            } else {
+                (slots[free], state[*slot]) = (Arc::downgrade(&slot), fresh);
+            }
+            (r, f, slot)
+        }).collect()
+    }
+
+    pub fn slot<F>(&self, placed: Option<&[Placed<F>]>, i: usize) -> usize {
+        match placed {
+            Some(placed) if i >= self.fixed => *placed[i - self.fixed].2,
+            _ => i,
+        }
+    }
 }
 
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = Arc::new(Shared::new(peers.iter().map(|p| p.weight)));
         let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
-        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, slots: Mutex::default(), placed: None, cache: Arc::default() }
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, placed: None, cache: Arc::default() }
     }
 
     pub fn addr_text(&self, i: usize) -> &str {
@@ -350,31 +376,13 @@ impl Upstream {
         up
     }
 
-    fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed> {
+    fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed<Found>> {
         let previous = self.renewed();
-        let mut left = previous.as_ref().and_then(|u| u.placed.clone()).unwrap_or_default();
-        let (mut state, mut slots) = (self.lock(), self.slots.lock().unwrap());
-        let found = resolved.iter().enumerate().flat_map(|(r, found)| found.iter().map(move |&f| (r, f)));
-        found.map(|(r, f)| {
-            if let Some(at) = left.iter().position(|p| (p.0, p.1) == (r, f)) { return left.swap_remove(at) }
-            let free = slots.iter().position(|s| s.strong_count() == 0).unwrap_or(slots.len());
-            let slot = Arc::new(self.state.fixed + free);
-            let fresh = State { effective: f.1, ..State::default() };
-            if free == slots.len() {
-                slots.push(Arc::downgrade(&slot));
-                state.push(fresh);
-            } else {
-                (slots[free], state[*slot]) = (Arc::downgrade(&slot), fresh);
-            }
-            (r, f, slot)
-        }).collect()
+        self.state.place(previous.as_ref().and_then(|u| u.placed.as_deref()), resolved, |f| f.1)
     }
 
     fn slot(&self, i: usize) -> usize {
-        match &self.placed {
-            Some(placed) if i >= self.state.fixed => *placed[i - self.state.fixed].2,
-            _ => i,
-        }
+        self.state.slot(self.placed.as_deref(), i)
     }
 
     pub fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
