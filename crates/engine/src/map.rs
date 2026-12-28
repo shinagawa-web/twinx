@@ -147,7 +147,7 @@ impl<T> Map<T> {
             whole.or_else(|| (from..name.len()).filter(|&i| name.as_bytes()[i] == b'.').find_map(|i| self.heads.get(&name[i + 1..]))).map(|h| &h.1)
         };
         let tail = || {
-            let to = name.len().saturating_sub(1).min(self.tails.longest);
+            let to = name.len().min(self.tails.longest);
             (0..to).rev().filter(|&i| name.as_bytes()[i] == b'.').find_map(|i| self.tails.get(&name[..=i]))
         };
         let regex = || {
@@ -314,7 +314,7 @@ mod tests {
             }
         }
         let head = heads.iter().filter(|h| key.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len());
-        let tail = tails.iter().filter(|t| key.len() > t.0.len() && key.starts_with(t.0.as_str())).max_by_key(|t| t.0.len());
+        let tail = tails.iter().filter(|t| key.starts_with(t.0.as_str())).max_by_key(|t| t.0.len());
         exact.iter().find(|e| e.0 == key).map(|e| e.1).or(head.map(|h| h.2)).or(tail.map(|t| t.1))
     }
 
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn the_exact_key_then_the_longest_wildcard_is_taken() {
         let map = parse("a", &entries("hostnames; ~x re; *.c h1; .b.c h2; a.* t1; a.b.* t2; A.b.c e; default d;"), &|s: &str| Ok(s.to_string())).unwrap();
-        for (key, value) in [("a.B.c.", "e"), ("b.c", "h2"), ("x.b.c", "h2"), ("a.x.c", "h1"), ("c", "d"), ("a.b.x", "t2"), ("a.x", "t1"), ("a.b", "t1"), ("a", "d"), ("x", "re"), ("xb.c", "h1")] {
+        for (key, value) in [("a.B.c.", "e"), ("b.c", "h2"), ("x.b.c", "h2"), ("a.x.c", "h1"), ("c", "d"), ("a.b.x", "t2"), ("a.x", "t1"), ("a.b", "t1"), ("a..", "t1"), ("a.b..", "t2"), ("a.", "d"), ("a", "d"), ("x", "re"), ("xb.c", "h1")] {
             assert_eq!(map.lookup(key, &Steps::default(), &mut |_| {}).unwrap().0, value, "{key}");
         }
     }
