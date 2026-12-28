@@ -91,9 +91,10 @@ http {
 
 EOF
 
-$t->write_file('big.bin', 'x' x (64 * 1024 * 1024));
+my $size = 64 * 1024 * 1024;
+$t->write_file('big.bin', 'x' x $size);
 
-$t->plan(8)->run();
+$t->plan(9)->run();
 
 for my $how ('on', 'off') {
 	my $want = $how eq 'on' ? 'reset' : 'eof';
@@ -106,8 +107,11 @@ for my $how ('on', 'off') {
 		"client_body_timeout, $how");
 
 	is(ended("GET /$how/big.bin HTTP/1.1" . CRLF . "Host: localhost" . CRLF
-		. "Connection: close" . CRLF . CRLF, 3), $want,
+		. "Connection: close" . CRLF . CRLF, 3, \my $got), $want,
 		"send_timeout, $how");
+
+	ok($got > 0 && $got < $size, "send_timeout cuts the answer, $how")
+		or diag("$got bytes") if $how eq 'off';
 }
 
 is(ended("GET /on/408 HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
@@ -116,7 +120,7 @@ is(ended("GET /rewritten HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
 	'reset', 'setting of the location after rewrite');
 
 sub ended {
-	my ($request, $wait) = @_;
+	my ($request, $wait, $got) = @_;
 
 	my $s = http($request, start => 1);
 	return 'error' unless $s;
@@ -128,6 +132,7 @@ sub ended {
 		return 'none' unless $sel->can_read($left);
 		my $n = $s->sysread($buf, 65536);
 		return 'eof' if defined $n && $n == 0;
+		$$got += $n if defined $n;
 		next if defined $n;
 		return $! == ECONNRESET ? 'reset' : 'error';
 	}
