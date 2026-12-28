@@ -592,7 +592,7 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
         lines.extend(proxy_header_lines(level, r, None));
         return lines;
     }
-    let sent = if moved && p.uri.is_some() && level.try_files.is_none() { Pass { uri: None, ..p } } else { p };
+    let sent = if moved && p.uri.is_some() { Pass { uri: None, ..p } } else { p };
     let (host, uri, ssl) = match crate::http::upstream_uri(sent, r, &l.path) {
         Ok(t) => t,
         Err(e) => return vec![format!("upstream {} status=500 {e}", w.at)],
