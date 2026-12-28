@@ -211,7 +211,7 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     let all_read = b.all_read(&[Context::Http, Context::HttpServer]);
     let certain = |default: usize, marked: bool, i: usize| one_default && (all_read || marked && read(default) && read(i));
     let tcp: Vec<Vec<Socket>> = servers.iter().map(|s| s.sockets.iter().filter(|s| !s.1).map(|s| s.0.clone()).collect()).collect();
-    let tcp_defaults: Vec<Vec<Socket>> = servers.iter().map(tcp_defaults).collect();
+    let tcp_defaults: Vec<Vec<Socket>> = servers.iter().map(|s| s.defaults.iter().filter(|a| s.tcp_default(a)).cloned().collect()).collect();
     let listening: HashMap<&Socket, Vec<usize>> = by_address(tcp.iter().map(|s| &s[..])).into_iter().collect();
     let defaults: HashMap<&Socket, Vec<usize>> = by_address(tcp_defaults.iter().map(|s| &s[..])).into_iter().collect();
     let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
@@ -229,11 +229,6 @@ pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -
     for (i, sure) in found { b.note_refusal(at[i], what.into(), what.into(), sure) }
     if since("1.25") { quic_certified(b, &at, servers, &certain, ssl_refused)?; }
     Ok(())
-}
-
-fn tcp_defaults(s: &ReadServer) -> Vec<Socket> {
-    let mut quic = s.quic_defaults.clone();
-    s.defaults.iter().filter(|a| match quic.iter().position(|q| q == *a) { Some(i) => { quic.remove(i); false } None => true }).cloned().collect()
 }
 
 fn quic_certified(b: &Builder<'_>, at: &[&str], servers: &[ReadServer], certain: &dyn Fn(usize, bool, usize) -> bool, ssl_refused: bool) -> Result<(), String> {

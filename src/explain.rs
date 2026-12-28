@@ -515,7 +515,7 @@ fn session(config: &ReadConfig, chosen: &Chosen, ask: &Ask, host: &str, asked: O
     if !https && !h3 && ask.sni.is_none() { return crate::tls::Session { alpn: alpn.into(), ..Default::default() } }
     let address = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok();
     let server_name = ask.sni.clone().unwrap_or_else(|| if address { String::new() } else { host.into() });
-    let on_address = |off: fn(&ReadLevel) -> bool| config.servers.iter().filter(|s| s.sockets.iter().any(|(a, _)| a == chosen.on)).all(|s| off(&s.level));
+    let on_address = |off: fn(&ReadLevel) -> bool| config.servers.iter().filter(|s| s.sockets.iter().any(|(a, quic)| (h3 || !quic) && a == chosen.on)).all(|s| off(&s.level));
     let same = asked.is_some_and(|a| a.eq_ignore_ascii_case(&server_name));
     let unverified = same && chosen.server.level.ssl_verify_client == 0 || on_address(|l| l.ssl_verify_client == 0);
     crate::tls::Session {

@@ -11,7 +11,11 @@ use crate::route;
 use crate::server_name::ServerName;
 
 pub fn listen<'a>(config: &'a ReadConfig, host: &str, port: u16, unix: Option<&str>, client: Option<IpAddr>) -> Result<&'a Socket, String> {
-    listen_in(config.servers.iter().flat_map(|s| &s.listen), host, port, unix, client)
+    listen_in(over_tcp(config), host, port, unix, client)
+}
+
+fn over_tcp(config: &ReadConfig) -> impl Iterator<Item = &Socket> + Clone {
+    config.servers.iter().flat_map(|s| &s.sockets).filter(|(_, quic)| !quic).map(|(a, _)| a)
 }
 
 fn listen_in<'a>(sockets: impl Iterator<Item = &'a Socket> + Clone, host: &str, port: u16, unix: Option<&str>, client: Option<IpAddr>) -> Result<&'a Socket, String> {
@@ -240,14 +244,13 @@ fn same_port(a: &Socket, to: &Socket) -> bool {
 }
 
 fn stream_or_http(accepted: &Accepted) -> impl Iterator<Item = &Socket> {
-    accepted.stream.iter().flat_map(|s| &s.server.listen).chain(accepted.config.servers.iter().flat_map(|s| &s.listen))
+    accepted.stream.iter().flat_map(|s| &s.server.listen).chain(over_tcp(&accepted.config))
 }
 
 pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Connect) -> Result<Passed<'a>, String> {
     let mail: Vec<(Socket, &MailRead)> = accepted.mail.iter().flat_map(|s| s.server.listen.iter().map(move |a| (a.clone(), s))).collect();
     let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
     let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
-    let http = || accepted.config.servers.iter().flat_map(|s| &s.listen);
     let connected = first.local.clone();
     let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
     let last = loop {
@@ -272,7 +275,7 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
             c.client = client.filter(|ip| !trusted(&c.default.level.real_ip_from, ip));
             c.local = if unspecified { connected.clone() } else { Some(addr.clone()).filter(|a| !a.is_stand_in()) };
             steps.push(format!("stream server {}", c.server.at));
-        } else if let Some(on) = http().find(|a| takes(a)) {
+        } else if let Some(on) = over_tcp(&accepted.config).find(|a| takes(a)) {
             let server = default_server(&accepted.config, on, false);
             steps.push(format!("http default server {}", server.at));
             break Taken::Http(on, server);
@@ -344,6 +347,7 @@ pub struct Setting {
 
 pub struct Chosen<'a> {
     pub on: &'a Socket,
+    pub h3: bool,
     pub server: &'a ReadServer,
     pub named: Option<&'a ServerName>,
     pub location: Option<&'a ReadLocation>,
@@ -497,7 +501,7 @@ pub fn choose<'a>(config: &'a ReadConfig, ask: &Ask) -> Result<Result<Chosen<'a>
     let location = found_location.map(|i| &server.locations[i]);
     let level = location.map_or(&server.level, |l| route::limited(&l.level, &method).unwrap_or(&l.level));
     let status = location.filter(|l| l.level.internal && server.level.script.is_empty()).map(|_| 404);
-    Ok(Ok(Chosen { on, server, named, location, level, adds_slash, uri, predicates, status, asked }))
+    Ok(Ok(Chosen { on, h3, server, named, location, level, adds_slash, uri, predicates, status, asked }))
 }
 
 pub fn handshake(config: &ReadConfig, ask: &Ask) -> Result<Option<&'static str>, String> {
@@ -519,7 +523,7 @@ impl Chosen<'_> {
     }
 
     pub fn default_at(&self) -> Option<&str> {
-        self.server.defaults_at.iter().find(|(a, _)| self.named.is_none() && a == self.on).map(|(_, at)| at.as_str())
+        self.server.defaults_at.iter().find(|(a, _)| self.named.is_none() && a == self.on && (self.h3 || self.server.tcp_default(a))).map(|(_, at)| at.as_str())
     }
 
     pub fn settings(&self) -> Vec<Setting> {
