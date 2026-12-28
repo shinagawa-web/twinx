@@ -104,6 +104,14 @@ http {
 
         ssl_ocsp_responder http://127.0.0.1:8081/damaged;
     }
+
+    server {
+        listen       127.0.0.1:8452 ssl;
+        server_name  localhost;
+
+        ssl_ocsp_responder http://127.0.0.1:8081/answer_cached;
+        ssl_ocsp_cache shared:OCSP:1m;
+    }
 }
 
 END
@@ -192,7 +200,7 @@ substr($damaged, -1) ^= "\x01";
 $t->write_file('damaged.der', $damaged);
 
 $t->run_daemon(\&http_daemon, $d, port(8081));
-$t->run()->plan(9);
+$t->run()->plan(11);
 
 $t->waitforsocket("127.0.0.1:" . port(8081));
 
@@ -209,6 +217,26 @@ is(get($d, 8449), '200 SUCCESS', 'answer valid in less than 5 minutes');
 
 is(get($d, 8450), '200 SUCCESS', 'answer signed by the CA');
 is(get($d, 8451), $failed, 'answer with a damaged signature');
+
+my ($end, $before, $again);
+
+for (1 .. 5) {
+	$end = time() + 2;
+	answer($t, 'answer_cached', $now - 3600, $end);
+	get($d, 8452);
+	$before = asked($d, 'answer_cached');
+	$again = get($d, 8452) . ' ' . (asked($d, 'answer_cached') - $before);
+	last if time() < $end;
+	select undef, undef, undef, 0.05 while time() < $end;
+}
+
+is($again, '200 SUCCESS 0', 'cached answer used until it expires');
+
+select undef, undef, undef, 0.05 while time() < $end;
+
+$before = asked($d, 'answer_cached');
+$again = get($d, 8452) . ' ' . (asked($d, 'answer_cached') - $before);
+is($again, '200 SUCCESS 1', 'cached answer expired, responder asked again');
 
 sub answer {
 	my ($t, $name, @dates) = @_;
@@ -268,6 +296,11 @@ sub get {
 	return join ' ', $status // '', $verify // '';
 }
 
+sub asked {
+	my ($d, $name) = @_;
+	return -s "$d/asked.$name" || 0;
+}
+
 sub http_daemon {
 	my ($d, $port) = @_;
 	my $server = IO::Socket::INET->new(
@@ -294,6 +327,10 @@ sub http_daemon {
 		next unless $headers =~ /^GET\s+\/(\w+)\/[^ ]+\s+HTTP/i;
 
 		my $name = $1;
+
+		open my $asked, '>>', "$d/asked.$name" or die "Can't open: $!";
+		print $asked '.';
+		close $asked;
 
 		local $/;
 		open my $fh, '<', "$d/$name.der" or die "Can't open $name.der: $!";
