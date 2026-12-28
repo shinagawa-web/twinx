@@ -1271,10 +1271,17 @@ impl Connection {
     ///
     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
     pub fn close(&mut self, now: Instant, error_code: VarInt, reason: Bytes) {
-        self.close_inner(
-            now,
-            Close::Application(frame::ApplicationClose { error_code, reason }),
-        )
+        let unfinished = self.side.is_server() && matches!(self.state, State::Handshake(_));
+        let reason = if unfinished && error_code == VarInt::from_u32(0) && reason.is_empty() {
+            Close::Connection(frame::ConnectionClose {
+                error_code: TransportErrorCode::NO_ERROR,
+                frame_type: None,
+                reason,
+            })
+        } else {
+            Close::Application(frame::ApplicationClose { error_code, reason })
+        };
+        self.close_inner(now, reason)
     }
 
     fn close_inner(&mut self, now: Instant, reason: Close) {
