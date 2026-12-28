@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX ();
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(24);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(22);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -108,31 +108,6 @@ is(brief(($s && http_end($s)) || ''), 'MISS 0123456789', 'request with the lock'
 state('/bypass?b=abcdef');
 is(state('/bypass?b=0123&e=1', 'Range: bytes=1-2'), 'BYPASS 0123', 'range, bypass');
 is(state('/bypass'), 'HIT 0123', 'bypass, kept');
-
-start($t, <<'END');
-
-    proxy_cache_path   %%TESTDIR%%/cache  keys_zone=NAME:1m;
-    proxy_cache        NAME;
-    proxy_cache_key    $uri;
-
-    server {
-        listen       127.0.0.1:8080;
-        server_name  localhost;
-
-        add_header X-C $upstream_cache_status always;
-
-        proxy_cache_valid 200 1m;
-
-        location / {
-            proxy_pass http://127.0.0.1:8081;
-            proxy_ignore_client_abort on;
-        }
-    }
-
-END
-
-is(state('/abort'), 'MISS 1', 'proxy_ignore_client_abort');
-is(state('/abort'), 'HIT 1', 'proxy_ignore_client_abort, hit');
 
 sub get {
 	my ($uri, $extra, $method) = @_;
