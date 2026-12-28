@@ -165,7 +165,8 @@ like(xar('/plain/a'), qr/plain:\/plain\/a$/, 'x-accel-redirect');
 like(xar('/plain/a'), qr/^Set-Cookie: a=b\x0d/m, 'x-accel-redirect, set-cookie');
 like(xar('/file/t.html'), qr/SEE-THIS$/, 'x-accel-redirect, file');
 like(xar('@named'), qr/named:\/proxy:value$/, 'x-accel-redirect, named');
-like(xar('/../t.html'), qr/^Set-Cookie: a=b\x0d/m, 'dots at the start, set-cookie');
+like(xar('/../t.html'), qr/^HTTP\/1\.1 404 .*^Set-Cookie: a=b\x0d/ms,
+	'dots at the start, set-cookie');
 like(xar('/file/../../t.html'), qr/^HTTP\/1\.1 404 .*^Set-Cookie: a=b\x0d/ms,
 	'dots in the middle, set-cookie');
 like(xar('/file/..'), qr/^HTTP\/1\.1 404 .*^Set-Cookie: a=b\x0d/ms, 'dots at the end');
