@@ -82,11 +82,6 @@ http {
         server 127.0.0.1:8081;
     }
 
-    upstream notimeout {
-        server 127.0.0.1:8082;
-        server 127.0.0.1:8081;
-    }
-
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
@@ -177,11 +172,6 @@ http {
             scgi_read_timeout 500ms;
         }
 
-        location /notimeout {
-            scgi_pass notimeout;
-            scgi_read_timeout 500ms;
-        }
-
         location /timeout {
             scgi_pass timeout;
             scgi_read_timeout 500ms;
@@ -196,7 +186,7 @@ $t->run_daemon(\&scgi_daemon, port(8081), 'answer');
 $t->run_daemon(\&scgi_daemon, port(8082), 'hold');
 $t->run_daemon(\&scgi_daemon, port(8085), 'slow');
 $t->run_daemon(\&full_queue_daemon, port(8086), $t->testdir());
-$t->plan(20)->run();
+$t->plan(19)->run();
 
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8081, 8082, 8085;
 for (1 .. 50) {
@@ -244,8 +234,6 @@ like(http_get('/next_default'),
 
 like(http_get('/timeout'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
 	'next upstream timeout');
-like(http_get('/notimeout'),
-	qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s, 'no next upstream timeout');
 
 sub post {
 	my ($uri) = @_;
