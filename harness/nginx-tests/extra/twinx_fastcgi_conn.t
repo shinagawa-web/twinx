@@ -6,6 +6,7 @@ use strict;
 use Test::More;
 
 use IO::Socket::INET;
+use Socket qw/ inet_aton /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -18,7 +19,7 @@ select STDOUT; $| = 1;
 plan(skip_all => '127.0.0.2 local address required')
 	unless defined IO::Socket::INET->new(LocalAddr => '127.0.0.2');
 
-my $t = Test::Nginx->new()->has(qw/http fastcgi/)->plan(13)
+my $t = Test::Nginx->new()->has(qw/http fastcgi/)->plan(16)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -140,6 +141,11 @@ http {
         location /keepalive {
             fastcgi_pass 127.0.0.1:8081;
             fastcgi_socket_keepalive on;
+
+            location /keepalive/off {
+                fastcgi_pass 127.0.0.1:8081;
+                fastcgi_socket_keepalive off;
+            }
         }
     }
 }
@@ -181,9 +187,11 @@ like(http_get('/notimeout'), qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s,
 like(post('/send'), qr/ 504 /, 'send timeout');
 like(post('/send_read'), qr/ 200 .*body:8000000\n/s, 'send timeout, read');
 
-my $plain = body(http_get('/plain'));
-is(join(' ', body(http_get('/lowat')), body(http_get('/keepalive'))),
-	"$plain $plain", 'send_lowat and socket_keepalive');
+is(body(http_get('/lowat')), body(http_get('/plain')), 'send_lowat');
+
+like(http_get('/plain'), qr/ 200 .* ka:0 /s, 'no socket keepalive');
+like(http_get('/keepalive'), qr/ 200 .* ka:1 /s, 'socket keepalive');
+like(http_get('/keepalive/off'), qr/ 200 .* ka:0 /s, 'socket keepalive off');
 
 sub body {
 	my ($r) = @_;
@@ -201,6 +209,29 @@ Host: localhost
 Content-Length: $len
 
 EOF
+}
+
+sub keepalive_timer {
+	my ($peer, $local) = @_;
+	my $hex = sub {
+		my ($host, $port) = @_;
+		sprintf('%08X:%04X', unpack('V', inet_aton($host)), $port);
+	};
+	my ($from, $to) = ($hex->(@$peer), $hex->(@$local));
+	for (1 .. 200) {
+		my $timer = 'none';
+		open my $fh, '<', '/proc/net/tcp' or return 'none';
+		while (<$fh>) {
+			my @f = split;
+			next unless @f > 5 && $f[1] eq $from && $f[2] eq $to;
+			($timer) = split /:/, $f[5];
+			last;
+		}
+		return $timer eq '02' ? 1 : $timer eq '00' ? 0 : $timer
+			unless $timer eq '01';
+		select undef, undef, undef, 0.01;
+	}
+	return 'unacked';
 }
 
 sub fastcgi_daemon {
@@ -237,8 +268,12 @@ sub fastcgi_daemon {
 			last if $type == 5 && $len == 0;
 		}
 
+		my $ka = keepalive_timer(
+			[ $client->peerhost(), $client->peerport() ],
+			[ $client->sockhost(), $client->sockport() ]);
+
 		my $out = "Status: 200 OK\r\nContent-Type: text/plain\r\n\r\n"
-			. 'peer:' . $client->peerhost() . " body:$body\n";
+			. 'peer:' . $client->peerhost() . " ka:$ka body:$body\n";
 
 		print $client pack('CCnnCx', 1, 6, $id, length $out, 0) . $out
 			. pack('CCnnCx', 1, 6, $id, 0, 0)
