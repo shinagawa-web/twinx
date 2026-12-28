@@ -26,11 +26,17 @@ for my $type (qw/rsa ec/) {
 	run($t, "req -x509 -new -nodes -newkey $new -subj /CN=$type/ "
 		. "-out $d/$type.pem -keyout $d/$type.key");
 	for my $cipher (qw/aes128 aes256 des3/) {
-		run($t, "pkey -in $d/$type.key -traditional -$cipher "
-			. "-passout pass:secret -out $d/$type-$cipher.key");
+		encrypt($t, $type, $cipher);
 		push @keys, [ $type, $cipher, 8443 + @keys ];
 	}
 }
+
+for (1 .. 10) {
+	last if bad_decrypt("$d/rsa-aes256.key");
+	encrypt($t, 'rsa', 'aes256');
+}
+die "wrong password passes the padding\n"
+	unless bad_decrypt("$d/rsa-aes256.key");
 
 $t->write_file('password', "wrong\nsecret\n");
 $t->write_file('wrong', "wrong\n");
@@ -106,6 +112,19 @@ sub run {
 	my $d = $t->testdir();
 	system("openssl $command >>$d/openssl.out 2>&1") == 0
 		or die "openssl $command failed\n";
+}
+
+sub encrypt {
+	my ($t, $type, $cipher) = @_;
+	my $d = $t->testdir();
+	run($t, "pkey -in $d/$type.key -traditional -$cipher "
+		. "-passout pass:secret -out $d/$type-$cipher.key");
+}
+
+sub bad_decrypt {
+	my ($key) = @_;
+	return `openssl rsa -in $key -passin pass:wrong -noout 2>&1`
+		=~ /bad decrypt/;
 }
 
 sub https {
