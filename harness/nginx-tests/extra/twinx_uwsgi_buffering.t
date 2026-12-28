@@ -20,6 +20,7 @@ use Time::HiRes qw/ time /;
 my $t = Test::Nginx->new()->has(qw/http uwsgi/);
 
 my $big = 10000000;
+my $numbers = join '', map { sprintf "%09d\n", $_ } 1 .. $big / 10;
 
 my @rows = (
 	[ 'uwsgi_buffer_size', '', 'h=10000', 502 ],
@@ -132,7 +133,7 @@ $locations    }
 END
 
 $t->write_file('connections', '');
-$t->run_daemon(\&uwsgi_daemon, $t);
+$t->run_daemon(\&uwsgi_daemon, $t, $numbers);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my @held = grep { defined $rows[$_][4] } 0 .. $#rows;
@@ -164,7 +165,8 @@ for my $n (0 .. $#rows) {
 
 	if ($status == 200 && defined $size) {
 		my ($body) = $r =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
-		is(length($body // ''), $size + 3, "$what: body");
+		is(difference($body // '', substr($numbers, 0, $size) . 'END'), 'none',
+			"$what: body");
 	} else {
 		my $sent = $r =~ /X-Big: h+/ ? 'header' : 'no header';
 		is($sent, $status == 200 ? 'header' : 'no header', "$what: header");
@@ -205,6 +207,15 @@ for my $n (0 .. $#early) {
 }
 
 undef $t;
+
+sub difference {
+	my ($got, $expected) = @_;
+	return 'none' if $got eq $expected;
+	return 'length ' . length($got) . ', not ' . length($expected)
+		if length($got) != length($expected);
+	($got ^ $expected) =~ /[^\0]/;
+	return "at byte $-[0]";
+}
 
 sub log_warnings {
 	my ($n) = @_;
@@ -274,7 +285,7 @@ sub start {
 }
 
 sub uwsgi_daemon {
-	my ($t) = @_;
+	my ($t, $numbers) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -311,7 +322,7 @@ sub uwsgi_daemon {
 		my $r = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n";
 		$r .= 'X-Big: ' . ('h' x $q{h}) . "\r\n" if $q{h};
 		$r .= "\r\n";
-		$r .= 'x' x $q{b} . 'END' if $q{b};
+		$r .= substr($numbers, 0, $q{b}) . 'END' if $q{b};
 		$r .= "body=$body" if $env{CONTENT_LENGTH};
 
 		print $client $r;

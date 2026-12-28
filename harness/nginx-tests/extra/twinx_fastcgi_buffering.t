@@ -22,6 +22,7 @@ plan(skip_all => 'FCGI not installed') if $@;
 my $t = Test::Nginx->new()->has(qw/http fastcgi/);
 
 my $big = 10000000;
+my $numbers = join '', map { sprintf "%09d\n", $_ } 1 .. $big / 10;
 
 my @rows = (
 	[ 'fastcgi_buffer_size', '', 'h=10000', 502 ],
@@ -116,7 +117,7 @@ $locations    }
 
 END
 
-$t->run_daemon(\&fastcgi_daemon);
+$t->run_daemon(\&fastcgi_daemon, $numbers);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my @held = grep { defined $rows[$_][4] } 0 .. $#rows;
@@ -148,7 +149,8 @@ for my $n (0 .. $#rows) {
 
 	if ($status == 200 && defined $size) {
 		my ($body) = $r =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
-		is(length($body // ''), $size + 3, "$what: body");
+		is(difference($body // '', substr($numbers, 0, $size) . 'END'), 'none',
+			"$what: body");
 	} else {
 		my $sent = $r =~ /X-Big: h+/ ? 'header' : 'no header';
 		is($sent, $status == 200 ? 'header' : 'no header', "$what: header");
@@ -161,6 +163,15 @@ for my $n (0 .. $#rows) {
 }
 
 undef $t;
+
+sub difference {
+	my ($got, $expected) = @_;
+	return 'none' if $got eq $expected;
+	return 'length ' . length($got) . ', not ' . length($expected)
+		if length($got) != length($expected);
+	($got ^ $expected) =~ /[^\0]/;
+	return "at byte $-[0]";
+}
 
 sub log_warnings {
 	my ($n) = @_;
@@ -226,6 +237,8 @@ sub start {
 }
 
 sub fastcgi_daemon {
+	my ($numbers) = @_;
+
 	my $socket = FCGI::OpenSocket('127.0.0.1:' . port(8081), 5);
 	my $request = FCGI::Request(\*STDIN, \*STDOUT, \*STDERR, \%ENV,
 		$socket);
@@ -236,7 +249,7 @@ sub fastcgi_daemon {
 		print "Content-Type: text/plain\r\n";
 		print 'X-Big: ' . ('h' x $q{h}) . "\r\n" if $q{h};
 		print "\r\n";
-		print 'x' x $q{b}, 'END' if $q{b};
+		print substr($numbers, 0, $q{b}), 'END' if $q{b};
 	}
 
 	FCGI::CloseSocket($socket);
