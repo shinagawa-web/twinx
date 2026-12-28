@@ -13,9 +13,11 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
+use IO::Select;
+use IO::Socket::INET;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(37);
+my $t = Test::Nginx->new()->has(qw/http proxy/)->plan(39);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -78,6 +80,10 @@ http {
 
         location / {
             return 200 "other";
+        }
+
+        location /running {
+            proxy_pass http://127.0.0.1:8082;
         }
     }
 }
@@ -190,6 +196,13 @@ for (1 .. 50) {
 }
 is($r, 'two', '-s reload, new configuration answers');
 
+my $upstream = IO::Socket::INET->new(
+	LocalAddr => '127.0.0.1:' . port(8082),
+	Listen => 5,
+	ReuseAddr => 1
+)
+	or die "Can't create listening socket: $!\n";
+
 for my $sig (qw/quit stop/) {
 	my $pid = fork();
 	die "Unable to fork(): $!\n" unless defined $pid;
@@ -201,9 +214,24 @@ for my $sig (qw/quit stop/) {
 	}
 
 	$t->waitforfile("$d/other.pid", $pid);
+	$t->waitforsocket('127.0.0.1:' . port(8081));
+
+	my ($client, $held) = start_running($upstream);
 
 	($code, $out, $err) = nginx('-c', 'other.conf', '-s', $sig);
 	is($code, 0, "-s $sig, exit code");
+
+	if ($sig eq 'quit') {
+		wait_closed(port(8081));
+		answer($held);
+		like(finish($client), qr/^HTTP\/1\.1 200 .*\x0d\x0arunning$/s,
+			'-s quit, running request answered');
+
+	} else {
+		is(finish($client), '', '-s stop, running request closed');
+	}
+
+	close $held;
 
 	my $exited;
 	for (1 .. 50) {
@@ -219,6 +247,51 @@ for my $sig (qw/quit stop/) {
 
 	ok($exited, "-s $sig, master exits");
 	ok(!-e "$d/other.pid", "-s $sig, pid file removed");
+}
+
+sub start_running {
+	my ($upstream) = @_;
+
+	my $client = http_get('/running', start => 1, socket =>
+		IO::Socket::INET->new('127.0.0.1:' . port(8081)));
+
+	IO::Select->new($upstream)->can_read(5)
+		or die "No request on the upstream\n";
+	my $held = $upstream->accept();
+
+	while (my $line = <$held>) {
+		last if $line eq "\x0d\x0a";
+	}
+
+	return ($client, $held);
+}
+
+sub wait_closed {
+	my ($port) = @_;
+
+	for (1 .. 500) {
+		IO::Socket::INET->new("127.0.0.1:$port") or return;
+		select undef, undef, undef, 0.01;
+	}
+}
+
+sub answer {
+	my ($held) = @_;
+
+	local $SIG{PIPE} = 'IGNORE';
+	$held->syswrite("HTTP/1.1 200 OK\x0d\x0aContent-Length: 7\x0d\x0a"
+		. "Connection: close\x0d\x0a\x0d\x0arunning");
+}
+
+sub finish {
+	my ($client) = @_;
+
+	my $r = '';
+	while (IO::Select->new($client)->can_read(5)) {
+		$client->sysread($r, 4096, length $r) or return $r;
+	}
+
+	return "$r, still open";
 }
 
 sub nginx {
