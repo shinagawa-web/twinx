@@ -600,6 +600,7 @@ pub struct ServerTls {
     depth: usize,
     named: Option<Arc<Named>>,
     no_version: bool,
+    tls12_ticketer: Option<Arc<dyn rustls::server::ProducesTickets>>,
     ocsp: Option<crate::ocsp::Ocsp>,
     #[allow(dead_code)]
     pub(crate) ktls: bool,
@@ -621,12 +622,13 @@ pub struct Sessions {
     pub zone: Option<SessionZone>,
     pub timeout: u64,
     pub early_data: bool,
+    pub unnamed: Option<usize>,
 }
 
 impl Default for Sessions {
     fn default() -> Sessions {
         let plain = crate::conf::SessionOptions::default();
-        Sessions { tickets: plain.tickets, cache: plain.cache, builtin: plain.builtin as usize, zone: None, timeout: plain.timeout, early_data: plain.early_data }
+        Sessions { tickets: plain.tickets, cache: plain.cache, builtin: plain.builtin as usize, zone: None, timeout: plain.timeout, early_data: plain.early_data, unnamed: None }
     }
 }
 
@@ -695,6 +697,15 @@ fn context(keys: &[Arc<rustls::sign::CertifiedKey>], names: &[&Path], cas: &[Dis
     names.iter().for_each(|n| c.update(n.as_os_str().as_encoded_bytes()));
     cas.iter().for_each(|n| c.update(n.as_ref()));
     c.finish().as_ref().try_into().unwrap_or_default()
+}
+
+fn own_context(context: [u8; 32], server: usize) -> [u8; 32] {
+    let own = [&context[..], &server.to_be_bytes()].concat();
+    ring::digest::digest(&ring::digest::SHA256, &own).as_ref().try_into().unwrap_or(context)
+}
+
+pub fn unnamed_zone() -> Result<SessionZone, String> {
+    Ok(Arc::new(std::sync::OnceLock::from(crate::shm::zone("early data:", 1 << 20)?)))
 }
 
 fn random_key() -> Result<[u8; 48], String> {
@@ -1029,6 +1040,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Arc<Passwords>>), 
     config.ignore_client_order = options.prefer;
     config.cert_compressors = if options.compress { vec![rustls::compress::ZLIB_COMPRESSOR] } else { Vec::new() };
     let sessions = options.sessions;
+    let context = sessions.unnamed.map_or(context, |server| own_context(context, server));
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match &sessions.zone {
         Some(zone) => Arc::new(Shared(zone.clone(), sessions.timeout, context)),
@@ -1037,14 +1049,16 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Arc<Passwords>>), 
     };
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;
     let keys = Rotated::new(sessions.zone.map(|z| (z, sessions.timeout)), file)?;
-    if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
+    let ticketer: Arc<dyn rustls::server::ProducesTickets> = Arc::new(Timed(keys, sessions.timeout, context));
+    let tls12_ticketer = sessions.unnamed.map(|_| ticketer.clone());
+    if sessions.tickets && !sessions.early_data { config.ticketer = ticketer; }
     if sessions.early_data { config.max_early_data_size = 16384; }
     config.enable_secret_extraction = options.ktls;
     if options.ktls {
         crate::ktls::ask();
         config.key_log = Arc::new(crate::ktls::TrafficLog);
     }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, no_version, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, no_version, tls12_ticketer, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
 }
 
 impl ServerTls {
@@ -1825,6 +1839,9 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
             return None
         }
     };
+    if let Some(ticketer) = &tls.tls12_ticketer && preread(&came).flatten().is_some_and(|h| h.version < 0x0304) {
+        for_connection.ticketer = ticketer.clone();
+    }
     let h2 = crate::http::http2(config, listen, server).then_some(&b"h2"[..]);
     let was = Arc::new(Mutex::new(None));
     let current = hello.server_name().map(str::to_string);

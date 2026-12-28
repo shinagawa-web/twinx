@@ -48,7 +48,7 @@ fn configured(load: &ClientLoad, built: &mut Built) -> Result<Client, String> {
 
 pub(super) fn built_options(options: ServerOptions, zones: &super::plain_build::BuiltSessionZones) -> crate::tls::Options {
     let s = options.sessions;
-    let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin as usize, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data };
+    let sessions = crate::tls::Sessions { tickets: s.tickets, cache: s.cache, builtin: s.builtin as usize, zone: s.zone.and_then(|name| zones.get(&name).cloned()), timeout: s.timeout, early_data: s.early_data, unnamed: None };
     crate::tls::Options { verify: options.verify, sessions, compress: options.compress, ciphers: options.ciphers, protocols: options.protocols, prefer: options.prefer, curves: options.curves, crl: options.crl, depth: options.depth as usize, ocsp: options.ocsp, ticket_keys: options.ticket_keys, stapling: options.stapling, client_ca: options.client_ca, tls13: None, ktls: false }
 }
 
@@ -62,6 +62,11 @@ fn commanded_server(load: ServerLoad, commands: &[(String, String)], strict: boo
         Err(_) if !strict => Ok([Vec::new(), Vec::new(), Vec::new()]),
         r => r,
     };
+    let sessions = &mut options.sessions;
+    if built.many_workers && sessions.early_data && sessions.tickets && sessions.zone.is_none() {
+        sessions.zone = Some(crate::tls::unnamed_zone()?);
+        sessions.unnamed = Some(built.servers.len());
+    }
     let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
     let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
     let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
@@ -105,6 +110,7 @@ pub(super) struct Built {
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     warnings: Vec<String>,
     checking: bool,
+    many_workers: bool,
 }
 
 impl Built {
@@ -114,6 +120,10 @@ impl Built {
 
     pub(super) fn checking(self) -> Built {
         Built { checking: true, ..self }
+    }
+
+    pub(super) fn with_many_workers(self, many_workers: bool) -> Built {
+        Built { many_workers, ..self }
     }
 
     pub(super) fn with_quic_keys(self, quic_keys: super::quic_build::BuiltKeys) -> Built {

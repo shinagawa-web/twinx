@@ -180,7 +180,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     plain_build::install(&mut config.servers, plain_build::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl_build::client_slots(clients);
     plain_build::install_clients(&mut config.servers, &clients, &cert_caches);
-    let (filled, mut built) = journal_build::replay_names(journal, error, &names, ssl_build::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
+    let (filled, mut built) = journal_build::replay_names(journal, error, &names, ssl_build::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files).with_many_workers(config.master_process && config.workers > 1), &zones, (&groups, &stream_groups));
     let mut stapled = built.take_warnings();
     built.install(&mut config);
     let stream_tls = config.stream.iter().filter_map(|s| s.tls.as_deref());
