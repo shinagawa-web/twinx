@@ -97,7 +97,7 @@ $t->write_file($_, $files{$_}) for keys %files;
 mkdir $t->testdir() . '/push';
 $t->write_file("push/$_", $files{$_}) for keys %files;
 
-$t->plan(5 * 2 * @cases + 2 + 1 + 2 + keys(%obsolete) + @starts / 4);
+$t->plan(5 * 2 * @cases + 2 + 1 + 2 + 3 + keys(%obsolete) + @starts / 4);
 
 $t->run();
 
@@ -163,6 +163,37 @@ for my $name ('http2_idle_timeout', 'http2_recv_timeout') {
 	$frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
 	my ($h) = grep { $_->{type} eq 'HEADERS' } @$frames;
 	is($h && $h->{headers}{':status'}, 405, 'http2_recv_buffer_size, large body');
+}
+
+{
+	my $s = Test::Nginx::HTTP2->new(port($port{'http2_max_requests'}));
+	my @got;
+	for (1 .. 3) {
+		my $sid = $s->new_stream({ path => '/small.html' });
+		my $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+		push @got, map { $_->{type} eq 'DATA' ? $_->{data} : 'GOAWAY' }
+			grep { $_->{type} =~ /^(?:DATA|GOAWAY)$/ } @$frames;
+	}
+	is(join(' ', @got), 'small small small',
+		'http2_max_requests, 3 requests on a connection');
+}
+
+for my $case (
+	[ 'http2_max_field_size', 'a value of 200 bytes', 'x' x 200 ],
+	[ 'http2_max_header_size', '3 fields of 45 bytes', ('x' x 40) x 3 ],
+) {
+	my ($name, $what, @values) = @$case;
+	my $s = Test::Nginx::HTTP2->new(port($port{$name}));
+	my $sid = $s->new_stream({ headers => [
+		{ name => ':method', value => 'GET' },
+		{ name => ':scheme', value => 'http' },
+		{ name => ':path', value => '/hdr' },
+		{ name => ':authority', value => 'localhost' },
+		map { { name => 'x-big', value => $_, mode => 2 } } @values,
+	]});
+	my $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+	my $body = join '', map { $_->{data} } grep { $_->{type} eq 'DATA' } @$frames;
+	is($body, join(', ', @values), "$name, $what");
 }
 
 $t->stop();
