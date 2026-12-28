@@ -85,9 +85,13 @@ impl Kind {
     fn named(self, name: &str) -> bool {
         match self {
             Kind::Certificate => ["TRUSTED CERTIFICATE", "CERTIFICATE", "X509 CERTIFICATE"].contains(&name),
-            _ => name == "PRIVATE KEY" || name.ends_with(" PRIVATE KEY"),
+            _ => name == "PRIVATE KEY" || typed_key(name),
         }
     }
+}
+
+pub(crate) fn typed_key(name: &str) -> bool {
+    name.ends_with(" PRIVATE KEY") && name != "OPENSSH PRIVATE KEY"
 }
 
 const PASSWORD_BUFFER: usize = 4096;
@@ -192,7 +196,7 @@ fn store_key(name: &str, files: &dyn Files) -> Result<bool, String> {
     }
     let Some(file) = name.strip_prefix("store:file:") else { return Ok(true) };
     match files.bytes(Path::new(file), None) {
-        Ok(bytes) if blocks(&bytes).iter().any(|(label, _)| label.ends_with("PRIVATE KEY")) => Ok(true),
+        Ok(bytes) if blocks(&bytes).iter().any(|(label, _)| Kind::Key.named(label)) => Ok(true),
         Ok(_) => Err(format!("cannot load certificate key \"{name}\": OSSL_STORE_load() failed")),
         Err(e) if matches!(e, Unread::Open(2, _)) || e == Unread::NotGiven && files.whole() => Err(format!("cannot load certificate key \"{name}\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:{file}) error:80000002:system library::No such file or directory:calling stat({file}))")),
         Err(_) => Ok(false),
@@ -862,6 +866,8 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         assert_eq!(store_key("store:file:/c/k.pem", &files), Ok(true));
         assert_eq!(store_key("store:/c/k.pem", &files), Ok(true));
         assert_eq!(store_key("store:file:/c/c.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/c.pem\": OSSL_STORE_load() failed");
+        let ssh = Given([(PathBuf::from("/c/s.pem"), KEY.replace("PRIVATE KEY", "OPENSSH PRIVATE KEY").into_bytes())].into_iter().collect());
+        assert!(store_key("store:file:/c/s.pem", &ssh).unwrap_err().starts_with("cannot load certificate key \"store:file:/c/s.pem\": OSSL_STORE_load() failed"));
         assert_eq!(store_key("store:file:/c/none.pem", &files).unwrap_err(), "cannot load certificate key \"store:file:/c/none.pem\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(file:/c/none.pem) error:80000002:system library::No such file or directory:calling stat(/c/none.pem))");
     }
 
