@@ -93,8 +93,11 @@ impl Recv {
 
         self.stopped = true;
         self.assembler.clear();
-        // Issue flow control credit for unread data
-        let read_credits = self.end - self.assembler.bytes_read();
+        // Issue flow control credit for unread data, unless a reset already did
+        let read_credits = match self.state {
+            RecvState::Recv { .. } => self.end - self.assembler.bytes_read(),
+            RecvState::ResetRecvd { .. } => 0,
+        };
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
@@ -192,11 +195,11 @@ impl Recv {
             size: final_offset.into(),
             error_code,
         };
-        // Nuke buffers so that future reads fail immediately, which ensures future reads don't
-        // issue flow control credit redundant to that already issued. We could instead special-case
-        // reset streams during read, but it's unclear if there's any benefit to retaining data for
-        // reset streams.
-        self.assembler.clear();
+        // Data of a stream not read yet is kept for the application. The reset issues the flow
+        // control credit for it, so reading it later must not.
+        if self.stopped || self.assembler.bytes_read() > 0 {
+            self.assembler.clear();
+        }
         Ok(true)
     }
 
@@ -298,13 +301,15 @@ impl<'a> Chunks<'a> {
         };
 
         if let Some(chunk) = rs.assembler.read(max_length, self.ordered) {
-            self.read += chunk.bytes.len() as u64;
+            if rs.is_receiving() {
+                self.read += chunk.bytes.len() as u64;
+            }
             return Ok(Some(chunk));
         }
 
         match rs.state {
             RecvState::ResetRecvd { error_code, .. } => {
-                debug_assert_eq!(self.read, 0, "reset streams have empty buffers");
+                debug_assert_eq!(self.read, 0, "reset streams issue no credit when read");
                 let state = mem::replace(&mut self.state, ChunksState::Reset(error_code));
                 // At this point if we have `rs` self.state must be `ChunksState::Readable`
                 let recv = match state {

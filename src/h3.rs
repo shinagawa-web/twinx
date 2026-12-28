@@ -1047,7 +1047,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     recycle_small(block);
     let empty = skip || fields.ends.is_empty();
     let ended = empty || frames.idle() && {
-        let over = finished(&mut recv, &mut frames.buf).await;
+        let over = finished(&mut recv, &mut frames).await;
         session.count.add(frames.buf.len(), 0);
         over
     };
@@ -1316,12 +1316,13 @@ impl Turns {
     }
 }
 
-async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
+async fn finished(recv: &mut RecvStream, frames: &mut Frames) -> bool {
     tokio::select! {
         biased;
         chunk = recv.read_chunk(usize::MAX, true) => match chunk {
-            Ok(Some(chunk)) => { buf.extend_from_slice(&chunk.bytes); false }
+            Ok(Some(chunk)) => { frames.buf.extend_from_slice(&chunk.bytes); false }
             Ok(None) => true,
+            Err(quinn::ReadError::Reset(_)) => { frames.reset = true; false }
             Err(_) => false,
         },
         () = std::future::ready(()) => false,
@@ -1506,7 +1507,7 @@ fn spelled(fields: &Block) -> usize {
 }
 
 #[derive(Default)]
-struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, whole: bool, count: Rc<Count>, heard: usize }
+struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, whole: bool, reset: bool, count: Rc<Count>, heard: usize }
 
 impl Frames {
     fn next(&mut self, scan: &mut Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
@@ -1563,6 +1564,7 @@ async fn read_frame(recv: &mut RecvStream, frames: &mut Frames) -> Option<Result
 async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         if let Some(next) = frames.next(&mut scan, heads) { return Some(next) }
+        if frames.reset { return Some(Err(Broken::Reset)) }
         match recv.read_chunk(usize::MAX, true).await {
             Ok(Some(chunk)) => {
                 frames.count.add(chunk.bytes.len(), 0);
@@ -3099,9 +3101,13 @@ mod tests {
     }
 
     fn quic_peers_offering(token: Option<Vec<u8>>, others: usize) -> (Peer, Peer, std::time::Instant) {
+        quic_peers_over(token, others, transport(64 << 10, std::time::Duration::from_secs(75)))
+    }
+
+    fn quic_peers_over(token: Option<Vec<u8>>, others: usize, transport: quinn::TransportConfig) -> (Peer, Peer, std::time::Instant) {
         let (mut server, mut client) = quic_server();
         client.alpn_protocols.extend(vec![vec![b'x'; 200]; others]);
-        server.transport_config(Arc::new(transport(64 << 10, std::time::Duration::from_secs(75))));
+        server.transport_config(Arc::new(transport));
         let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
         if let Some(token) = token {
             let store = quinn_proto::TokenMemoryCache::default();
@@ -3352,6 +3358,56 @@ mod tests {
         assert_eq!((stats.ping, stats.crypto), (1, 1));
         quic_drive(&mut client, &mut server, now);
         assert!(!server.conn.as_ref().unwrap().1.is_handshaking());
+    }
+
+    #[test]
+    fn a_request_received_with_its_reset_is_read_first_and_credited_once() {
+        const WINDOW: usize = 256 << 10;
+        const SENT: usize = 4000;
+        let mut limited = transport(64 << 10, std::time::Duration::from_secs(75));
+        limited.receive_window(quinn::VarInt::from_u64(WINDOW as u64).unwrap());
+        let (mut client, mut server, mut now) = quic_peers_over(None, 0, limited);
+        quic_drive(&mut client, &mut server, now);
+        for round in 0..400 {
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            assert_eq!(conn.send_stream(id).write(&[round as u8; SENT]), Ok(SENT), "round {round}");
+            while quic_send(&mut client, &mut server, now) {}
+            client.conn.as_mut().unwrap().1.send_stream(id).reset(0x10c_u32.into()).unwrap();
+            while quic_send(&mut client, &mut server, now) {}
+            assert!(quic_receive(&mut server, &mut client, now));
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            assert_eq!(conn.streams().accept(quinn_proto::Dir::Bi), Some(id));
+            let mut stream = conn.recv_stream(id);
+            let mut got = 0;
+            if round % 4 != 3 {
+                let mut chunks = stream.read(true).unwrap();
+                while let Ok(Some(chunk)) = chunks.next(if round % 4 == 0 { usize::MAX } else { 100 }) {
+                    assert!(chunk.bytes.iter().all(|&b| b == round as u8));
+                    got += chunk.bytes.len();
+                    if round % 4 == 1 { break }
+                }
+                if round % 4 != 1 {
+                    assert_eq!(chunks.next(usize::MAX), Err(quinn_proto::ReadError::Reset(0x10c_u32.into())));
+                }
+            }
+            assert_eq!(got, [SENT, 100, SENT, 0][round % 4]);
+            if round % 2 == 1 { stream.stop(0x10c_u32.into()).unwrap(); }
+            conn.send_stream(id).finish().unwrap();
+            quic_drive(&mut client, &mut server, now);
+            now += std::time::Duration::from_millis(30);
+            for peer in [&mut client, &mut server] {
+                let conn = &mut peer.conn.as_mut().unwrap().1;
+                if conn.poll_timeout().is_some_and(|at| at <= now) { conn.handle_timeout(now); }
+            }
+            quic_drive(&mut client, &mut server, now);
+        }
+        let conn = &mut client.conn.as_mut().unwrap().1;
+        let room: usize = (0..8).map(|_| {
+            let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            conn.send_stream(id).write(&[0; WINDOW]).unwrap_or(0)
+        }).sum();
+        assert!(room > WINDOW / 8 * 7 && room <= WINDOW, "{room}");
     }
 
     #[test]
