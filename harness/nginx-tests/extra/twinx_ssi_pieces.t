@@ -47,6 +47,11 @@ http {
             alias %%TESTDIR%%/;
         }
 
+        location /kept/ {
+            alias %%TESTDIR%%/;
+            ssi_last_modified on;
+        }
+
         location /included {
             return 200 "INCLUDED";
         }
@@ -59,9 +64,12 @@ my $file = join '', map { sprintf "%07d\n", $_ } 1 .. 16384;
 my $command = '<!--#include virtual="/included" -->';
 $t->write_file('t.html', "$file$command tail\n");
 $t->write_file('plain.html', $file);
+utime(23436000, 23436000, $t->testdir() . '/t.html');
+$t->write_file('errmsg.html', '<!--#echo -->|<!--#config errmsg="one" -->'
+	. '<!--#echo -->|<!--#unknown -->|<!--#config errmsg="two" --><!--#echo -->');
 
 $t->run_daemon(\&http_daemon, port(8081), $t->testdir(), $command);
-$t->plan(16)->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->plan(19)->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my ($head, $during, $body, $ended) = get($t, '/plain.html');
 
@@ -92,6 +100,15 @@ is(http_content(http_get('/file/plain.html')), $file, 'file without a command');
 
 is($body, "${file}INCLUDED tail\n", 'file with a command, chunked');
 ok($ended, 'file with a command, last chunk');
+
+unlike(http_get('/file/t.html'), qr/^Last-Modified:/mi,
+	'ssi_last_modified off');
+like(http_get('/kept/t.html'),
+	qr/^Last-Modified: Tue, 29 Sep 1970 06:00:00 GMT\x0d$/m,
+	'ssi_last_modified on');
+is(http_content(http_get('/file/errmsg.html')),
+	'[an error occurred while processing the directive]|one|one|two',
+	'config errmsg');
 
 sub get {
 	my ($t, $uri) = @_;
