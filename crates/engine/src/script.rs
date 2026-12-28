@@ -49,7 +49,7 @@ pub trait Env: Values {
     fn searched(&self, _: &std::path::Path) -> bool { self.file("/", 'e').is_some() }
     fn picked(&mut self, uri: String, target: String) { self.redirect(uri, target) }
     fn denied(&self) -> bool { false }
-    fn access(&self) -> Option<String> { None }
+    fn access(&self) -> Vec<String> { Vec::new() }
     fn rewritten(&self) -> bool { false }
     fn searching(&mut self) {}
     fn log(&mut self, severity: &str, message: &str);
@@ -585,11 +585,11 @@ impl Env for Asked {
         self.access == Access::Denied
     }
 
-    fn access(&self) -> Option<String> {
+    fn access(&self) -> Vec<String> {
         match self.access {
-            Access::Allowed => None,
-            Access::Denied => Some("access status=403".into()),
-            Access::Unevaluated => Some("access unevaluated".into()),
+            Access::Allowed => Vec::new(),
+            Access::Denied => vec!["access status=403".into()],
+            Access::Unevaluated => vec!["access unevaluated".into()],
         }
     }
 
