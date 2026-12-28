@@ -6206,7 +6206,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
         use std::os::unix::fs::PermissionsExt;
         let path = os_path(path);
         let meta = stated(self.level, self.to, &path);
-        Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true }))
+        Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o100 != 0, _ => true }))
     }
 
     fn log(&mut self, severity: &str, message: &str) {
