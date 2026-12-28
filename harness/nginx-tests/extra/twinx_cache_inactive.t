@@ -55,11 +55,18 @@ is(state('/unused'), 'MISS 1', 'first request');
 is(state('/unused'), 'HIT 1', 'cached');
 is(state('/used'), 'MISS 1', 'first request, used');
 
-my @used = map { select undef, undef, undef, 1; state('/used') } 1 .. 3;
-is("@used[1, 2]", 'HIT 1 HIT 1', 'used, kept past inactive');
-
 my $cache = $t->testdir() . '/cache';
-select undef, undef, undef, 0.25 while cached($cache) && time() - $started < 15;
+my %used;
+
+while (time() - $started < 4
+	|| cached($cache) > 1 && time() - $started < 15)
+{
+	$used{state('/used')}++;
+	select undef, undef, undef, 0.25;
+}
+
+$used{state('/used')}++;
+is(join(', ', sort keys %used), 'HIT 1', 'used, kept past inactive');
 
 is(state('/unused'), 'MISS 2', 'inactive, removed');
 is(state('/unused'), 'HIT 2', 'stored again');
