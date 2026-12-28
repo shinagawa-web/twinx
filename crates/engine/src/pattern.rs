@@ -20,16 +20,11 @@ pub enum BytesRegex {
 }
 
 fn choose<T>(plain: Result<T, regex::Error>, p: &str, caseless: bool, back: impl Fn(Arc<Backtrack>) -> T) -> Result<T, String> {
-    let own = ["*+", "++", "?+", "}+"].iter().any(|q| p.contains(q)) || p.contains("(?") && p.contains('^');
-    let plain = match plain {
-        Ok(plain) if !own => return Ok(plain),
-        plain => plain,
-    };
     match (plain, Backtrack::new(p, caseless)) {
         (Ok(plain), Ok(b)) if !b.possessive && !b.line_starts => Ok(plain),
         (_, Ok(b)) => Ok(back(Arc::new(b))),
-        (Ok(plain), Err(_)) => Ok(plain),
-        (Err(_), Err(e)) => Err(e.shown(p)),
+        (Ok(plain), Err(e)) if e.of_twinx() => Ok(plain),
+        (_, Err(e)) => Err(e.shown(p)),
     }
 }
 
@@ -406,6 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn what_nginx_refuses_is_refused_and_what_it_takes_is_taken() {
+        for p in ["^*.example.com$", "a**", "a{2}{3}", "a{2}*", "a+*", "$*a", "\\b+a", "(?u)", "(?-u)a", "[:alpha:]", "[=a=]", "a{99999}", "\\p{L}**", "\\p{L}^*", "(?U)a**", "(?x)a * *", "(?P<\u{e9}>a)"] {
+            assert!(Regex::new(p, false).is_err_and(|e| e.starts_with("pcre2_compile() failed: ")) && BytesRegex::as_written(p).is_err(), "{p}");
+        }
+        for p in ["\\p{L}+", "[\\p{L}x]*", "\\pL*", "(?U)a+", "(?U:a+)b", "(a{1000}){1000}", "(a+)*", "(^)*a", "(?:^)*a", "a\\Q\\E*", "[:alpha]", "[^:alpha:]", "(?x)a+ ?", "a+(?#c)?", "\\Q**\\E", "a{65535}"] {
+            assert!(Regex::new(p, false).is_ok(), "{p}");
+        }
+        for p in ["^(?x)a* +a$", "^a+(?#c)+a$", "^a+\\Q\\E+a$"] {
+            assert!(!Regex::new(p, false).unwrap().is_match("aaa", &Steps::default()).unwrap(), "{p}");
+        }
+    }
+
+    #[test]
     fn braces_without_a_minimum_or_with_blanks_count_from_1_28() {
         for (braces, repeats) in [("{,3}", 0..=3), ("{ ,3 }", 0..=3), ("{ 1, 3 }", 1..=3), ("{\t2 , }", 2..=5), ("{ 2 }", 2..=2), ("{,3}+", 0..=3), ("{ 1, 3 }?", 1..=3)] {
             let pattern = format!("^a{braces}$");
@@ -533,7 +541,7 @@ mod tests {
     fn a_class_holds_the_characters_it_names() {
         let patterns = [
             "[;|&&]", "[a&&b]", "[&&]", "[^&&a]", "[ --]", "[--a]", "[+--]", "[a-c--]", "[^--a]", "[a-]", "[-a]", "[a-c-e]", "[a~~b]", "[~~]", "[[a]b]", "[[a]", "[^[a]", "[a[]", "[a[]$", "[a[^]", "[[]", "[[-a]", "[Z-[]",
-            "[]a]", "[^]a]", "[]-a]", "[]&&a]", "[][a]", "[[:digit:]&&a]", "[[:^digit:]]", "[[:digit:]-]", "[[:alpha:][:digit:]]", "[[:alpha]", "[[:a]:]", "[[.a]", "[[=]", "[:digit:]", "[\\d&&a]", "[\\]&&]", "[\\[a]", "[\\[]$",
+            "[]a]", "[^]a]", "[]-a]", "[]&&a]", "[][a]", "[[:digit:]&&a]", "[[:^digit:]]", "[[:digit:]-]", "[[:alpha:][:digit:]]", "[[:alpha]", "[[:a]:]", "[[.a]", "[[=]", "[\\d&&a]", "[\\]&&]", "[\\[a]", "[\\[]$",
             "[ -\\x2f-a]", "[ -\\x2f--]", "[\\x26&~]", "[\\x{26}-\\x{2d}--]", "[\\&&]", "[\\\\&&]", "[\\\\-a]", "[\\Q&&\\E]", "[\\Q[a]\\Eb]", "[\\Q]\\E&&]", "[a\\Q-\\Ez]", "[a-\\Qc\\E]", "[\\Q[:digit:]\\E]", "\\Q[a\\E&&b", "\\[a&&b", "\\[[a]b]",
             "(?i)[a&&b]", "(?i)[^a~~b]", "(?i)[[A]b]", "(?i)[[:upper:]&&]", "([;&&])([[a])", "[&&]+$", "[$&&]$", "[&&]|[~~]",
         ];
