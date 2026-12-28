@@ -1428,8 +1428,12 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
 }
 
 fn session_id(conn: &rustls::ServerConnection) -> Vec<u8> {
+    conn.received_resumption_data().map(<[u8]>::to_vec).unwrap_or_else(new_session_id)
+}
+
+pub fn new_session_id() -> Vec<u8> {
     let mut new = [0u8; 32];
-    conn.received_resumption_data().map(<[u8]>::to_vec).or_else(|| provider().secure_random.fill(&mut new).ok().map(|()| new.to_vec())).unwrap_or_default()
+    provider().secure_random.fill(&mut new).map(|()| new.to_vec()).unwrap_or_default()
 }
 
 pub fn sni(records: &[u8]) -> Option<String> {
