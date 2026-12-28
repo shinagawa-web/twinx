@@ -16,7 +16,7 @@ import tomllib
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = HERE / "cases"
 CERTS = {"/certs/cert.pem": "cert.pem", "/certs/key.pem": "key.pem"}
-LOGGED = re.compile(r"\[(emerg|crit|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
+LOGGED = re.compile(r"\[(emerg|alert|crit|error|warn|notice)\] (?:\d+#\d+: )?(.*?)(?: in (/[^ ]+):(\d+))?$")
 RETURN = re.compile(r'return\s+200\s+"([^"]*)"')
 NGINX_LOOP = (
     'for d in /cases/*/; do '
@@ -134,13 +134,20 @@ VARIABLE = re.compile(r"\$(?:\{(\w+)\}|([1-9])|(\w+))")
 
 def logged(output, name):
     found = []
+    copies = collections.defaultdict(collections.Counter)
+    kept = collections.Counter()
     for line in output.splitlines():
         m = LOGGED.search(line)
         if m:
             level, message, file, line_no = m.groups()
             if file:
                 file = file.removeprefix(f"/cases/{name}/")
-            found.append((level, message, file, int(line_no) if line_no else None))
+            said = (level, message, file, int(line_no) if line_no else None)
+            copy = copies[line.startswith("nginx:")]
+            copy[said] += 1
+            if copy[said] > kept[said]:
+                kept[said] += 1
+                found.append(said)
     return found
 
 
@@ -172,11 +179,17 @@ def details(name, nginx_ok, nginx_out, answer):
             found.append(("message", shown(first), "refused with no message"))
         elif error["message"] == first[0] and placed(error, name)[1:] != first[1:]:
             found.append(("line", shown(first), shown(placed(error, name))))
-    nginx_warned = {tuple(rest) for level, *rest in lines if level in ("error", "warn", "notice")} - {first}
-    twinx_warned = {placed(w, name) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])}
+    nginx_warned = [tuple(rest) for level, *rest in lines if level in ("alert", "error", "warn", "notice")]
+    if first in nginx_warned:
+        nginx_warned.remove(first)
+    twinx_warned = [placed(w, name) for key in ("warnings", "conflicts", "ignored") for w in answer.get(key, [])]
     if nginx_warned != twinx_warned:
-        found.append(("warnings", "; ".join(sorted(map(shown, nginx_warned - twinx_warned))) or "-",
-                      "; ".join(sorted(map(shown, twinx_warned - nginx_warned))) or "-"))
+        nginx_count, twinx_count = collections.Counter(nginx_warned), collections.Counter(twinx_warned)
+        if nginx_count == twinx_count:
+            sides = [f"in the order {'; '.join(map(shown, warned))}" for warned in (nginx_warned, twinx_warned)]
+        else:
+            sides = ["; ".join(sorted(map(shown, only.elements()))) or "-" for only in (nginx_count - twinx_count, twinx_count - nginx_count)]
+        found.append(("warnings", *sides))
     return found
 
 
