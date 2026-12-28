@@ -1,4 +1,7 @@
-differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"]
+differs = [
+    { minors = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24"], nginx = 'refuses: cannot load certificate key "data:not-a-key": PEM_read_bio_PrivateKey() failed (SSL: error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY)', twinx = 'refuses: cannot load certificate key "data:": PEM_read_bio_PrivateKey() failed (SSL: error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY)' },
+    { minors = ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"], nginx = 'refuses: cannot load certificate key "data:not-a-key": PEM_read_bio_PrivateKey() failed (SSL: error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM)', twinx = 'refuses: cannot load certificate key "data:": PEM_read_bio_PrivateKey() failed (SSL: error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM)' },
+]
 reason = 'nginx writes the whole value of data: into the message; twinx writes only "data:", so that no key gets into a log'
 conf = '''
 events { }
