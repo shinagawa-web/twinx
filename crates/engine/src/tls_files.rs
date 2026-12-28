@@ -62,10 +62,10 @@ impl Kind {
             Some((_, body)) => match base64(&body) {
                 None => bad_base64(),
                 Some(der) if der_too_long(&der) => format!("{} error:0488000D:PEM routines::ASN1 lib", too_long_head("X509_CRL")),
-                Some(_) => return bad,
+                Some(_) => later_crls(bytes)?,
             },
         };
-        Some(format!("cannot load CRL \"{shown}\": PEM_read_bio_X509_CRL() failed (SSL: {e})"))
+        Some(format!("cannot load CRL \"{shown}\": PEM_read_bio_X509_CRL() failed{}", queued(&e)))
     }
 
     fn what(self) -> &'static str {
@@ -540,7 +540,11 @@ fn cert_crl_file(bytes: &[u8]) -> Option<String> {
             Err(e) => return Some(queued(&format!("{e} {lib}"))),
         };
         if !known { continue }
-        let bad = if certificate && found { x509_error(&der, name == "TRUSTED CERTIFICATE") } else { der_too_long(&der).then(|| too_long_head(if certificate { "X509" } else { "X509_CRL" })) };
+        let bad = match (found, certificate) {
+            (true, true) => x509_error(&der, name == "TRUSTED CERTIFICATE"),
+            (true, false) => crl_error(&der),
+            (false, _) => der_too_long(&der).then(|| too_long_head(if certificate { "X509" } else { "X509_CRL" })),
+        };
         if let Some(e) = bad {
             let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib" };
             return Some(queued(&format!("{e} {tail} {lib}")));
@@ -628,6 +632,18 @@ fn chain(bytes: &[u8], aux: bool) -> Option<String> {
     unended(bytes).map(|u| bad_end_line(u.cut))
 }
 
+fn later_crls(bytes: &[u8]) -> Option<String> {
+    for (name, body) in blocks(ended(bytes)).into_iter().skip_while(|(name, _)| name != "X509 CRL").skip(1) {
+        let der = match decoded(&body) {
+            Ok(der) => der,
+            Err(e) => return Some(e),
+        };
+        if name != "X509 CRL" { continue }
+        if let Some(e) = crl_error(&der) { return Some(format!("{e} {}", x509_lib())) }
+    }
+    unended(bytes).map(|u| bad_end_line(u.cut))
+}
+
 fn queued(e: &str) -> String {
     if e.is_empty() { String::new() } else { format!(" (SSL: {e})") }
 }
@@ -658,21 +674,35 @@ fn sequence<'a>(der: &'a [u8], kind: &str) -> Result<(&'a [u8], &'a [u8]), Strin
     Ok((if first == 0x80 && inner.starts_with(&[0, 0]) { &[] } else { inner }, rest))
 }
 
-fn x509_error(der: &[u8], aux: bool) -> Option<String> {
+struct Signed {
+    kind: &'static str,
+    field: &'static str,
+    info: &'static str,
+    first: &'static str,
+}
+
+fn signed<'a>(der: &'a [u8], Signed { kind, field, info, first }: Signed) -> Result<&'a [u8], String> {
     let missing = |field: &str| format!("{}:Field={field}", if since("1.25") { "error:06800079:asn1 encoding routines::field missing" } else { "error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing" });
     let nested = if since("1.25") { "error:0688010A:asn1 encoding routines::nested asn1 error" } else { "error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error" };
-    let (inner, rest) = match sequence(der, "X509") {
-        Ok(read) => read,
-        Err(e) => return Some(e),
+    let (inner, rest) = sequence(der, kind)?;
+    if inner.is_empty() { return Err(format!("{}, Type={kind}", missing(field))) }
+    let e = match sequence(inner, info) {
+        Ok(([], _)) => format!("{}, Type={info}", missing(first)),
+        Ok(_) => return Ok(rest),
+        Err(e) => e,
     };
-    if inner.is_empty() { return Some(format!("{}, Type=X509", missing("cert_info"))) }
-    let info = match sequence(inner, "X509_CINF") {
-        Ok(([], _)) => Some(format!("{}, Type=X509_CINF", missing("serialNumber"))),
-        Ok(_) => None,
-        Err(e) => Some(e),
-    };
-    if let Some(e) = info { return Some(format!("{e} {nested}:Field=cert_info, Type=X509")) }
-    if aux && !rest.is_empty() { sequence(rest, "X509_CERT_AUX").err() } else { None }
+    Err(format!("{e} {nested}:Field={field}, Type={kind}"))
+}
+
+fn x509_error(der: &[u8], aux: bool) -> Option<String> {
+    match signed(der, Signed { kind: "X509", field: "cert_info", info: "X509_CINF", first: "serialNumber" }) {
+        Ok(rest) if aux && !rest.is_empty() => sequence(rest, "X509_CERT_AUX").err(),
+        read => read.err(),
+    }
+}
+
+fn crl_error(der: &[u8]) -> Option<String> {
+    signed(der, Signed { kind: "X509_CRL", field: "crl", info: "X509_CRL_INFO", first: "sig_alg" }).err()
 }
 
 pub(crate) fn base64(body: &[u8]) -> Option<Vec<u8>> {
@@ -1225,6 +1255,72 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
                 let read = matches!(minor, "1.27" | "1.30" | "1.31");
                 for kind in [Kind::Client, Kind::Trusted] {
                     assert_eq!(loaded(minor, kind, &text), e.filter(|_| read).map_or(Ok(()), |e| Err(refusal(minor, kind, e))), "{minor} {body}");
+                }
+            }
+        }
+    }
+
+    const LATER_CRL: &[(&str, &str, &str, Option<&str>)] = &[
+        ("X509 CRL", "MIIC!!!!not*base64", "base64", Some("base64")),
+        ("X509 CRL", "MAMCAQE", "base64", Some("base64")),
+        ("X509 CRL", "", "", Some("")),
+        ("X509 CRL", "dGhpcyBpcyBub3QgYSBjZXJ0aWZpY2F0ZSBhdCBhbGw=", "long X509_CRL", Some("long X509_CRL")),
+        ("X509 CRL", "MA==", "header X509_CRL", Some("header X509_CRL")),
+        ("X509 CRL", "MIIB", "header X509_CRL", Some("header X509_CRL")),
+        ("X509 CRL", "AgEB", "tag X509_CRL", Some("tag X509_CRL")),
+        ("X509 CRL", "MAA=", "missing crl, Type=X509_CRL", Some("missing crl, Type=X509_CRL")),
+        ("X509 CRL", "MIAAAA==", "missing crl, Type=X509_CRL", Some("missing crl, Type=X509_CRL")),
+        ("X509 CRL", "MAMCAQE=", "tag X509_CRL_INFO", Some("tag X509_CRL_INFO")),
+        ("X509 CRL", "MAEw", "header X509_CRL_INFO", Some("header X509_CRL_INFO")),
+        ("X509 CRL", "MAIwBQ==", "long X509_CRL_INFO", Some("long X509_CRL_INFO")),
+        ("X509 CRL", "MAIwAA==", "missing sig_alg, Type=X509_CRL_INFO", Some("missing sig_alg, Type=X509_CRL_INFO")),
+        ("CERTIFICATE", "MIIC!!!!", "base64", Some("base64")),
+        ("CERTIFICATE", "", "", Some("")),
+        ("CERTIFICATE", "aGVsbG8gd29ybGQ=", "long X509", None),
+        ("CERTIFICATE", "MAA=", "missing cert_info, Type=X509", None),
+        ("PRIVATE KEY", "MIIC!!!!", "base64", Some("base64")),
+        ("PRIVATE KEY", "", "", Some("")),
+    ];
+
+    fn crl_refusal(minor: &str, said: &str) -> String {
+        let new = !matches!(minor, "1.18" | "1.24");
+        let lookup = matches!(minor, "1.18" | "1.24" | "1.25" | "1.26");
+        let (what, of) = said.split_once(' ').unwrap_or((said, ""));
+        let head = match (what, new) {
+            ("base64", false) => "error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode",
+            ("base64", true) => "error:04800064:PEM routines::bad base64 decode",
+            ("long", false) => "error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=",
+            ("long", true) => "error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=",
+            ("header", false) => "error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=",
+            ("header", true) => "error:0680007B:asn1 encoding routines::header too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=",
+            ("tag", false) => "error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=",
+            ("tag", true) => "error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=",
+            ("missing", false) => "error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing:Field=",
+            ("missing", true) => "error:06800079:asn1 encoding routines::field missing:Field=",
+            _ => "",
+        };
+        let mut queue = Vec::new();
+        if !head.is_empty() { queue.push(format!("{head}{of}")) }
+        if of.ends_with("X509_CRL_INFO") { queue.push(if new { "error:0688010A:asn1 encoding routines::nested asn1 error:Field=crl, Type=X509_CRL" } else { "error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=crl, Type=X509_CRL" }.into()) }
+        if !of.is_empty() { queue.push(if new { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib" }.into()) }
+        if lookup { queue.push(if new { "error:05880009:x509 certificate routines::PEM lib" } else { "error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" }.into()) }
+        let queue = if queue.is_empty() { String::new() } else { format!(" (SSL: {})", queue.join(" ")) };
+        if lookup { format!("X509_LOOKUP_load_file(\"/c/f\") failed{queue}") } else { format!("cannot load CRL \"/c/f\": PEM_read_bio_X509_CRL() failed{queue}") }
+    }
+
+    #[test]
+    fn a_broken_later_crl_is_refused_as_by_each_nginx() {
+        let good = "-----BEGIN X509 CRL-----\nMAUwAwIBAQ==\n-----END X509 CRL-----\n";
+        for minor in ["1.18", "1.24", "1.25", "1.26", "1.27", "1.30", "1.31"] {
+            for text in [format!("{good}{good}"), format!("{good}{CERT}"), format!("{good}{CERT}{good}")] {
+                assert_eq!(loaded(minor, Kind::Crl, &text), Ok(()), "{minor}");
+            }
+            for (name, body, lookup, own) in LATER_CRL {
+                let block = format!("-----BEGIN {name}-----\n{body}\n-----END {name}-----\n");
+                let said = if matches!(minor, "1.27" | "1.30" | "1.31") { *own } else { Some(*lookup) };
+                let expected = said.map_or(Ok(()), |e| Err(crl_refusal(minor, e)));
+                for text in [format!("{good}{block}"), format!("{good}{CERT}{block}"), format!("{good}{block}{good}")] {
+                    assert_eq!(loaded(minor, Kind::Crl, &text), expected, "{minor} {name} {body}");
                 }
             }
         }
