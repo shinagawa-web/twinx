@@ -2079,7 +2079,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
         while part.ended.is_none() {
             let seen = sent.get();
             let (room, some) = ((seen + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
-            let gathering = gathers && room == 0 && part.data.len() < PIPE && part.head.is_none() && part.hints.is_empty();
+            let room = if gathers && room < PIPE { 0 } else { room };
             tokio::select! {
                 biased;
                 came = ours.next(&mut reply.buf, room) => match came {
@@ -2092,7 +2092,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
                         reply.take(&mut part, n == 0);
                     }
                 },
-                () = std::future::ready(()), if some && !gathering => {
+                () = std::future::ready(()), if some => {
                     told += part.data.len();
                     promised = std::mem::take(&mut got) >= PIPE && told < sent.get() + WAITING;
                     part.more = promised;
