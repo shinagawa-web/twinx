@@ -80,7 +80,7 @@ $t->write_file('mid.html', $mid);
 $t->write_file('cut.html', 'x' x (48 << 20));
 $t->write_file('cut2.html', 'x' x (48 << 20));
 
-$t->try_run('no ssl_conf_command')->plan(8);
+$t->try_run('no ssl_conf_command')->plan(9);
 
 my $before = tls_stat();
 is(get(8443, '/mid.html'), $mid, 'ktls sendfile body');
@@ -90,13 +90,16 @@ cmp_ok(delta($before, tls_stat(), 'TlsTxSw'), '>', 0, 'TlsTxSw rose');
 is(logged('ktls.log', 2), "/mid.html:200:280000\n/chunked/mid.html:200:280000\n",
 	'ktls body_bytes_sent');
 
-cmp_ok(truncated(8443, 'cut.html'), '<', 48 << 20, 'ktls truncated body short');
-cmp_ok(truncated(8444, 'cut2.html'), '<', 48 << 20, 'plain truncated body short');
+cmp_ok(length(truncated(8443, 'cut.html')), '<', 48 << 20, 'ktls truncated body short');
+my ($head, $body) = split /\r\n\r\n/, truncated(8444, 'cut2.html'), 2;
+like($head // '', qr/^HTTP\/1\.1 200 /, 'plain truncated status');
+ok(($body // '') =~ /^x+\z/ && length($body) < 48 << 20, 'plain truncated body short');
 
 my $errors = wait_log(qr/cut2\.html/);
 like($errors, qr/\[alert\].*SSL_sendfile\(\) reported that "[^"]*cut\.html" was truncated at \d+/,
 	'ktls truncation reported by SSL_sendfile');
-unlike($errors, qr/SSL_sendfile\(\)[^\n]*cut2\.html/, 'no SSL_sendfile without ktls');
+is(join(' ', $errors =~ /(\w+\(\)) [^\n]*cut2\.html/g), 'pread()',
+	'no SSL_sendfile without ktls');
 
 sub tls_stat {
 	my %stat;
@@ -164,13 +167,13 @@ sub get {
 
 sub truncated {
 	my ($port, $name) = @_;
-	my $s = connect_to($port) or return -1;
+	my $s = connect_to($port) or return '';
 	print $s "GET /$name HTTP/1.0\r\nHost: localhost\r\n\r\n";
 	select undef, undef, undef, 1;
 	truncate("$d/$name", 0) or die "Can't truncate $name: $!\n";
 	my $buf = slurp($s);
 	close $s;
-	return length $buf;
+	return $buf;
 }
 
 sub slurp {
