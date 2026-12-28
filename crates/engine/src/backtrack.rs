@@ -9,6 +9,7 @@ const STEPS_PER_OP: usize = 4;
 const REMEMBERED: usize = 1 << 19;
 const ENDS: usize = 1 << 20;
 const LONGEST_VARYING_BEHIND: usize = 255;
+const UNSUPPORTED_ESCAPE: &str = "PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u";
 
 #[derive(Debug)]
 pub struct Steps(std::cell::Cell<usize>);
@@ -51,6 +52,10 @@ fn unspaced(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn property(rest: &[u8]) -> Option<usize> {
+    if rest.first()? == &b'{' { rest.iter().position(|&c| c == b'}').map(|end| end + 1) } else { Some(1) }
+}
+
 pub(crate) fn braces(rest: &[u8]) -> Option<(&[u8], Option<&[u8]>, usize)> {
     let end = rest.iter().position(|&c| c == b'}')?;
     let loose = crate::nginx_version::since("1.28");
@@ -65,6 +70,8 @@ pub(crate) fn braces(rest: &[u8]) -> Option<(&[u8], Option<&[u8]>, usize)> {
 pub struct Invalid { reason: String, at: usize }
 
 impl Invalid {
+    pub fn of_twinx(&self) -> bool { self.reason.ends_with("is not supported by twinx") || self.reason == "regular expression is too large" }
+
     pub fn shown(&self, pattern: &str) -> String {
         let (library, reason, at) = if crate::nginx_version::since("1.21") { ("pcre2", self.reason.as_str(), self.at) } else { ("pcre", self.pcre(), self.pcre_at()) };
         let rest = pattern.get(at..).filter(|r| !r.is_empty()).map(|r| format!(" at \"{r}\"")).unwrap_or_default();
@@ -77,6 +84,7 @@ impl Invalid {
             "unmatched closing parenthesis" => "unmatched parentheses",
             "quantifier does not follow a repeatable item" => "nothing to repeat",
             "two named subpatterns have the same name (PCRE2_DUPNAMES not set)" => "two named subpatterns have the same name",
+            UNSUPPORTED_ESCAPE => "PCRE does not support \\L, \\l, \\N{name}, \\U, or \\u",
             reason => reason,
         }
     }
@@ -129,6 +137,7 @@ struct Parser<'a> {
     looks: usize,
     keeps: usize,
     references: Vec<Reference>,
+    unsupported: Option<Invalid>,
 }
 
 type Reference = (Option<usize>, Option<String>, usize);
@@ -161,7 +170,8 @@ impl Parser<'_> {
         let name = self.until(end)?;
         let reason = if name.is_empty() { "subpattern name expected" }
             else if name.as_bytes()[0].is_ascii_digit() { "subpattern name must start with a non-digit" }
-            else if !name.bytes().all(word) { "syntax error in subpattern name (missing terminator?)" }
+            else if !word(name.as_bytes()[0]) { "subpattern name expected" }
+            else if let Some(n) = name.bytes().position(|c| !word(c)) { self.at = from + n; return self.err("syntax error in subpattern name (missing terminator?)") }
             else { return Ok(name) };
         self.at = from;
         self.err(reason)
@@ -170,7 +180,7 @@ impl Parser<'_> {
     fn skip(&mut self) -> Parsed<()> {
         loop {
             if self.quoted { return Ok(()) }
-            if self.eat("\\E") { continue }
+            if self.eat("\\E") || self.eat("\\Q\\E") { continue }
             if self.eat("(?#") {
                 let Some(n) = self.p[self.at..].iter().position(|&c| c == b')') else { self.at = self.p.len(); return self.err("missing ) after (?# comment") };
                 self.at += n + 1;
@@ -225,9 +235,13 @@ impl Parser<'_> {
                 let Some((low, high, end)) = braces(rest) else { return Ok(None) };
                 let number = |s: &[u8]| s.iter().try_fold(0usize, |n, c| Some(n * 10 + usize::from(c - b'0')).filter(|n| *n <= 65535));
                 let (min, max) = (number(low), match high { None => number(low).map(Some), Some([]) => Some(None), Some(h) => number(h).map(Some) });
-                let (Some(min), Some(max)) = (min, max) else { self.at += 1; return self.err("number too big in {} quantifier") };
+                let (Some(min), Some(max)) = (min, max) else {
+                    let big = if min.is_none() { low } else { high.unwrap_or_default() };
+                    self.at += 1 + big.as_ptr() as usize - rest.as_ptr() as usize + big.len();
+                    return self.err("number too big in {} quantifier");
+                };
                 self.at += end + 1;
-                if max.is_some_and(|m| m < min) { self.at += 1; return self.err("numbers out of order in {} quantifier") }
+                if max.is_some_and(|m| m < min) { return self.err("numbers out of order in {} quantifier") }
                 (min, max)
             }
             _ => return Ok(None),
@@ -240,6 +254,7 @@ impl Parser<'_> {
         if self.quoted { return Ok(item) }
         if let Some((min, max)) = self.counts()? {
             if matches!(item, Node::Assert(_) | Node::Keep) { self.at -= 1; return self.err("quantifier does not follow a repeatable item") }
+            self.skip()?;
             let greed = if self.eat("?") { Greed::Lazy } else if self.eat("+") { Greed::Possessive } else { Greed::Greedy };
             self.possessive |= greed == Greed::Possessive;
             let empty = first(&item).1;
@@ -269,7 +284,14 @@ impl Parser<'_> {
             b'^' => Node::Assert(Assert::Start),
             b'$' => Node::Assert(if self.flags.lines { Assert::LineEnd } else { Assert::LastEnd }),
             b'.' => Node::Set(if self.flags.dotall { ANY } else { DOT }),
-            b'[' => self.class()?,
+            b'[' => {
+                if crate::pattern::posix_end(&self.p[self.at..]).is_some() {
+                    let reason = if self.p[self.at] == b':' { "POSIX named classes are supported only within a class" } else { "POSIX collating elements are not supported" };
+                    self.at -= 1;
+                    return self.err(reason);
+                }
+                self.class()?
+            }
             b'(' => return self.group(),
             b'\\' => return self.escape(),
             c => self.literal(c),
@@ -304,8 +326,8 @@ impl Parser<'_> {
     }
 
     fn set_flags(&mut self) -> Parsed<bool> {
-        let mut on = true;
-        if self.eat("^") { self.flags = Flags::default() }
+        let (mut on, reset) = (true, self.eat("^"));
+        if reset { self.flags = Flags::default() }
         loop {
             let Some(c) = self.peek() else { return self.err("missing closing parenthesis") };
             self.at += 1;
@@ -314,11 +336,13 @@ impl Parser<'_> {
                 b'm' => self.flags.lines = on,
                 b's' => self.flags.dotall = on,
                 b'x' => self.flags.spaced = on,
-                b'-' if on => on = false,
+                b'-' if on && !reset => on = false,
                 b')' => return Ok(true),
                 b':' => return Ok(false),
-                b'J' | b'U' | b'n' | b'C' => { self.at -= 1; return self.err(format!("(?{} is not supported by twinx", c as char)) }
-                _ => return self.err("unrecognized character after (? or (?-"),
+                b'U' => { self.unsupported.get_or_insert(Invalid { reason: "(?U is not supported by twinx".into(), at: self.at - 1 }); }
+                b'J' | b'n' | b'C' => { self.at -= 1; return self.err(format!("(?{} is not supported by twinx", c as char)) }
+                b'-' => { self.at -= 1; return self.err("invalid hyphen in option setting") }
+                _ => { self.at -= 1; return self.err("unrecognized character after (? or (?-") }
             }
         }
     }
@@ -379,7 +403,7 @@ impl Parser<'_> {
             b'K' => { self.keeps += 1; Node::Keep }
             b'N' => {
                 let after = self.at;
-                if self.peek() == Some(b'{') && self.counts()?.is_none() { return self.err("PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u") }
+                if self.peek() == Some(b'{') && self.counts()?.is_none() { return self.err(UNSUPPORTED_ESCAPE) }
                 self.at = after;
                 Node::Set(DOT)
             }
@@ -443,7 +467,7 @@ impl Parser<'_> {
     fn braced(&mut self, radix: u32) -> Parsed<u8> {
         let text = self.until(b'}')?;
         match u32::from_str_radix(&text, radix) {
-            Ok(n) if !text.starts_with('+') => u8::try_from(n).or_else(|_| self.err("character code point value in \\x{} or \\o{} is too large")),
+            Ok(n) if !text.starts_with('+') => u8::try_from(n).or_else(|_| { self.at -= 1; self.err("character code point value in \\x{} or \\o{} is too large") }),
             _ => self.err("non-octal or non-hex character in \\x{} or \\o{}"),
         }
     }
@@ -488,8 +512,14 @@ impl Parser<'_> {
                 self.at += 1;
                 Err(c.to_ascii_uppercase() ^ 64)
             }
+            b'p' | b'P' if let Some(len) = property(&self.p[self.at..]) => {
+                self.unsupported.get_or_insert(Invalid { reason: format!("\\{} is not supported by twinx", c as char), at: self.at - 1 });
+                self.at += len;
+                Ok(ANY)
+            }
             b'p' | b'P' | b'X' | b'C' => { self.at -= 1; return self.err(format!("\\{} is not supported by twinx", c as char)) }
             c if c.is_ascii_alphabetic() && !crate::nginx_version::since("1.21") && !b"LlUu".contains(&c) => Err(c),
+            b'L' | b'l' | b'U' | b'u' => return self.err(UNSUPPORTED_ESCAPE),
             c if c.is_ascii_alphanumeric() => { self.at -= 1; return self.err("unrecognized character follows \\") }
             c => Err(c),
         })
@@ -852,13 +882,14 @@ pub type Spans = Vec<Option<std::ops::Range<usize>>>;
 impl Backtrack {
     pub fn new(pattern: &str, caseless: bool) -> Result<Backtrack, Invalid> {
         let bytes = crate::vars::bytes(pattern);
-        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, line_starts: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new() };
+        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, line_starts: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new(), unsupported: None };
         let node = parser.alternatives(false)?;
         if parser.at < bytes.len() { return parser.err("unmatched closing parenthesis") }
-        let Parser { groups, names: named, possessive, line_starts, same, references, .. } = parser;
+        let Parser { groups, names: named, possessive, line_starts, same, references, unsupported, .. } = parser;
         if let Some((_, _, at)) = references.into_iter().find(|(n, name, _)| n.is_some_and(|n| n > groups) || name.as_ref().is_some_and(|name| !named.iter().any(|n| n.0 == *name))) {
             return Err(Invalid { reason: "reference to non-existent subpattern".into(), at });
         }
+        if let Some(unsupported) = unsupported { return Err(unsupported) }
         let mut c = Compiler { ops: Vec::new(), groups, slots: (groups + 1) * 3, names: &named, work: 0, rounds: Vec::new(), marks: Vec::new(), inside: 0, words: 0 };
         c.emit(&node)?;
         c.push(Op::Done)?;
@@ -1410,6 +1441,27 @@ mod tests {
         assert_eq!(refused("a("), "pcre2_compile() failed: missing closing parenthesis in \"a(\"");
         assert_eq!(refused("a)b"), "pcre2_compile() failed: unmatched closing parenthesis in \"a)b\" at \")b\"");
         assert_eq!(refused("*a"), "pcre2_compile() failed: quantifier does not follow a repeatable item in \"*a\" at \"*a\"");
+        for (pattern, reason, rest) in [
+            ("^*.example.com$", "quantifier does not follow a repeatable item", "*.example.com$"),
+            ("a**", "quantifier does not follow a repeatable item", "*"),
+            ("a{2}{3}", "quantifier does not follow a repeatable item", "}"),
+            ("a+*b", "quantifier does not follow a repeatable item", "*b"),
+            ("(?x)a+ + +", "quantifier does not follow a repeatable item", "+"),
+            ("\\p{L}**", "quantifier does not follow a repeatable item", "*"),
+            ("(?U)a**", "quantifier does not follow a repeatable item", "*"),
+            ("(?u)a", "unrecognized character after (? or (?-", "u)a"),
+            ("(?^-i)a", "invalid hyphen in option setting", "-i)a"),
+            ("\\u0041", UNSUPPORTED_ESCAPE, "0041"),
+            ("\\x{100}", "character code point value in \\x{} or \\o{} is too large", "}"),
+            ("[:alpha:]+", "POSIX named classes are supported only within a class", "[:alpha:]+"),
+            ("[.a.]", "POSIX collating elements are not supported", "[.a.]"),
+            ("a{123456789,}", "number too big in {} quantifier", ",}"),
+            ("a{0,99999}", "number too big in {} quantifier", "}"),
+            ("a{3,2}", "numbers out of order in {} quantifier", "}"),
+            ("(?<n.m>a)", "syntax error in subpattern name (missing terminator?)", ".m>a)"),
+        ] {
+            assert_eq!(refused(pattern), format!("pcre2_compile() failed: {reason} in \"{pattern}\" at \"{rest}\""));
+        }
         assert_eq!(refused("[a"), "pcre2_compile() failed: missing terminating ] for character class in \"[a\"");
         assert_eq!(refused("(a)\\2"), "pcre2_compile() failed: reference to non-existent subpattern in \"(a)\\2\"");
         assert!(refused("(?<=a+)b").contains("length of lookbehind assertion is not limited"));
