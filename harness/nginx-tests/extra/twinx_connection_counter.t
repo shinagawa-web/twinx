@@ -14,7 +14,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(5);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(7);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -44,11 +44,13 @@ END
 $t->write_file('t.html', '0123456789');
 $t->run();
 
-my ($c, $bd) = counted();
+my ($c, $bd, $workers) = counted();
 
-ok(@$c && different($c) == @$c,
+is($workers, 2, 'new connections, both workers answered');
+
+is(different($c), 10,
 	'new connections, numbers all different');
-ok(@$bd && different($bd) == @$bd,
+is(different($bd), 10,
 	'new connections, range boundaries all different');
 
 $t->reload();
@@ -62,15 +64,17 @@ for (1 .. 50) {
 
 is($exited, 2, 'reload, both old workers exited');
 
-my ($ca, $bda) = counted();
+my ($ca, $bda, $workersa) = counted();
 
-ok(@$ca && different($ca) == @$ca && min(@$ca) > max(@$c),
+is($workersa, 2, 'after reload, both workers answered');
+
+ok(different($ca) == 10 && @$c && min(@$ca) > max(@$c),
 	'after reload, numbers all different and above those before');
-ok(@$bda && different($bda) == @$bda && min(@$bda) > max(@$bd),
+ok(different($bda) == 10 && @$bd && min(@$bda) > max(@$bd),
 	'after reload, range boundaries all different and above those before');
 
 sub counted {
-	my (@c, @bd, $first);
+	my (@c, @bd, %pids, $first);
 
 	my $count = sub {
 		for (1 .. 5) {
@@ -83,6 +87,7 @@ EOF
 			next unless defined $r
 				&& $r =~ /^X-Counted: (\d+) (\d+)\r$/m;
 			push @c, $1;
+			$pids{$2} = 1;
 			$first //= $2;
 			push @bd, $1 if $r =~ /boundary=(\d+)\r$/m;
 		}
@@ -96,7 +101,7 @@ EOF
 		kill 'CONT', $first;
 	}
 
-	return (\@c, \@bd);
+	return (\@c, \@bd, scalar keys %pids);
 }
 
 sub different {
