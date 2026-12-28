@@ -142,7 +142,7 @@ sub get {
 
 	my $s = stream('127.0.0.1:' . port($port));
 	my $r = $s->read(read_timeout => 3);
-	return defined $r ? $r : '';
+	return defined $r ? $r : 'no answer';
 }
 
 sub keepalive_timer {
