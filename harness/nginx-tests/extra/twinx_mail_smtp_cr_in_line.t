@@ -18,7 +18,7 @@ select STDOUT; $| = 1;
 
 local $SIG{PIPE} = 'IGNORE';
 
-my $t = Test::Nginx->new()->has(qw/mail smtp http/)->plan(14)
+my $t = Test::Nginx->new()->has(qw/mail smtp http/)->plan(20)
 	->write_file_expand('nginx.conf', <<'EOC');
 
 %%TEST_GLOBALS%%
@@ -72,6 +72,7 @@ $t->run();
 
 my $invalid = '500 5.5.1 Invalid command';
 my $ok = '250 2.0.0 OK';
+my $sequence = '503 5.5.1 Bad sequence of commands';
 
 my $s = client(8025);
 is(says($s, "HELO a\rb\r\n"), $invalid, 'HELO');
@@ -99,6 +100,18 @@ is(says($s, "$user\r$user\r\n"), $invalid, 'AUTH LOGIN user name');
 is(says($s, "NOOP\r\n"), $ok, 'NOOP after it');
 is(says($s, "AUTH PLAIN\r\n\0\rx\r\nNOOP\r\n", 3), "334 |$invalid|closed",
 	'max_errors');
+
+$s = client(8025);
+is(says($s, "HELO good\r\n"), '250 mx', 'HELO before the order rows');
+is(says($s, "RCPT TO:<to\@early>\r\n"), $sequence, 'RCPT TO before MAIL FROM');
+is(says($s, "MAIL FROM:<first\@good>\r\n"), $ok, 'MAIL FROM after it');
+is(says($s, "MAIL FROM:<second\@bad>\r\n"), $sequence, 'second MAIL FROM');
+is(says($s, "RCPT TO:<to\@good>\r\n"), '535 5.7.0 refused',
+	'RCPT TO after it');
+
+is((split /\n/, $t->read_file('auth.log'))[1],
+	"good|MAIL FROM:<first\@good>|RCPT TO:<to\@good>|",
+	'auth server after them');
 
 sub client {
 	my ($port) = @_;
