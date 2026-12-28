@@ -192,11 +192,24 @@ fn private_key(key: &Path, passwords: Option<&Passwords>, kept: bool) -> Result<
     }
     let decrypt = |doc: &pkcs8::der::Document| passwords.iter().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
-    let found = found.and_then(|k| match provider().key_provider.load_private_key(k.clone_key()) {
+    let old = if found.is_none() && encrypted.is_none() { old_pem_key(text.as_bytes(), given.then_some(passwords)).map_err(|e| format!("cannot load certificate key \"{}\": PEM_read_bio_PrivateKey() failed (SSL: {e})", shown(key)))? } else { None };
+    let asked = encrypted.is_some() || old.is_some();
+    let found = found.or(old).and_then(|k| match provider().key_provider.load_private_key(k.clone_key()) {
         Ok(_) => Some(Key::Der(k)),
         Err(_) => crate::rsa::RsaKey::load(&k).map(|k| Key::Signing(Arc::new(k))),
     });
-    Ok((found.ok_or_else(|| format!("cannot load certificate key \"{}\"", shown(key)))?, encrypted.is_some()))
+    Ok((found.ok_or_else(|| format!("cannot load certificate key \"{}\"", shown(key)))?, asked))
+}
+
+fn old_pem_key(pem: &[u8], passwords: Option<&[Vec<u8>]>) -> Result<Option<PrivateKeyDer<'static>>, String> {
+    let Some(passwords) = passwords else { return twinx_engine::tls_keys::no_password(pem).map_or(Ok(None), |e| Err(e.to_string())) };
+    let Some((name, der)) = twinx_engine::tls_keys::decrypted(pem, passwords)? else { return Ok(None) };
+    Ok(match name.as_str() {
+        "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(der.into())),
+        "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(der.into())),
+        "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(der.into())),
+        _ => None,
+    })
 }
 
 pub use twinx_engine::tls::{certificate_path, key_path};
