@@ -295,7 +295,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 continue
             }
             Stop::No | Stop::Yes if going.explained && env.denied() => Answer::Location(found),
-            Stop::No | Stop::Yes if let Some(said) = env.access().filter(|_| !going.explained && server.locations[at].level.try_files.is_some()) => {
+            Stop::No | Stop::Yes if let Some(said) = (!going.explained && server.locations[at].level.try_files.is_some()).then(|| env.access()).flatten() => {
                 out.steps.push(Step::Said(said));
                 if env.denied() { Answer::Status(403) } else { Answer::Location(found) }
             }
@@ -1154,7 +1154,7 @@ mod tests {
             Answer::Location(_) => "open".into(),
             Answer::Redirect(code, to) => format!("{code} {to}"),
         };
-        (answer, f.steps.into_iter().filter_map(|s| match s { Step::Said(s) if s.starts_with("access ") => Some(s), _ => None }).collect())
+        (answer, f.steps.into_iter().filter_map(|s| match s { Step::Said(s) if s.starts_with("access ") || s.starts_with("auth_") => Some(s), _ => None }).collect())
     }
 
     #[test]
@@ -1173,6 +1173,51 @@ mod tests {
         ] {
             let (said, steps) = from(method, RULED, target, client);
             assert_eq!((said.as_str(), steps.iter().map(String::as_str).collect::<Vec<_>>()), (answer, access.to_vec()), "{method} {target} {client:?}");
+        }
+    }
+
+    #[test]
+    fn auth_basic_and_auth_request_are_looked_at_before_try_files() {
+        let (inside, outside) = (Some("10.0.0.1"), Some("192.0.2.7"));
+        let (denied, open, basic, request) = (&["access status=403"][..], &["access unevaluated"][..], &["auth_basic unevaluated"][..], &["auth_request unevaluated"][..]);
+        let (user, ask, range) = ("auth_basic r; auth_basic_user_file u;", "auth_request /auth;", "allow 10.0.0.0/8; deny all;");
+        let app = |steps: &'static [&'static str]| if steps.is_empty() { "200 app" } else if steps == denied { "403" } else { "open" };
+        for (outer, rules, client, steps) in [
+            ("", user, None, basic), ("", ask, None, request), ("", &format!("{ask} {user}"), None, basic), (user, "", None, basic), (ask, "", None, request),
+            ("", "auth_basic off; auth_basic_user_file u;", None, &[]), ("", "auth_request off;", None, &[]), ("", "auth_basic r;", None, &[]), ("", "auth_basic_user_file u;", None, &[]),
+            (user, "auth_basic off;", None, &[]), (ask, "auth_request off;", None, &[]), (user, &format!("auth_basic off; {ask}"), None, request),
+            ("", "set $r off; auth_basic $r; auth_basic_user_file u;", None, &[]), ("", "set $r on; auth_basic $r; auth_basic_user_file u;", None, basic), ("", "auth_basic $pid; auth_basic_user_file u;", None, basic),
+            ("", &format!("{user} deny all;"), None, denied), ("", &format!("{ask} deny all;"), None, denied), ("", &format!("{user} allow all;"), None, basic),
+            ("", &format!("{user} {range}"), None, open), ("", &format!("{user} {range}"), inside, basic), ("", &format!("{ask} {range}"), inside, request), ("", &format!("{user} {range}"), outside, denied),
+            ("", &format!("satisfy any; {user} {range}"), None, basic), ("", &format!("satisfy any; {user} {range}"), inside, &[]), ("", &format!("satisfy any; {user} {range}"), outside, basic),
+            ("", &format!("satisfy any; {ask} {range}"), None, request), ("", &format!("satisfy any; {ask} {range}"), inside, &[]), ("", &format!("satisfy any; {ask} {range}"), outside, request),
+            ("", &format!("satisfy any; {user} allow 10.0.0.0/8;"), None, basic), ("", &format!("satisfy any; {user} allow 10.0.0.0/8;"), inside, &[]), ("", &format!("satisfy any; {user} allow 10.0.0.0/8;"), outside, basic),
+            ("", &format!("satisfy any; {user} allow 10.0.0.0/8; allow all;"), None, &[]), ("", &format!("satisfy any; {user} deny all;"), None, basic), ("", &format!("satisfy any; {user}"), None, basic),
+            ("", &format!("satisfy any; auth_basic off; auth_basic_user_file u; {range}"), outside, open),
+        ] {
+            let conf = format!("{outer} location / {{ {rules} try_files $uri @app; }} location @app {{ auth_basic off; auth_request off; return 200 app; }}");
+            let (said, found) = from("GET", &conf, "/x", client);
+            assert_eq!((said.as_str(), found.iter().map(String::as_str).collect::<Vec<_>>()), (app(steps), steps.to_vec()), "{conf} {client:?}");
+        }
+    }
+
+    #[test]
+    fn auth_basic_in_a_taken_limit_except_or_after_an_if_that_returns() {
+        let conf = "location /limit { limit_except GET { auth_basic r; auth_basic_user_file u; } try_files $uri @app; } location /off { auth_basic r; auth_basic_user_file u; limit_except GET { auth_basic off; } try_files $uri @app; } location /if { if ($arg_a) { return 200 a; } auth_basic r; auth_basic_user_file u; auth_request /auth; try_files $uri @app; } location @app { return 200 app; }";
+        let basic = &["auth_basic unevaluated"][..];
+        for (method, target, answer, steps) in [
+            ("GET", "/limit", "200 app", &[][..]), ("POST", "/limit", "open", basic), ("GET", "/off", "open", basic), ("POST", "/off", "open", &[]),
+            ("GET", "/if?a=1", "200 a", &[]), ("GET", "/if", "open", basic),
+        ] {
+            let (said, found) = from(method, conf, target, None);
+            assert_eq!((said.as_str(), found.iter().map(String::as_str).collect::<Vec<_>>()), (answer, steps.to_vec()), "{method} {target}");
+        }
+    }
+
+    #[test]
+    fn a_location_without_try_files_says_nothing_of_auth_basic_and_auth_request() {
+        for rules in ["auth_basic r; auth_basic_user_file u;", "auth_request /auth;"] {
+            assert_eq!(from("GET", &format!("location / {{ {rules} proxy_pass http://127.0.0.1:81; }}"), "/x", None), ("open".into(), Vec::new()), "{rules}");
         }
     }
 

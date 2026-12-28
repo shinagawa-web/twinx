@@ -1628,6 +1628,22 @@ mod tests {
     }
 
     #[test]
+    fn a_password_or_a_subrequest_is_asked_for_before_try_files() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nauth_basic_user_file u;\nlocation /b {\nauth_basic r;\ntry_files $uri @app;\n}\nlocation /r {\nauth_request /auth;\ntry_files $uri @app;\n}\nlocation /off {\nauth_basic off;\nauth_request off;\ntry_files $uri @app;\n}\nlocation /deny {\nauth_basic r;\ndeny all;\ntry_files $uri @app;\n}\nlocation /any {\nsatisfy any;\nauth_basic r;\nallow 10.0.0.0/8;\ndeny all;\ntry_files $uri @app;\n}\nlocation @app {\nreturn 200 app;\n}\n}\n}\n"));
+        let ask = |path: &str, client: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}","files":[]{client}}}"#));
+        let app = r#""answer":{"status":200,"text":"app","location":null}"#.to_string();
+        let open = |path: &str, by: &str, line: u32| format!(r#""not_evaluated":[{{"name":"try_files","value":"$uri @app","file":"m","line":{line}}}],"steps":["location {path}","{by} unevaluated"],"answer":{{"status":null,"text":null,"location":null}},"may_differ":true"#);
+        for (path, client, expected) in [
+            ("/b", "", open("/b", "auth_basic", 8)), ("/r", "", open("/r", "auth_request", 12)), ("/off", "", app.clone()),
+            ("/deny", "", r#""access status=403"],"answer":{"status":403,"text":null,"location":null}"#.into()),
+            ("/any", "", open("/any", "auth_basic", 29)), ("/any", r#","client":"192.0.2.7""#, open("/any", "auth_basic", 29)), ("/any", r#","client":"10.0.0.1""#, app),
+        ] {
+            let said = ask(path, client);
+            assert!(said.contains(&expected), "{said}");
+        }
+    }
+
+    #[test]
     fn a_matching_location_if_gives_the_if_level_settings() {
         let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation /a/ {\nadd_header X loc;\nif ($arg_q) {\nroot /q;\nadd_header X if;\n}\n}\n}\n}\n"));
         let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
