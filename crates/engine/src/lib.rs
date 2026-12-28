@@ -41,6 +41,7 @@ pub mod pass;
 pub mod openssl_ciphers;
 pub mod pattern;
 pub mod piece;
+pub mod place;
 pub mod referer;
 pub mod refused;
 pub mod report;

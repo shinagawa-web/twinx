@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::browser::REFUSED_SILENTLY;
@@ -6,6 +7,7 @@ use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, level, read
 use crate::directive_checks::{Refusal, nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
+use crate::place;
 use crate::refused::Refused;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,11 +18,7 @@ pub struct Said {
 
 impl From<String> for Said {
     fn from(text: String) -> Said {
-        let placed = text.rsplit_once(" in ").and_then(|(message, at)| {
-            let (file, digits) = at.rsplit_once(':')?;
-            let line = digits.parse::<u64>().ok().filter(|n| n.to_string() == digits)?;
-            Some(Said { message: message.to_string(), at: Some((file.to_string(), line)) })
-        });
+        let placed = place::line(&text).map(|(message, file, line)| Said { message: message.to_string(), at: Some((file.to_string(), line)) });
         placed.unwrap_or(Said { message: text, at: None })
     }
 }
@@ -46,6 +44,7 @@ pub struct Report {
     pub advice: Vec<Said>,
     pub start: Vec<Said>,
     pub refused: bool,
+    pub read: BTreeSet<String>,
 }
 
 pub struct Analysis<T> {
@@ -54,6 +53,7 @@ pub struct Analysis<T> {
     pub answer: Result<T, Refused>,
     pub notes: Vec<Note>,
     pub warnings: Vec<String>,
+    pub read: BTreeSet<String>,
 }
 
 pub fn check(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host) -> Report {
@@ -166,7 +166,8 @@ fn affinity_lines(cpus: &[usize], present: usize) -> impl Iterator<Item = String
 }
 
 fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Report {
-    let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings } = analysis;
+    let Analysis { included, wrapped, answer, mut notes, warnings: read_warnings, read } = analysis;
+    let _among = place::among(read.clone());
     let said = |list: Vec<String>| list.into_iter().map(Said::from).collect::<Vec<_>>();
     let placed = |list: Vec<(String, String)>| list.into_iter().map(|(at, what)| Said::from(if at.is_empty() { what } else { format!("{what} in {at}") })).collect::<Vec<_>>();
     let (mut error, ignored, warnings, conflicts, advice, mut start) = match answer {
@@ -194,7 +195,7 @@ fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Re
     if let Some(e) = &silent { notes.push(Note::new(e.at.as_ref().map_or(String::new(), |(file, line)| format!("{file}:{line}")), e.message.as_str())) }
     let refused = error.is_some() || silent.is_some() || notes.iter().any(refuses);
     if refused { start.clear() }
-    Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, start, refused }
+    Report { included, wrapped, error, notes, ignored, warnings, conflicts, advice, start, refused, read }
 }
 
 pub fn read_inside(block: &str) -> String {
@@ -228,14 +229,19 @@ pub fn analyze<T>(text: &[u8], file: &Path, files: &impl Files, host: &dyn Host,
 pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Files, host: &dyn Host, read: impl FnOnce(&[Directive], &Path, &dyn Host, Vec<Note>) -> (Result<T, Refused>, Vec<Note>)) -> Analysis<T> {
     let dir = file.parent().unwrap_or(Path::new(""));
     let (globals, error) = read_parameter(globals, dir, files);
+    let mut names: BTreeSet<String> = globals.read.iter().map(|(file, _)| file.display().to_string()).chain([file.display().to_string()]).collect();
     if let Some(e) = error {
+        let _among = place::among(names.clone());
         let mut warnings = Vec::new();
         let e = crate::check::refusal_noting(&globals.directives, Context::Main, Some((host, dir)), &mut warnings).unwrap_or(e);
-        return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: Vec::new(), warnings }
+        return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes: Vec::new(), warnings, read: names }
     }
     let after_globals = |main: Vec<Directive>| globals.directives.iter().cloned().chain(main).collect::<Vec<_>>();
     let mut notes = Notes::taking();
-    let parsed = match read_noting(text, file, dir, files, &mut notes) {
+    let parsed = read_noting(text, file, dir, files, &mut notes);
+    names.extend(std::mem::take(&mut notes.read));
+    let _among = place::among(names.clone());
+    let parsed = match parsed {
         Ok(p) => p,
         Err(e) => {
             let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
@@ -244,7 +250,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
             let main = after_globals(read.directives);
             let notes = notes.into_vec();
             let e = Some(&main).filter(|m| wrapping(m).is_none()).and_then(|m| missing_module(m, Some(&e), &notes)).map_or(e, |(e, earlier)| { warnings = earlier; e });
-            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes, warnings }
+            return Analysis { included: 0, wrapped: None, answer: Err(e.into()), notes, warnings, read: names }
         }
     };
     let included = globals.read.len() + parsed.read.len();
@@ -280,7 +286,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
         }
         if let Some((error, warnings)) = missing_module(&main, error.as_deref(), &notes) { answer = Err(Refused { error, warnings }) }
     }
-    Analysis { included, wrapped, answer, notes, warnings }
+    Analysis { included, wrapped, answer, notes, warnings, read: names }
 }
 
 #[cfg(test)]
@@ -356,9 +362,9 @@ pub(crate) mod tests {
     #[test]
     fn a_file_without_http_or_events_is_read_as_an_http_block() {
         let site = "server {\nlisten 127.0.0.1:8080;\n}\n";
-        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: started("1.30.6", 1), refused: false };
+        let clean = Report { included: 0, wrapped: Some("http"), error: None, notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: started("1.30.6", 1), refused: false, read: ["/c/t.conf".to_string()].into() };
         assert_eq!(checked(site, Vec::new()), clean);
-        assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, ..clean });
+        assert_eq!(checked("events { }\nhttp {\ninclude a.conf;\n}\n", vec![("/c/a.conf", site)]), Report { included: 1, wrapped: None, read: ["/c/t.conf", "/c/a.conf"].map(String::from).into(), ..clean });
         let refused = checked("server {\nlisten 127.0.0.1:8080;\n}\nproxy_timeout 1s;\n", Vec::new());
         assert_eq!((refused.wrapped, refused.refused, refused.error), (Some("http"), true, Some(said("\"proxy_timeout\" directive is not allowed here", "/c/t.conf", 4))));
         assert_eq!(refused.notes, [Note::new("/c/t.conf:1", "read as the inside of \"http\": the file has no http, events, stream or mail block")]);
@@ -1571,6 +1577,44 @@ pub(crate) mod tests {
             let said = Said::from(text.to_string());
             assert_eq!((said.to_string(), said.at), (text.to_string(), at));
         }
+    }
+
+    #[test]
+    fn a_place_in_a_directory_with_in_in_its_name_is_whole() {
+        const MAIN: &str = "/srv/sites in use/nginx.conf";
+        const SITE: &str = "/srv/sites in use/more in it/a.conf";
+        let error = |main: &str, text: &str, site: &'static str| {
+            let files = Mem(vec![(SITE, site)]);
+            let report = check(text.as_bytes(), Path::new(main), &files, &Holding(&files, Literals.cpus()));
+            assert!(report.refused, "{main} {text}");
+            (report.error, report.warnings)
+        };
+        let including = |main: &str, site| error(main, "events { }\nhttp {\ninclude \"/srv/sites in use/more in it/a.conf\";\n}\n", site);
+        for main in [MAIN, "/c/t.conf", "sites in use/t.conf"] {
+            for (name, message) in [("nosuch", "unknown directive \"nosuch\""), ("\"x in y:7\"", "unknown directive \"x in y:7\"")] {
+                assert_eq!(error(main, &format!("events {{ }}\nhttp {{\n{name} on;\n}}\n"), "").0, Some(said(message, main, 3)), "{main}");
+            }
+            let map = "events { }\nhttp {\nmap $uri $a {\nhostnames;\n\"a in b:5\" 1;\n\"a in b:5\" 2;\n}\n}\n";
+            assert_eq!(error(main, map, "").0, Some(said("conflicting parameter \"a in b:5\"", main, 6)), "{main}");
+            assert_eq!(error(main, "events { }\nhttp {\n", "").0, Some(said("unexpected end of file, expecting \"}\"", main, 3)), "{main}");
+            assert_eq!(including(main, "\nnosuch on;").0, Some(said("unknown directive \"nosuch\"", SITE, 2)), "{main}");
+            assert_eq!(including(main, "\n\"x in y:7\" on;").0, Some(said("unknown directive \"x in y:7\"", SITE, 2)), "{main}");
+            assert_eq!(including(main, "\n}").0, Some(said("unexpected \"}\"", SITE, 2)), "{main}");
+            let http2 = "\nserver { listen 127.0.0.1:8080 http2; }\nnosuch on;";
+            let deprecated = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead";
+            assert_eq!(including(main, http2), (Some(said("unknown directive \"nosuch\"", SITE, 3)), vec![said(deprecated, SITE, 2)]), "{main}");
+            let variable = Said { message: "unknown \"nosuch\" variable".into(), at: None };
+            assert_eq!(including(main, "server { return 200 $nosuch; }").0, Some(variable), "{main}");
+        }
+    }
+
+    #[test]
+    fn an_error_without_a_place_keeps_an_in_with_digits_of_its_message() {
+        let report = checked("events { }\nhttp {\ninclude \"/c/a in b:5\";\n}\n", vec![("/c/a in b:5", "server { return 200 $nosuch; }")]);
+        assert_eq!(report.error, Some(Said { message: "unknown \"nosuch\" variable".into(), at: None }));
+        let _among = place::among(["/c/t.conf".to_string()].into());
+        let text = "host not found in upstream:80".to_string();
+        assert_eq!(Said::from(text.clone()), Said { message: text, at: None });
     }
 
     #[test]

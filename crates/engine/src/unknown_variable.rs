@@ -25,7 +25,7 @@ pub fn first_in_http(main: &[Directive], http: &Directive, error: String) -> Str
     if !crate::conf::unplaced(error.clone()).ends_with("\" variable") || !error.starts_with("unknown \"") { return error }
     let block = main.iter().position(|d| d.name == "http" && d.at == http.at).and_then(|i| Some((&main[..i], main[i].block.as_deref()?)));
     let Some(first) = block.and_then(|(before, block)| in_http(before, block)) else { return error };
-    error.rsplit_once(" in ").map_or(first.clone(), |(_, at)| format!("{first} in {at}"))
+    crate::place::cut(&error).map_or(first.clone(), |(_, at)| format!("{first} in {at}"))
 }
 
 pub fn in_filters_and_memcached(main: &[Directive], http: &Directive) -> Option<String> {

@@ -244,6 +244,7 @@ fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of:
     let mut parsed = Parsed::default();
     let error = walk(text, FILE_BUFFER, 0, false, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
     parsed.warnings = std::mem::take(&mut notes.warnings);
+    notes.read = parsed.read.iter().map(|(file, _)| file.display().to_string()).collect();
     (parsed, error)
 }
 
@@ -366,6 +367,7 @@ pub struct Notes {
     blocks: Vec<Open>,
     top: Counts,
     warnings: Vec<String>,
+    pub(crate) read: Vec<String>,
     geo: GeoBlock,
 }
 

@@ -99,7 +99,7 @@ pub fn host_key(main: &[Directive], error: &str) -> Option<Missing> {
 
 impl Missing {
     fn after(&self, main: &[Directive], error: &str) -> bool {
-        let Some((message, at)) = error.rsplit_once(" in ") else { return false };
+        let Some((message, at)) = crate::place::cut(error) else { return false };
         let mut all = Vec::new();
         places(main, &mut all);
         let named: Vec<usize> = (0..all.len()).filter(|&i| all[i].1 == at && message.contains(&format!("\"{}\"", all[i].0))).collect();

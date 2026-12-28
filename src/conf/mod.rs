@@ -45,6 +45,7 @@ pub fn check_loading(text: &[u8], file: &Path, files: &impl twinx_engine::config
     let names = crate::vars::Names::default();
     let mut built = ssl_build::Built::default().checking();
     let mut report = twinx_engine::report::check_loading(text, file, files, host, &mut |load, end| ssl_build::run(load, end, &names, &mut built));
+    let _among = twinx_engine::place::among(report.read.clone());
     report.warnings.extend(built.take_warnings().into_iter().map(twinx_engine::report::Said::from));
     report
 }
