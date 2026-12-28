@@ -3679,7 +3679,9 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 async fn fastcgi_answer(f: &Proxy, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
     r.shared.body_taken.set(true);
     let mut resp = fastcgi(f, level, r, client).await;
-    fastcgi_store(level, r, prefix, &mut resp);
+    if level.fastcgi_cache.is_none() {
+        store_file((level, r, prefix), &mut resp, (&level.fastcgi_store, level.fastcgi_store_access, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)), None);
+    }
     resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
     if fastcgi_hidden(level, "content-type") && !resp.generated { resp.ctype = None; }
     if level.fastcgi_force_ranges && !resp.ranges {
@@ -4102,11 +4104,15 @@ fn fastcgi_hidden(level: &Level, name: &str) -> bool {
     (HIDDEN.iter().any(|h| h.eq_ignore_ascii_case(name)) || level.fastcgi_hide_header.iter().any(is)) && !level.fastcgi_pass_header.iter().any(is)
 }
 
-fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) {
-    let Some(to) = level.fastcgi_store.as_ref().filter(|_| level.fastcgi_cache.is_none() && r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && !resp.from_cache) else { return };
+fn store_file((level, r, prefix): (&Level, &Request, &str), resp: &mut Response, (to, access, temp): (&Option<Option<Template>>, u32, (&PathBuf, &Vec<usize>)), trailers: Option<usize>) {
+    let Some(to) = to.as_ref().filter(|_| r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && !resp.from_cache) else { return };
     let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
     let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-    let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), ..Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime }) };
+    let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), raw: Kept { trailers, ..Kept::default() }, ..Store::file(StoreFile { path, temp: (temp.0.clone(), temp.1.clone()), access, mtime }) };
+    store_body(resp, store);
+}
+
+fn store_body(resp: &mut Response, store: Store) {
     if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
 }
 
@@ -4276,14 +4282,14 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut stalled;
     let mut torn;
     let mut broken = None;
-    let refuses = |(headers, _, status): &(crate::vars::Lines, usize, u16), seen: &Seen| !level.fastcgi_no_cache.is_empty() && {
+    let refuse = |(headers, _, status): &(crate::vars::Lines, usize, u16), seen: &Seen| !level.fastcgi_no_cache.is_empty() && {
         let statuses = format!("{}{status}", &seen.statuses[..seen.last]);
-        let (ctype, fields) = if tests_head(&level.fastcgi_no_cache) {
+        let mut sent = Sent { status: *status, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses), ..Sent::default() };
+        refuses(&level.fastcgi_no_cache, (level, r), &mut sent, |_| {
             let ctype = headers.named("content-type").next().filter(|_| !fastcgi_hidden(level, "content-type")).map(|v| v.to_string().into());
             let fields = fastcgi_fields(headers).into_iter().filter(|h| !fastcgi_hidden(level, &h.0)).collect();
-            head_sent(level, r, Response { status: *status, ctype, headers: fields, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses.clone()), upstream_time: Some(seen.times.clone()), upstream_bytes: Some(seen.bytes.clone()), ..Response::default() })
-        } else { Default::default() };
-        any_set(&level.fastcgi_no_cache, r, &Sent { status: *status, ctype, headers: fields, upstream: headers.clone(), upstream_addr: Some(seen.addrs.clone()), upstream_status: Some(statuses), ..Sent::default() })
+            Response { ctype, headers: fields, upstream_time: Some(seen.times.clone()), upstream_bytes: Some(seen.bytes.clone()), ..Response::default() }
+        })
     };
     let redirects = |head: &crate::vars::Lines| !ignored("x-accel-redirect") && head.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect"));
     let mut refused;
@@ -4412,7 +4418,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     if over && !(sending && waits(&out)) { headed = false; return Ok(true) }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
-                    if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
+                    if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuse(h, &seen)); }
                     let unstored = stored.is_none() || refused == Some(true);
                     if invalid.is_some() && head.is_none() { return Ok(false) }
                     let room = if head.is_some() { 16384 } else { header_room(level.fastcgi_buffer_size, received - emptied, 16384) };
@@ -4500,7 +4506,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let again = status.filter(|&s| tries > 0 && next(Cause::Answered(s), true));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { failed.set(Cause::Answered(s)); continue }
-        if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
+        if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuse(h, &seen)); }
         let Some((headers, at, status)) = head else {
             let cause = if big || caught || malformed.is_some() || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
             fail(cause);
@@ -6740,14 +6746,19 @@ fn head_sent(level: &Level, r: &Request, mut head: Response) -> (Option<Cow<'sta
     (head.ctype, head.headers)
 }
 
+fn refuses(conditions: &[Template], (level, r): (&Level, &Request), sent: &mut Sent, head: impl FnOnce(&Sent) -> Response) -> bool {
+    if tests_head(conditions) {
+        let head = Response { status: sent.status, upstream: sent.upstream.clone(), upstream_addr: sent.upstream_addr.clone(), upstream_status: sent.upstream_status.clone(), proxy_host: sent.proxy_host.clone(), ..head(sent) };
+        (sent.ctype, sent.headers) = head_sent(level, r, head);
+    }
+    any_set(conditions, r, sent)
+}
+
 fn proxy_no_cache(level: &Level, r: &Request, resp: &mut Response) -> bool {
     if level.proxy_no_cache.is_empty() { return false }
     use std::mem::take;
-    let (ctype, headers) = if tests_head(&level.proxy_no_cache) {
-        head_sent(level, r, Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), unconditional: resp.unconditional, ..Response::default() })
-    } else { Default::default() };
-    let sent = Sent { status: resp.status, ctype, headers, upstream: take(&mut resp.upstream), upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), proxy_host: resp.proxy_host.take(), ..Sent::default() };
-    let set = any_set(&level.proxy_no_cache, r, &sent);
+    let mut sent = Sent { status: resp.status, upstream: take(&mut resp.upstream), upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), proxy_host: resp.proxy_host.take(), ..Sent::default() };
+    let set = refuses(&level.proxy_no_cache, (level, r), &mut sent, |sent| Response { ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream_time: sent.upstream_time.clone(), upstream_bytes: sent.upstream_bytes.clone(), unconditional: resp.unconditional, ..Response::default() });
     (resp.upstream, resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (sent.upstream, sent.upstream_addr, sent.upstream_status, sent.upstream_time, sent.upstream_bytes, sent.proxy_host);
     set
 }
@@ -7393,12 +7404,9 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
             }
             Ok(store) => Store { raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, ..store },
         };
-        if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
-    } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
-        let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
-        let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
-        let store = Store { log: (level.error_log.clone(), r.shared.number, About(r, "", None).to_string()), raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, ..Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime }) };
-        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put_body(&resp.body); }
+        if !unsatisfiable { store_body(&mut resp, store); }
+    } else if cache.is_none() {
+        store_file((level, r, prefix), &mut resp, (&level.proxy_store, level.proxy_store_access, (&level.proxy_temp_path, &level.proxy_temp_levels)), kept_trailers(level));
     }
     if r.shared.updater { finish_discarding(&mut resp, (level, r)).await; }
     if level.proxy_force_ranges && !resp.ranges {
