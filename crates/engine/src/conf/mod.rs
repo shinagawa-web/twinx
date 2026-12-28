@@ -230,6 +230,13 @@ pub struct ServerOf<K: kind::Kind> {
     pub tables: K::Tables,
 }
 
+impl<K: kind::Kind> ServerOf<K> {
+    pub fn tcp_default(&self, address: &K::Addr) -> bool {
+        let count = |defaults: &[K::Addr]| defaults.iter().filter(|a| *a == address).count();
+        count(&self.defaults) > count(&self.quic_defaults)
+    }
+}
+
 #[derive(Debug)]
 pub struct ConfigOf<K: kind::Kind> {
     pub daemon: bool,

@@ -2511,7 +2511,7 @@ fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Ses
     match host {
         Some(host) => !ssl.server_name.eq_ignore_ascii_case(host),
         None => {
-            let mut here = config.servers.iter().filter(|s| if ssl.quic { s.sockets.contains(&(listen, true)) } else { s.listen.contains(&listen) });
+            let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
             let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
             (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
         }

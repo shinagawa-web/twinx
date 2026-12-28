@@ -49,7 +49,7 @@ pub trait Env: Values {
     fn searched(&self, _: &std::path::Path) -> bool { self.file("/", 'e').is_some() }
     fn picked(&mut self, uri: String, target: String) { self.redirect(uri, target) }
     fn denied(&self) -> bool { false }
-    fn access(&self) -> Option<String> { None }
+    fn access(&self) -> Vec<String> { Vec::new() }
     fn rewritten(&self) -> bool { false }
     fn searching(&mut self) {}
     fn log(&mut self, severity: &str, message: &str);
@@ -592,7 +592,7 @@ impl Env for Asked {
         self.access == Access::Denied
     }
 
-    fn access(&self) -> Option<String> {
+    fn access(&self) -> Vec<String> {
         let basic = || self.realm.as_ref().is_some_and(|t| render(t, self).known() != Some("off")).then_some("auth_basic unevaluated");
         let auth = || basic().or(self.auth_request.then_some("auth_request unevaluated"));
         let said = match self.access {
@@ -602,7 +602,7 @@ impl Env for Asked {
             Access::Unevaluated => Some("access unevaluated"),
             Access::Allowed => auth(),
         };
-        said.map(String::from)
+        said.map(String::from).into_iter().collect()
     }
 
     fn searching(&mut self) {

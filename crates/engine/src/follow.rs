@@ -295,8 +295,8 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 continue
             }
             Stop::No | Stop::Yes if going.explained && env.denied() => Answer::Location(found),
-            Stop::No | Stop::Yes if let Some(said) = (!going.explained && server.locations[at].level.try_files.is_some()).then(|| env.access()).flatten() => {
-                out.steps.push(Step::Said(said));
+            Stop::No | Stop::Yes if !going.explained && server.locations[at].level.try_files.is_some() && !env.access().is_empty() => {
+                out.steps.extend(env.access().into_iter().map(Step::Said));
                 if env.denied() { Answer::Status(403) } else { Answer::Location(found) }
             }
             Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, &mut out.steps), |_| None) {
@@ -421,7 +421,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
     let tf = level.try_files.as_deref()?;
     if going.explained {
         going.accessed = true;
-        said.extend(env.access().map(Step::Said));
+        said.extend(env.access().into_iter().map(Step::Said));
     }
     let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
     if crate::try_files::alias_refused(level, !going.valid) {
