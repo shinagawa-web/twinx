@@ -176,9 +176,8 @@ like(range('/force'), qr/ 206 .*\x0d\x0a\x0d\x0a234$/s, 'force ranges');
 
 abort('/abort');
 abort('/noabort');
-select undef, undef, undef, 3;
 
-my $log = $t->read_file('abort.log');
+my $log = wait_log($t, qr!^/abort \d+$!m, qr!^/noabort \d+$!m);
 like($log, qr!^/abort 499$!m, 'no ignore client abort');
 like($log, qr!^/noabort 200$!m, 'ignore client abort');
 
@@ -229,6 +228,19 @@ Host: localhost
 Range: bytes=2-4
 
 EOF
+}
+
+sub wait_log {
+	my ($t, @lines) = @_;
+	my $log = '';
+
+	for (1 .. 200) {
+		$log = $t->read_file('abort.log');
+		last unless grep { $log !~ $_ } @lines;
+		select undef, undef, undef, 0.05;
+	}
+
+	return $log;
 }
 
 sub abort {
