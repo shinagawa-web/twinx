@@ -86,29 +86,161 @@ impl Vars {
     }
 }
 
-pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
-    let (mut pieces, mut text, mut at) = (Vec::new(), Vec::new(), 0);
-    while let Some(i) = find(&body[at..], b"<!--#") {
-        text.extend_from_slice(&body[at..at + i]);
-        let start = at + i + 5;
-        match command(&body[start..], value_len) {
-            Ok((piece, used)) => {
-                if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
-                pieces.push(piece);
-                at = start + used;
+const OPEN: &[u8] = b"<!--#";
+const CLOSE: &[u8] = b"-->";
+const NAME_LEN: usize = 32;
+
+enum Step { Start, Name, After { spaced: bool }, Dash, Dashes, Key, Equals, Quote, Value { quote: u8, quoted: bool }, Broken(String) }
+
+struct Command { step: Step, word: Vec<u8>, name: String, key: String, params: Vec<(String, String)>, close: Option<usize> }
+
+impl Command {
+    fn new() -> Command {
+        Command { step: Step::Start, word: Vec::new(), name: String::new(), key: String::new(), params: Vec::new(), close: None }
+    }
+
+    fn word(&mut self) -> String { crate::vars::text(&std::mem::take(&mut self.word)).to_string() }
+
+    fn take(&mut self, c: u8, value_len: usize) -> Result<bool, String> {
+        use crate::vars::text;
+        let blank = matches!(c, b' ' | b'\r' | b'\n' | b'\t');
+        let symbol = || format!("unexpected \"{}\" symbol", text(&[c]));
+        match self.step {
+            Step::Start | Step::Equals | Step::Quote if blank => {}
+            Step::Start => { self.word.push(c); self.step = Step::Name }
+            Step::Name if blank || c == b'-' => {
+                self.name = self.word();
+                self.step = Step::After { spaced: false };
+                return self.take(c, value_len);
             }
-            Err(said) => match find(&body[start..], b"-->") {
-                Some(end) => {
-                    if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
-                    pieces.push(Piece::Invalid(said));
-                    at = start + end + 3;
+            Step::Name => {
+                self.word.push(c);
+                if self.word.len() > NAME_LEN { return Err(format!("the \"{}...\" SSI command is too long", text(&self.word))) }
+            }
+            Step::After { .. } if blank => self.step = Step::After { spaced: true },
+            Step::After { .. } if c == b'-' => self.step = Step::Dash,
+            Step::After { spaced: false } => {
+                let last = self.params.last().map(|(key, value)| format!(" after \"{value}\" value of \"{key}\" parameter")).unwrap_or_default();
+                return Err(format!("{}{last} in \"{}\" SSI command", symbol(), self.name));
+            }
+            Step::After { spaced: true } => { self.word.push(c); self.step = Step::Key }
+            Step::Dash if c == b'-' => self.step = Step::Dashes,
+            Step::Dashes if c == b'>' => return Ok(true),
+            Step::Dash | Step::Dashes => return Err(format!("{} in \"{}\" SSI command", symbol(), self.name)),
+            Step::Key if blank || c == b'-' || c == b'=' => {
+                self.key = self.word();
+                self.step = Step::Equals;
+                return self.take(c, value_len);
+            }
+            Step::Key => {
+                self.word.push(c);
+                if self.word.len() > NAME_LEN { return Err(format!("too long \"{}...\" parameter in \"{}\" SSI command", text(&self.word), self.name)) }
+            }
+            Step::Equals if c == b'=' => self.step = Step::Quote,
+            Step::Equals => return Err(format!("{} after \"{}\" parameter in \"{}\" SSI command", symbol(), self.key, self.name)),
+            Step::Quote if c == b'"' || c == b'\'' => self.step = Step::Value { quote: c, quoted: false },
+            Step::Quote => return Err(format!("{} before value of \"{}\" parameter in \"{}\" SSI command", symbol(), self.key, self.name)),
+            Step::Value { quote, quoted: false } if c == quote => {
+                let value = self.word();
+                self.params.push((std::mem::take(&mut self.key), value));
+                self.step = Step::After { spaced: false };
+            }
+            Step::Value { quote, quoted } => {
+                let full = self.word.len() == value_len;
+                self.word.push(c);
+                if full { return Err(format!("too long \"{}...\" value of \"{}\" parameter in \"{}\" SSI command", text(&self.word), self.key, self.name)) }
+                self.step = Step::Value { quote, quoted: c == b'\\' && !quoted };
+            }
+            Step::Broken(_) => {}
+        }
+        Ok(false)
+    }
+}
+
+pub struct Parser { value_len: usize, held: Vec<u8>, from: usize, at: usize, command: Option<Command> }
+
+impl Parser {
+    pub fn new(value_len: usize) -> Parser {
+        Parser { value_len, held: Vec::new(), from: 0, at: 0, command: None }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        self.held.extend_from_slice(bytes);
+        self.scan(&mut pieces);
+        self.held.drain(..self.from);
+        self.at -= self.from;
+        self.from = 0;
+        pieces
+    }
+
+    pub fn finish(mut self) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        while let Some(close) = self.command.as_ref().and_then(|c| c.close) {
+            pieces.push(Piece::Invalid(None));
+            self.resume(close);
+            self.scan(&mut pieces);
+        }
+        add_text(&mut pieces, &self.held[self.from..]);
+        pieces
+    }
+
+    fn resume(&mut self, used: usize) {
+        self.from += used;
+        self.at = self.from;
+        self.command = None;
+    }
+
+    fn scan(&mut self, pieces: &mut Vec<Piece>) {
+        while self.at < self.held.len() {
+            let Some(command) = &mut self.command else {
+                let rest = &self.held[self.from..];
+                let found = find(rest, OPEN);
+                let text = found.unwrap_or_else(|| rest.len() - (1..OPEN.len()).rev().find(|n| rest.ends_with(&OPEN[..*n])).unwrap_or(0));
+                add_text(pieces, &rest[..text]);
+                self.from += text;
+                self.at = if found.is_some() { self.from + OPEN.len() } else { self.held.len() };
+                self.command = found.map(|_| Command::new());
+                continue;
+            };
+            let taken = command.take(self.held[self.at], self.value_len);
+            self.at += 1;
+            let used = self.at - self.from;
+            if command.close.is_none() && self.held[self.from + OPEN.len()..self.at].ends_with(CLOSE) { command.close = Some(used) }
+            match taken {
+                Ok(true) => {
+                    pieces.push(Piece::Command(std::mem::take(&mut command.name), std::mem::take(&mut command.params)));
+                    self.resume(used);
+                    continue;
                 }
-                None => { text.extend_from_slice(&body[at + i..]); at = body.len() }
-            },
+                Ok(false) => {}
+                Err(said) => command.step = Step::Broken(said),
+            }
+            if let (Step::Broken(said), Some(close)) = (&mut command.step, command.close) {
+                pieces.push(Piece::Invalid(Some(std::mem::take(said))));
+                self.resume(close);
+            }
         }
     }
-    text.extend_from_slice(&body[at..]);
-    if !text.is_empty() { pieces.push(Piece::Text(text)) }
+}
+
+fn add_text(pieces: &mut Vec<Piece>, text: &[u8]) {
+    match pieces.last_mut() {
+        _ if text.is_empty() => {}
+        Some(Piece::Text(last)) => last.extend_from_slice(text),
+        _ => pieces.push(Piece::Text(text.to_vec())),
+    }
+}
+
+pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
+    let mut parser = Parser::new(value_len);
+    let mut pieces = parser.feed(body);
+    for piece in parser.finish() {
+        match piece {
+            Piece::Text(text) => add_text(&mut pieces, &text),
+            piece => pieces.push(piece),
+        }
+    }
     pieces
 }
 
@@ -122,49 +254,6 @@ pub fn written(command: &str, params: &[(String, String)]) -> Vec<u8> {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
-}
-
-fn command(b: &[u8], value_len: usize) -> Result<(Piece, usize), Option<String>> {
-    use crate::vars::text;
-    let blank = |c: &u8| matches!(c, b' ' | b'\r' | b'\n' | b'\t');
-    let space = |from: usize| from + b[from..].iter().take_while(|c| blank(c)).count();
-    let name_end = |from: usize, equals: bool| Some(from + 1 + b.get(from + 1..)?.iter().take_while(|c| !blank(c) && **c != b'-' && !(equals && **c == b'=')).count());
-    let symbol = |at: usize| b.get(at).map(|c| format!("unexpected \"{}\" symbol", text(&[*c])));
-    let start = space(0);
-    let end = name_end(start, false).ok_or(None)?;
-    if end - start > 32 { return Err(Some(format!("the \"{}...\" SSI command is too long", text(&b[start..start + 33])))) }
-    let name = text(&b[start..end]);
-    let (mut params, mut i) = (Vec::<(String, String)>::new(), end);
-    loop {
-        let after = space(i);
-        if b[after..].starts_with(b"-->") { return Ok((Piece::Command(name, params), after + 3)) }
-        if b.get(after) == Some(&b'-') {
-            let odd = after + 1 + usize::from(b.get(after + 1) == Some(&b'-'));
-            return Err(symbol(odd).map(|s| format!("{s} in \"{name}\" SSI command")));
-        }
-        if after == i {
-            let last = params.last().map(|(key, value)| format!(" after \"{value}\" value of \"{key}\" parameter")).unwrap_or_default();
-            return Err(symbol(after).map(|s| format!("{s}{last} in \"{name}\" SSI command")));
-        }
-        let key_end = name_end(after, true).ok_or(None)?;
-        if key_end - after > 32 { return Err(Some(format!("too long \"{}...\" parameter in \"{name}\" SSI command", text(&b[after..after + 33])))) }
-        let key = text(&b[after..key_end]);
-        let equals = space(key_end);
-        if b.get(equals) != Some(&b'=') { return Err(symbol(equals).map(|s| format!("{s} after \"{key}\" parameter in \"{name}\" SSI command"))) }
-        let open = space(equals + 1);
-        let quote = *b.get(open).ok_or(None)?;
-        if quote != b'"' && quote != b'\'' { return Err(symbol(open).map(|s| format!("{s} before value of \"{key}\" parameter in \"{name}\" SSI command"))) }
-        let (mut value, mut j, mut quoted) = (Vec::new(), open + 1, false);
-        loop {
-            match *b.get(j).ok_or(None)? {
-                c if c == quote && !quoted => break,
-                _ if value.len() == value_len => return Err(Some(format!("too long \"{}...\" value of \"{key}\" parameter in \"{name}\" SSI command", text(&b[open + 1..=j])))),
-                c => { quoted = c == b'\\' && !quoted; value.push(c); j += 1 }
-            }
-        }
-        params.push((key, text(&value)));
-        i = j + 1;
-    }
 }
 
 pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>, String> {
@@ -310,6 +399,76 @@ mod tests {
     fn values_longer_than_the_limit_are_invalid() {
         assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcd\" -->", 4), [Piece::Command("set".into(), vec![("var".into(), "v".into()), ("value".into(), "abcd".into())])]);
         assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcde\" -->x", 4), [Piece::Invalid(Some("too long \"abcde...\" value of \"value\" parameter in \"set\" SSI command".into())), Piece::Text(b"x".to_vec())]);
+    }
+
+    fn in_pieces<'a>(chunks: impl IntoIterator<Item = &'a [u8]>, value_len: usize) -> Vec<Piece> {
+        let (mut parser, mut fed) = (Parser::new(value_len), Vec::new());
+        for chunk in chunks { fed.extend(parser.feed(chunk)) }
+        fed.extend(parser.finish());
+        let mut joined = Vec::new();
+        for piece in fed {
+            match piece { Piece::Text(t) => add_text(&mut joined, &t), piece => joined.push(piece) }
+        }
+        joined
+    }
+
+    #[test]
+    fn a_page_cut_anywhere_gives_the_same_pieces() {
+        let long = "x".repeat(40);
+        let mut pages: Vec<String> = [
+            "a<!--#include virtual=\"/x$y\" set='v' -->b<!--#echo var=\"v\"-->",
+            "<!--#echo var=v -->z",
+            "<!--#echo var=\"a",
+            "<!--# \techo var=\"a\" -->",
+            "<!--#  -->",
+            "<!--#echo var=\"a\\\"b\" -->",
+            "<!--#set var=\"v\" value=\"abcd\" -->",
+            "<!--#set var=\"v\" value=\"abcde\" -->x",
+            "X<!--#if expr=\"$a = /(r)(?P<n>e+)/\" -->1<!--#elif expr='$b' -->2<!--#else -->3<!--#endif -->X",
+            "<!--#block name=\"one\" -->a<b<!--#endblock --><!--#include virtual=\"/n\" stub=\"one\" -->",
+            "", "<", "a<!--", "a<!-- b --><<!--#echo var='a'--><!<!-<!--", "<!--#", "<!--#-->", "<!--#a--b-->c", "<!--#a -b-->c", "<!--#a -",
+            "<!--#a b-->c", "<!--#a b = c-->d", "<!--#a b\r\n=\t'c'd-->e", "<!--#a =='c'-->e", "<!--#a b='c' d='e'",
+            "<!--#a b='-->' c -->d<!--#e -->", "<!--#a b='--><!--#c d=\"-->\" e -->f", "x<!--#a b='-->y<!--#c d='", "x<!--#a b c<!--#d -->e", "x<!--#a b c<!--#d --",
+        ].map(String::from).to_vec();
+        pages.extend([
+            format!("a<!--#{long}-->b"), format!("a<!--#{long}"), format!("a<!--#a {long}='b' -->c"), format!("a<!--#a {long}"),
+            format!("a<!--#a b='{long}' -->c"), format!("a<!--#a b='{long}"), format!("a<!--#a{} -->b", " b='c'".repeat(20)),
+        ]);
+        for page in pages.iter().map(String::as_bytes) {
+            for value_len in [0, 4, 256] {
+                let whole = parse(page, value_len);
+                for cut in 0..=page.len() {
+                    let (a, b) = page.split_at(cut);
+                    assert_eq!(in_pieces([a, b], value_len), whole, "{} cut at {cut}", page.escape_ascii());
+                }
+                assert_eq!(in_pieces(page.chunks(1), value_len), whole, "{} in single bytes", page.escape_ascii());
+            }
+        }
+    }
+
+    #[test]
+    fn text_without_a_command_is_given_out_at_once() {
+        let mut parser = Parser::new(256);
+        let (mut fed, mut given) = (0, 0);
+        for chunk in b"a < b <!-- c --> <<!--".chunks(1).cycle().take(5000) {
+            fed += chunk.len();
+            given += parser.feed(chunk).iter().map(|p| match p { Piece::Text(t) => t.len(), _ => panic!("{p:?}") }).sum::<usize>();
+            assert!(fed - given < OPEN.len());
+        }
+        assert_eq!(Parser::new(256).feed(b"abc<!--#echo var"), [Piece::Text(b"abc".to_vec())]);
+    }
+
+    #[test]
+    fn the_time_of_single_bytes_grows_with_the_length_only() {
+        const SIZE: usize = 1 << 20;
+        let filled = |start: &str, with: &str| [start.as_bytes(), &with.as_bytes().repeat(SIZE / with.len())].concat();
+        for page in [filled("", "text"), filled("", "a<!--#echo var=\"a\" -->"), filled("<!--#", " "), filled("<!--#echo var=\"", "a"), filled("<!--#a b c", "<!--#")] {
+            for value_len in [256, 2 * SIZE] {
+                let start = std::time::Instant::now();
+                assert!(!in_pieces(page.chunks(1), value_len).is_empty());
+                assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+            }
+        }
     }
 
     #[test]
