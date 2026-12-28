@@ -180,7 +180,7 @@ impl Reads {
             listen(&mut hold.reader, cx);
             return Poll::Pending;
         }
-        if buf.is_empty() && n == hold.bytes.len() { std::mem::swap(buf, &mut hold.bytes); hold.bytes.clear(); } else { buf.extend(hold.bytes.drain(..n)); }
+        if buf.is_empty() && n == hold.bytes.len() { std::mem::swap(buf, &mut hold.bytes); hold.bytes.clear(); } else { buf.extend_from_slice(&hold.bytes[..n]); hold.bytes.drain(..n); }
         let writer = hold.writer.take();
         drop(hold);
         if let Some(writer) = writer { writer.wake(); }
