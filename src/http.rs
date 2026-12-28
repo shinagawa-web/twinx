@@ -2962,17 +2962,47 @@ fn flushed((level, r): (&Level, &Request), resp: &Response, (chunked, h2): (bool
 }
 
 async fn sub_body<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Option<Vec<u8>> {
-    match sub_answer(server, r, (uri, target), vars, false, flow).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
+    match sub_answer(server, r, (uri, target), vars, (false, None), flow).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
 }
 
-async fn sub_answer<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, in_memory: bool, flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, bool, usize) {
+async fn sub_answer<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, (in_memory, stub): (bool, Option<Stub>), flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let runs = stub.as_ref().is_some_and(|stub| stub_runs(at, &resp, stub));
     let sliced = resp.slices.is_some();
     let mut logged = if sliced { sub_line(at, &done, &r.method, &mut resp, false) } else { None };
-    let got = sub_read(server, (at, &done), &mut resp, vars, in_memory, flow).await;
+    let (mut got, stubbed, limit) = sub_read(server, (at, &done), &mut resp, vars, in_memory, flow).await;
+    if let Some(stub) = stub.filter(|_| stubbed && got.is_ok()) {
+        got = stub_output(server, (at, &done), &mut resp, (stub, runs), vars, flow).await;
+    }
     if !sliced { logged = sub_line(at, &done, &r.method, &mut resp, false); }
     flow.borrow_mut().extend(logged.map(Passing::Log));
-    got
+    (got, limit)
+}
+
+struct Stub { text: Vec<u8>, ctype: Option<Cow<'static, str>> }
+
+fn unanswered(resp: &Response) -> bool { resp.status >= 300 && !resp.proxied && !resp.fastcgi }
+
+fn stub_runs(at: &Level, resp: &Response, stub: &Stub) -> bool {
+    if unanswered(resp) { return at.ssi && typed_as(&at.ssi_types, stub.ctype.as_deref()) }
+    let gzipped = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
+    let length = told_length(resp).or_else(|| (resp.rest.is_none() && resp.told.is_none() && !resp.unknown_length).then(|| resp.len()));
+    at.ssi && typed(&at.ssi_types, resp) && (length != Some(0) || gzipped || subs(at, resp))
+}
+
+fn stub_output<'b, 'a: 'b>(server: &'a Server, at: (&'b Level, &'b Request), resp: &'b mut Response, (stub, runs): (Stub, bool), vars: &'b RefCell<crate::ssi::Vars>, flow: &'b Passings<'a>) -> Included<'b> {
+    Box::pin(async move {
+        let earlier = flow.take().into_iter().filter(|s| !matches!(s, Passing::Out(_))).collect::<Vec<_>>();
+        let got = if runs {
+            if unanswered(resp) { resp.ctype = stub.ctype; }
+            ssi_answered(server, at, resp, stub.text, vars, flow).await
+        } else {
+            flow.borrow_mut().push(Passing::Out(stub.text.len()));
+            Ok(stub.text)
+        };
+        flow.borrow_mut().extend(earlier);
+        got
+    })
 }
 
 async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: &mut Response, vars: &RefCell<crate::ssi::Vars>, in_memory: bool, flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, bool, usize) {
@@ -2988,7 +3018,7 @@ async fn sub_read<'a>(server: &'a Server, (at, done): (&Level, &Request), resp: 
         return (Err(None), false, limit);
     }
     if resp.aborted { return (Err(None), false, limit); }
-    let mut stubbed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
+    let mut stubbed = unanswered(resp);
     if gzipped {
         finish(resp, (at, done)).await;
         load(done, at, resp);
@@ -3078,19 +3108,21 @@ async fn ssi_answered<'a>(server: &'a Server, at: (&Level, &Request), resp: &mut
 async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: &Sent, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
     let (mut out, mut pending, mut passed) = (Vec::new(), Vec::new(), 0);
     let (mut dates, mut errmsg) = (Dates { format: crate::ssi::TIMEFMT.to_string(), failed: Default::default() }, crate::ssi::ERROR.to_vec());
-    let (mut encoding, mut block_encoding) = (crate::ssi::Encoding::Entity, crate::ssi::Encoding::Entity);
+    let mut encoding = crate::ssi::Encoding::Entity;
     let mut state = Conditional { output: true, chosen: false, open: false, last: false };
-    let (mut blocks, mut block) = (std::collections::HashMap::new(), None::<(String, Vec<u8>)>);
+    let mut in_block = false;
     for piece in crate::ssi::parse(&body, level.ssi_value_length) {
-        let in_block = block.is_some();
         let misused = state.misused(&piece, in_block);
         if let Some(said) = &misused { ssi_fault(level, r, said) }
         let fault = |said: Option<String>| if let Some(said) = said.filter(|_| misused.is_none()) { ssi_fault(level, r, &said) };
-        let sink = match &mut block { Some((_, b)) => b, None => &mut out };
-        let unended = misused.is_some() && matches!(&piece, crate::ssi::Piece::Command(name, _) if name == "endblock");
         let done = match piece {
             crate::ssi::Piece::Command(..) if misused.is_some() => Err(()),
-            crate::ssi::Piece::Text(t) => { if state.output { sink.extend(t) } Ok(()) }
+            crate::ssi::Piece::Text(t) if in_block => { vars.borrow_mut().keep(&t); Ok(()) }
+            crate::ssi::Piece::Command(name, params) if in_block && name != "endblock" => {
+                if crate::ssi::known(&name) { vars.borrow_mut().keep(&crate::ssi::written(&name, &params)) }
+                Ok(())
+            }
+            crate::ssi::Piece::Text(t) => { if state.output { out.extend(t) } Ok(()) }
             crate::ssi::Piece::Invalid(_) if !state.output => Ok(()),
             crate::ssi::Piece::Invalid(_) => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
@@ -3110,19 +3142,12 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                 "timefmt" => { dates.format = v; Ok(()) }
                 _ => Err(()),
             }),
-            crate::ssi::Piece::Command(name, params) if name == "block" => match &params[..] {
-                [(k, v)] if k == "name" && !in_block => { block = Some((v.clone(), Vec::new())); block_encoding = crate::ssi::Encoding::Entity; Ok(()) }
-                _ => Err(()),
+            crate::ssi::Piece::Command(name, params) if name == "block" => match params.into_iter().next() {
+                Some((_, name)) => { vars.borrow_mut().open_block(name); in_block = true; Ok(()) }
+                None => Err(()),
             },
-            crate::ssi::Piece::Command(name, params) if name == "endblock" => match block.take() {
-                Some((name, body)) if params.is_empty() => { blocks.insert(name, body); Ok(()) }
-                _ => Err(()),
-            },
-            crate::ssi::Piece::Command(name, params) if in_block => match name.as_str() {
-                "echo" | "set" => ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates, &blocks), &mut block_encoding, sink).map(drop).map_err(fault),
-                _ => Err(()),
-            },
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates, &blocks), &mut encoding, &mut out) {
+            crate::ssi::Piece::Command(name, _) if name == "endblock" => if std::mem::take(&mut in_block) { Ok(()) } else { Err(()) },
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates), &mut encoding, &mut out) {
                 Ok(Some(Include { body, set: None, wait: false, steps })) => {
                     flow.borrow_mut().extend([Passing::Out(out.len() - passed), Passing::Sub(steps)]);
                     passed = out.len();
@@ -3142,7 +3167,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
             },
         };
         if dates.failed.get() { return Err(None) }
-        if done.is_err() && !level.ssi_silent_errors { block.as_mut().filter(|_| !unended).map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
+        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(&errmsg) }
     }
     flow.borrow_mut().push(Passing::Out(out.len() - passed));
     settle(&mut out, pending).await?;
@@ -3165,7 +3190,8 @@ impl Conditional {
             crate::ssi::Piece::Invalid(said) => return said.clone(),
             crate::ssi::Piece::Text(_) => return None,
         };
-        if !crate::ssi::known(name) { return (self.output && !in_block).then(|| format!("invalid SSI command: \"{name}\"")) }
+        if in_block && name != "endblock" { return None }
+        if !crate::ssi::known(name) { return self.output.then(|| format!("invalid SSI command: \"{name}\"")) }
         let within = matches!(name, "elif" | "else" | "endif");
         if !self.output && !within && name != "endblock" { return None }
         if within && (!self.open || self.last && name != "endif") { return Some(format!("invalid context of SSI command: \"{name}\"")) }
@@ -3212,7 +3238,7 @@ fn ssi_variable(server: &Server, (r, sent): (&Request, &Sent), vars: &RefCell<cr
     })
 }
 
-fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (name, params): (&str, &[(String, String)]), (vars, dates, blocks): (&'a RefCell<crate::ssi::Vars>, &Dates, &std::collections::HashMap<String, Vec<u8>>), encoding: &mut crate::ssi::Encoding, out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, Option<String>> {
+fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (name, params): (&str, &[(String, String)]), (vars, dates): (&'a RefCell<crate::ssi::Vars>, &Dates), encoding: &mut crate::ssi::Encoding, out: &mut Vec<u8>) -> Result<Option<Include<'a, 's>>, Option<String>> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(None) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(None) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -3245,7 +3271,7 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
                 Some(format!("unsafe URI \"{}\" was detected", decoded.as_ref().unwrap_or(&target)))
             })?;
             let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
-            let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or_else(|| Some(format!("\"stub\"=\"{name}\" for \"include\" not found")))).transpose()?;
+            let stub = param("stub").map(|name| vars.borrow().block(name).map(|text| Stub { text, ctype: sent.ctype.clone() }).ok_or_else(|| Some(format!("\"stub\"=\"{name}\" for \"include\" not found")))).transpose()?;
             let in_memory = param("set").is_some();
             if r.shared.depth > MAX_SUBREQUESTS {
                 if let Some(name) = param("set") { vars.borrow_mut().declare(name); }
@@ -3255,13 +3281,8 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
             let steps = Flow::default();
             let flow = steps.clone();
             let body = Box::pin(async move {
-                let (body, stubbed, limit) = sub_answer(server, r, (&uri, &target), vars, in_memory, &flow).await;
-                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })?;
-                let Some(stub) = stub.filter(|_| stubbed) else { return Ok(body) };
-                let mut steps = flow.borrow_mut();
-                steps.retain(|s| !matches!(s, Passing::Out(_)));
-                steps.insert(0, Passing::Out(stub.len()));
-                Ok(stub)
+                let (body, limit) = sub_answer(server, r, (&uri, &target), vars, (in_memory, stub), &flow).await;
+                body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait, steps }));
         }
@@ -3269,8 +3290,10 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
     Ok(None)
 }
 
-fn typed(types: &[String], resp: &Response) -> bool {
-    let ctype = resp.ctype.as_deref().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+fn typed(types: &[String], resp: &Response) -> bool { typed_as(types, resp.ctype.as_deref()) }
+
+fn typed_as(types: &[String], ctype: Option<&str>) -> bool {
+    let ctype = ctype.unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     ctype == "text/html" || types.iter().any(|t| t == "*" || *t == ctype)
 }
 
@@ -8803,7 +8826,7 @@ pub(crate) mod tests {
     #[test]
     fn ssi_stubs_stand_for_failed_includes() {
         let page = |e: &str| format!(r#"<!--#block name="one" --><!--#if expr="{e}" -->A<!--#else -->B<!--#endif --><!--#endblock -->[<!--#include virtual="/404" stub="one" -->][<!--#include virtual="/i" stub="one" -->]<!--#include virtual="/i" stub="two" -->"#);
-        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{}'; }} location /t {{ ssi on; return 200 '{}'; }} location /i {{ return 200 'i'; }} location /404 {{ return 404; }} }} }}", page("a = a"), page("a != a"));
+        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{}'; }} location /t {{ ssi on; return 200 '{}'; }} location /i {{ return 200 'i'; }} location /404 {{ ssi on; return 404; }} }} }}", page("a = a"), page("a != a"));
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| exchanged(&config.servers[0], uri).split_once("\r\n\r\n").unwrap().1.to_string();
         assert_eq!(body("/s.html"), "[A][i][an error occurred while processing the directive]");

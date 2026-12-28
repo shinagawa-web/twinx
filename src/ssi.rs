@@ -49,7 +49,7 @@ pub fn misused(command: &str, params: &[(String, String)]) -> Option<String> {
 }
 
 #[derive(Default)]
-pub struct Vars { named: HashMap<String, Vec<u8>>, captures: Vec<Vec<u8>> }
+pub struct Vars { named: HashMap<String, Vec<u8>>, captures: Vec<Vec<u8>>, blocks: Vec<(String, Vec<u8>)> }
 
 impl Vars {
     fn captured(&self, name: &str) -> Option<&Vec<u8>> {
@@ -68,6 +68,16 @@ impl Vars {
     pub fn declare(&mut self, name: &str) {
         let name = name.to_ascii_lowercase();
         if self.captured(&name).is_none() { self.named.entry(name).or_default(); }
+    }
+
+    pub fn open_block(&mut self, name: String) { self.blocks.push((name, Vec::new())) }
+
+    pub fn keep(&mut self, text: &[u8]) {
+        if let Some((_, block)) = self.blocks.last_mut() { block.extend_from_slice(text) }
+    }
+
+    pub fn block(&self, name: &str) -> Option<Vec<u8>> {
+        self.blocks.iter().find(|b| b.0 == name).map(|b| b.1.clone())
     }
 
     pub fn capture(&mut self, captures: Captures) {
@@ -100,6 +110,14 @@ pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
     text.extend_from_slice(&body[at..]);
     if !text.is_empty() { pieces.push(Piece::Text(text)) }
     pieces
+}
+
+pub fn written(command: &str, params: &[(String, String)]) -> Vec<u8> {
+    use crate::vars::raw;
+    let mut text = [b"<!--#", &*raw(command)].concat();
+    for (key, value) in params { text.extend([b" ", &*raw(key), b"=\"", &*raw(value), b"\""].concat()) }
+    text.extend(b" -->");
+    text
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
