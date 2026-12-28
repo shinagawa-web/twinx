@@ -18,8 +18,8 @@ select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http memcached rewrite/);
 
-my ($ok, $slow, $none1, $none2, $full, $stop) =
-	map { '127.0.0.1:' . port($_) } 8081 .. 8086;
+my ($ok, $slow, $none1, $none2, $full, $stop, $invalid, $missing) =
+	map { '127.0.0.1:' . port($_) } 8081 .. 8088;
 
 my $long = 'a' x 1500;
 my $huge = 'set $k aaaaaaaa; ' . 'set $k $k$k$k$k$k$k$k$k$k$k; ' x 6
@@ -56,6 +56,18 @@ my @rows = (
 		"$slow $ok", 'k', 504 ],
 	[ 'memcached_read_timeout', 'memcached_read_timeout 1s;', "$slow $ok",
 		'k', 200, qr/peer=/ ],
+	[ 'defaults', '', "$invalid $ok", 'k', 502 ],
+	[ 'memcached_next_upstream', 'memcached_next_upstream not_found;',
+		"$invalid $ok", 'k', 502 ],
+	[ 'memcached_next_upstream',
+		'memcached_next_upstream invalid_response;',
+		"$invalid $ok", 'k', 200, qr/peer=/ ],
+	[ 'defaults', '', "$missing $ok", 'k', 404 ],
+	[ 'memcached_next_upstream',
+		'memcached_next_upstream invalid_response;',
+		"$missing $ok", 'k', 404 ],
+	[ 'memcached_next_upstream', 'memcached_next_upstream not_found;',
+		"$missing $ok", 'k', 200, qr/peer=/ ],
 );
 
 my ($upstreams, $locations) = ('', '');
@@ -98,12 +110,16 @@ $t->run_daemon(\&memcached_fake_daemon, port(8081), 0);
 $t->run_daemon(\&memcached_fake_daemon, port(8082), 2);
 $t->run_daemon(\&full_queue_daemon, port(8085), $t->testdir());
 $t->run_daemon(\&stopped_daemon, port(8086));
+$t->run_daemon(\&memcached_fake_daemon, port(8087), 0, 'ERROR');
+$t->run_daemon(\&memcached_fake_daemon, port(8088), 0, 'END');
 
 $t->plan(scalar @rows)->run();
 
 $t->waitforsocket($ok);
 $t->waitforsocket($slow);
 $t->waitforsocket($stop);
+$t->waitforsocket($invalid);
+$t->waitforsocket($missing);
 for (1 .. 50) {
 	last if -e $t->testdir() . '/full';
 	select undef, undef, undef, 0.1;
@@ -147,7 +163,7 @@ sub keepalive_timer {
 }
 
 sub memcached_fake_daemon {
-	my ($port, $delay) = @_;
+	my ($port, $delay, $reply) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -178,7 +194,8 @@ sub memcached_fake_daemon {
 				[ $client->sockhost(), $client->sockport() ]);
 			my $v = 'peer=' . $client->peerhost() . " ka=$ka";
 
-			print $client "VALUE $key 0 " . length($v) . CRLF
+			print $client defined $reply ? $reply . CRLF
+				: "VALUE $key 0 " . length($v) . CRLF
 				. $v . CRLF . 'END' . CRLF;
 		}
 
