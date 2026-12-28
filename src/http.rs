@@ -2828,13 +2828,13 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
         for op in &level.auth_request_set {
             if let Op::Set(name, value) = op {
                 let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default() });
-                to.trade_vars(&done);
+                to.shared.trade_vars(&done.shared);
                 store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
-                to.trade_vars(&done);
+                to.shared.trade_vars(&done.shared);
             }
         }
     }
-    to.trade_vars(moved.as_deref().unwrap_or(&sub));
+    to.shared.trade_vars(&moved.as_deref().unwrap_or(&sub).shared);
     if let Some(moved) = moved.as_mut() { moved.recycle(); }
     sub.recycle();
     recycle_tries((resp.upstream_addr.take(), resp.upstream_status.take(), resp.upstream_time.take(), resp.upstream_bytes.take()));
@@ -2845,7 +2845,9 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
 
 #[cfg(test)]
 async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Response>, &'a Level, Request) {
-    subrequest_at(server, to, uri, uri, true).await
+    let mut sub = subrequest_of(to, uri, uri);
+    let (resp, at, moved) = run_subrequest(server, &mut sub, true).await;
+    (resp, at, moved.map_or(sub, |m| *m))
 }
 
 fn mirror(server: &Server, level: &Level, r: &Request) {
@@ -2869,12 +2871,6 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         });
         r.shared.mirrors.borrow_mut().push(handle);
     }
-}
-
-async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str, pages: bool) -> (Box<Response>, &'a Level, Request) {
-    let mut sub = subrequest_of(to, uri, target);
-    let (resp, at, moved) = run_subrequest(server, &mut sub, pages).await;
-    (resp, at, moved.map_or(sub, |m| *m))
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
@@ -2974,11 +2970,24 @@ fn flushed((level, r): (&Level, &Request), resp: &Response, (chunked, h2): (bool
 }
 
 async fn sub_body<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Option<Vec<u8>> {
-    match sub_answer(server, r, (uri, target), vars, (false, None), flow).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
+    match sub_answer(server, r, subrequest_of(r, uri, target), vars, (false, None), flow).await.0 { Err(None) => None, got => Some(got.unwrap_or_default()) }
 }
 
-async fn sub_answer<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, (in_memory, stub): (bool, Option<Stub>), flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, usize) {
-    let (mut resp, at, done) = subrequest_at(server, r, uri, target, stub.is_none()).await;
+fn sub_shared<'b, 'a: 'b>(server: &'a Server, r: &'b Request, sub: Request, vars: &'b RefCell<crate::ssi::Vars>, how: (bool, Option<Stub>), flow: &'b Passings<'a>) -> std::pin::Pin<Box<dyn std::future::Future<Output = (Result<Vec<u8>, Failure>, usize)> + 'b>> {
+    let own = sub.shared.clone();
+    let mut answer = Box::pin(sub_answer(server, r, sub, vars, how, flow));
+    Box::pin(std::future::poll_fn(move |cx| {
+        r.shared.trade_vars(&own);
+        let got = answer.as_mut().poll(cx);
+        r.shared.trade_vars(&own);
+        if got.is_ready() { own.copy_vars(&r.shared); }
+        got
+    }))
+}
+
+async fn sub_answer<'a>(server: &'a Server, r: &Request, mut sub: Request, vars: &RefCell<crate::ssi::Vars>, (in_memory, stub): (bool, Option<Stub>), flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, usize) {
+    let (mut resp, at, moved) = run_subrequest(server, &mut sub, stub.is_none()).await;
+    let done = moved.map_or(sub, |m| *m);
     let runs = stub.as_ref().is_some_and(|stub| stub_runs(at, &resp, stub));
     let sliced = resp.slices.is_some();
     let mut logged = if sliced { sub_line(at, &done, &r.method, &mut resp, false) } else { None };
@@ -3169,6 +3178,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                 Ok(Some(Include { body, set, steps, .. })) => {
                     flow.borrow_mut().extend([Passing::Out(out.len() - passed), if set.is_some() { Passing::Unsent(steps) } else { Passing::Sub(steps) }]);
                     pending.push((usize::MAX, body));
+                    if r.shared.subrequest { tokio::task::yield_now().await; }
                     let got = settle(&mut out, std::mem::take(&mut pending)).await?;
                     match set { Some(v) => vars.borrow_mut().set(&v, got), None => out.extend(got) }
                     passed = out.len();
@@ -3182,6 +3192,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
         if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(&errmsg) }
     }
     flow.borrow_mut().push(Passing::Out(out.len() - passed));
+    if r.shared.subrequest && !pending.is_empty() { tokio::task::yield_now().await; }
     settle(&mut out, pending).await?;
     Ok(out)
 }
@@ -3293,7 +3304,7 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
             let steps = Flow::default();
             let flow = steps.clone();
             let body = Box::pin(async move {
-                let (body, limit) = sub_answer(server, r, (&uri, &target), vars, (in_memory, stub), &flow).await;
+                let (body, limit) = sub_shared(server, r, subrequest_of(r, &uri, &target), vars, (in_memory, stub), &flow).await;
                 body.and_then(|b| if in_memory && b.len() > limit { Err(Some(TOO_BIG.to_string())) } else { Ok(b) })
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait, steps }));
@@ -4733,10 +4744,11 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
     header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
-    let flow = (adding || including).then(Box::<Passings>::default);
-    let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, flow)).await.map(Box::new), _ => None };
-    if let Some(flow) = flow.as_deref().filter(|_| including) {
+    let flow = (adding || including).then(Box::<(Passings, std::cell::OnceCell<Box<crate::vars::Shared>>)>::default);
+    let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, &flow.0)).await.map(Box::new), _ => None };
+    if let Some((flow, kept)) = flow.as_deref().filter(|_| including) {
         if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
+        if !level.add_trailer.is_empty() { kept.get_or_init(Box::default).copy_vars(&r.shared); }
         Box::pin(ssi(server, level, r, &mut resp, flow)).await;
     }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
@@ -4847,12 +4859,13 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     if cut && resp.aborted && !multiplexed(&r.line) && (out.len() as u64) < level.postpone_output { out.clear(); }
     let head_len = out.len();
-    if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(flow, false); }
+    if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(&flow.0, false); }
     let body_len = if r.method == "HEAD" || silent || resp.aborted { 0 } else { resp.bytes().len() };
     if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
         let mut trailers = if resp.proxied { r.shared.trailers.borrow().clone() } else { Vec::new() };
         let mut view = None;
+        if let Some(kept) = flow.as_ref().and_then(|flow| flow.1.get()) { r.shared.trade_vars(kept); }
         for (name, value, ..) in level.add_trailer.iter().filter(|t| t.2 || added) {
             let value = match value.fixed() {
                 Some(text) => text.to_string(),
@@ -4866,6 +4879,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             };
             if !value.is_empty() { trailers.push((name.clone(), value)); }
         }
+        if let Some(kept) = flow.as_ref().and_then(|flow| flow.1.get()) { r.shared.trade_vars(kept); }
         to.extend_from_slice(b"0\r\n");
         trailers.iter().for_each(|(n, v)| to.extend(crate::vars::bytes(&format!("{n}: {v}\r\n"))));
         to.extend_from_slice(b"\r\n");
@@ -4924,8 +4938,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if before.is_some() {
         data += lead.min(body);
         if written && !cut {
-            let after = match &flow { Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), flow)).await, _ => Some(Vec::new()) };
-            if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(flow, false); }
+            let after = match &flow { Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
+            if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(&flow.0, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
                 in_chunk(chunked, after.len(), &mut size, &mut tail);
