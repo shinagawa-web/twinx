@@ -996,7 +996,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
             Ok((HEADERS, block)) => break (block, false, None),
             Err(Broken::Large) => break (Vec::new(), true, Some(Block::default())),
             Err(Broken::Invalid) => break (Vec::new(), false, Some(Block::default())),
-            Err(Broken::Order(..)) => break (Vec::new(), false, Some(scan.seen(&frames.buf))),
+            Err(Broken::Order(..) | Broken::Many(_)) => break (Vec::new(), false, Some(scan.seen(&frames.buf))),
             Ok(_) => {}
             Err(Broken::Reset) => {
                 let _ = send.reset(NO_ERROR.into());
@@ -1047,11 +1047,13 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let first = first_refusal(fields.fields(), number_of * size, session);
     let large = over || first == Some(Broken::Large);
     let declared: Option<u64> = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
-    let disordered = if let Some(Broken::Order(at, _)) = first { fields.ends.truncate(at); true } else { false };
-    let head = if disordered { crate::h2::request_cut_off(fields.fields(), b"HTTP/3.0") } else if first.is_some() || large || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
+    let cut_off = if let Some(Broken::Order(at, _) | Broken::Many(at)) = first { fields.ends.truncate(at); true } else { false };
+    let many = matches!(first, Some(Broken::Many(_))) && second_proxy_authorization(&fields).is_none();
+    let head = if cut_off { crate::h2::request_cut_off(fields.fields(), b"HTTP/3.0") } else if first.is_some() || large || empty { None } else { crate::h2::request(fields.fields(), ended, b"HTTP/3.0") };
     if let Some(Broken::Order(_, why)) = first && (why != OUT_OF_ORDER || head.is_some()) {
         session.log_request(&format!("client sent {why} while reading client request"), (&fields, false), &session.addrs(from));
     }
+    if many && head.is_some() { session.log_request("client sent too many header lines while reading client request", (&fields, false), &session.addrs(from)); }
     let named = fields.fields().any(|f| f.0 == b"host");
     let fields = (!ended).then_some(fields);
     let (request, made, authority, chunked) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None, false), |h| (h.asked, h.made, h.authority, h.chunked));
@@ -1068,7 +1070,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (taken, sent) = crate::h2::sending(buffer.saturating_add(crate::h2::PIPE + 1).saturating_sub(crate::h2::WAITING));
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
-    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, authority, if large { Some(494) } else { disordered.then_some(400) }), telling(0), sent.clone())));
+    let mut first = std::pin::pin!(Some(crate::h2::exchange(session.config.clone(), (request, encode), (taker, taken_part), session.addrs(from), origin(made, authority, if large || many { Some(494) } else { cut_off.then_some(400) }), telling(0), sent.clone())));
     let exchanging = async move {
         tokio::select! {
             biased;
@@ -1323,7 +1325,7 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Broken { Reset, Bad, Ended, Field(u32), Large, Blocked(u64), Invalid, Order(usize, &'static str), Late, Flood }
+enum Broken { Reset, Bad, Ended, Field(u32), Large, Many(usize), Blocked(u64), Invalid, Order(usize, &'static str), Late, Flood }
 
 const OUT_OF_ORDER: &str = "out of order pseudo-headers";
 
@@ -1365,7 +1367,7 @@ impl Headers<'_> {
     fn add(&mut self, name: &[u8], value: &[u8]) -> Result<(), Broken> {
         self.ordered(name, value)?;
         if header(name) {
-            if self.count >= self.most { return Err(Broken::Large) }
+            if self.count >= self.most { return Err(Broken::Many(self.order.read.saturating_sub(1))) }
             self.count += 1;
         }
         if !self.hosted && (name == b":authority" || name == b"host") {
@@ -2944,10 +2946,10 @@ mod tests {
         assert_eq!(Scan::new(&empty, 512, usize::MAX, usize::MAX).check(&[0x00, 0x00, 0xff, 0x40]), Err(Broken::Field(DECOMPRESSION_FAILED)));
         let blank = [0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x20, 0x00];
         assert_eq!(Scan::new(&empty, 512, 0, 3).check(&blank), Ok(()));
-        assert_eq!(Scan::new(&empty, 512, 0, 2).check(&blank), Err(Broken::Large));
+        assert_eq!(Scan::new(&empty, 512, 0, 2).check(&blank), Err(Broken::Many(0)));
         let named = [0x00, 0x00, 0xd1, 0xc5, 0xc5, 0x23, b'x', b'-', b'a', 0x00];
         assert_eq!(Scan::new(&empty, 512, usize::MAX, 1).check(&named), Ok(()));
-        assert_eq!(Scan::new(&empty, 512, usize::MAX, 0).check(&named), Err(Broken::Large));
+        assert_eq!(Scan::new(&empty, 512, usize::MAX, 0).check(&named), Err(Broken::Many(0)));
         let invalid = [0x00, 0x00, 0xd1, 0x23, b'x', b'-', b'A', 0x01, b'b', 0x23, b'x', b'-', b'a', 0x7f, 0x00];
         assert_eq!(Scan::new(&empty, 512, 14, usize::MAX).check(&invalid), Err(Broken::Invalid));
         assert_eq!(Scan::new(&empty, 512, 13, usize::MAX).check(&invalid), Err(Broken::Large));

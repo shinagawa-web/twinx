@@ -1222,7 +1222,8 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let server = if r.host.is_none() && (second || matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| matches!(o.refuse, Some(400 | 408 | LEFT)))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
-        let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
+        let many = (second || parsed.is_ok()) && r.headers.len().saturating_sub(origin.as_ref().filter(|_| !second).map_or(0, |o| o.made)) > server.level.max_headers;
+        let parsed = if many { Err(494) } else { parsed };
         let parsed = parsed.and_then(|()| if to_https { Err(497) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if misdirected(config, listen, r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { log_misdirected(config, listen, &mut r); Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if matches!(stream, Stream::Pipe(_)) && !r.line.ends_with(" HTTP/3.0") && r.ssl.as_ref().is_none_or(|s| s.alpn != "hq-interop") && !http2(config, listen, server) { Err(421) } else { Ok(()) });
@@ -1233,11 +1234,11 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             r.length = 0;
             log_at(&server.level, &r, "info", &format!("client sent invalid method while reading client {}request line", if r.pipelined { "pipelined " } else { "" }), "");
         }
-        if second {
-            if r.headers.len() <= server.level.max_headers { log_second_proxy_authorization(&server.level, &r); }
+        if second || many {
+            if many { log_too_many_headers(&server.level, &r, origin.as_ref().is_some_and(|o| r.headers.iter().rev().take(o.made).any(|h| h.0.eq_ignore_ascii_case("host")))); } else { log_second_proxy_authorization(&server.level, &r); }
             if r.line.ends_with(" HTTP/2.0") { r.line.replace_range(.., "-"); }
         }
-        let found = located(server, &r, if second { "" } else { &r.uri });
+        let found = located(server, &r, if second || many || origin.as_ref().is_some_and(|o| o.refuse == Some(494)) { "" } else { &r.uri });
         let level = found.1;
         let framing = parsed.and_then(|()| framing(&r));
         if framing.is_ok() { realip(&server.level, &r); }
@@ -1764,10 +1765,18 @@ fn second_proxy_authorization_end(head: &[u8]) -> Option<usize> {
 
 fn log_second_proxy_authorization(level: &Level, r: &Request) {
     let Some([(name, value), (second, again)]) = twinx_engine::request::second_proxy_authorization(&r.uri, &r.headers) else { return };
+    log_refused_headers(level, r, &format!("client sent duplicate header line: \"{second}: {again}\", previous value: \"{name}: {value}\""), false);
+}
+
+fn log_too_many_headers(level: &Level, r: &Request, made_host: bool) {
+    log_refused_headers(level, r, "client sent too many header lines", made_host);
+}
+
+fn log_refused_headers(level: &Level, r: &Request, said: &str, made_host: bool) {
     let action = if r.line.ends_with(" HTTP/3.0") { "request" } else { "request headers" };
-    let said = format!("client sent duplicate header line: \"{second}: {again}\", previous value: \"{name}: {value}\" while reading client {action}");
+    let said = format!("{said} while reading client {action}");
     if !r.line.ends_with(" HTTP/2.0") { return log_at(level, r, "info", &said, "") }
-    let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
+    let host = header(r, "host").filter(|_| !made_host).map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
     log_line(&level.error_log, "info", r.shared.number, format_args!("{said}, client: {}, server: {}{host}\n", r.peer.get().ip(), r.server_name));
 }
 
@@ -2493,7 +2502,7 @@ pub fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16
 fn special(status: u16) -> Response {
     let ctype = Some("text/html".into());
     let (status, body) = match status {
-        494 => (400, page_with(400, "Request Header Or Cookie Too Large", "<center>Request Header Or Cookie Too Large</center>\r\n")),
+        494 => (494, page_with(400, "Request Header Or Cookie Too Large", "<center>Request Header Or Cookie Too Large</center>\r\n")),
         495..=497 => { let text = ["The SSL certificate error", "No required SSL certificate was sent", TO_HTTPS][usize::from(status - 495)]; (status, page_with(400, text, &format!("<center>{text}</center>\r\n"))) }
         498 => (498, page(404)),
         301..=303 | 307 | 308 | 400..=416 | 421 | 429 | 500..=505 | 507 => (status, page(status)),
@@ -4576,7 +4585,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let from = redirected.as_deref().unwrap_or(r);
         let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
-        closes |= matches!(resp.status, 400 | 413 | 414 | 495..=497 | 500 | 501);
+        closes |= matches!(resp.status, 400 | 413 | 414 | 494..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || unsatisfied && resp.generated || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -4619,7 +4628,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         spent = !recursive;
     }
     let base = redirected.as_deref().unwrap_or(r);
-    if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
+    if (494..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
     closes |= resp.generated && [400, 413, 414, 500, 501].contains(&resp.status);
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
@@ -8715,7 +8724,7 @@ pub(crate) mod tests {
             }
         }
         let page = String::from_utf8(special(494).body).unwrap();
-        assert_eq!(special(494).status, 400);
+        assert_eq!(special(494).status, 494);
         assert!(page.starts_with("<html>\r\n<head><title>400 Request Header Or Cookie Too Large</title></head>\r\n<body>\r\n\
             <center><h1>400 Bad Request</h1></center>\r\n<center>Request Header Or Cookie Too Large</center>\r\n<hr>"));
     }
