@@ -757,10 +757,7 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
     if let Var::ContentLength = v { return crate::vars::header(r, "transfer-encoding").is_some() }
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
-        Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
-        | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
-        | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)
-        | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..)
+        Var::LimitReq | Var::LimitConn | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..)
         | Var::Geoip(_) | Var::SliceRange | Var::RequestBody | Var::RequestBodyFile | Var::TcpInfo(_) | Var::ProxyProtocol(..) | Var::ProxyProtocolTlv(_))
 }
 
@@ -771,7 +768,10 @@ fn varies(v: &Var, r: &crate::vars::Request, depth: usize) -> bool {
     let any = |t: &crate::vars::Template| t.0.iter().any(|p| matches!(p, Part::Var(v) if varies(v, r, depth + 1)));
     match v {
         Var::RequestId | Var::Pid | Var::Connection | Var::ConnectionRequests | Var::ConnectionTime | Var::Pipe | Var::Stat(_)
-        | Var::RemotePort | Var::RealipRemote(true) | Var::Msec | Var::TimeIso8601 | Var::TimeLocal | Var::Date(_) | Var::RequestTime | Var::RequestLength => true,
+        | Var::RemotePort | Var::RealipRemote(true) | Var::Msec | Var::TimeIso8601 | Var::TimeLocal | Var::Date(_) | Var::RequestTime | Var::RequestLength
+        | Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio
+        | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
+        | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_) => true,
         Var::User(name) => r.shared.vars.borrow().get(name).is_some_and(|v| v == UNEVALUATED),
         Var::Args | Var::IsArgs | Var::Arg(_) => r.shared.vars.borrow().get("args").is_some_and(|v| v == UNEVALUATED),
         Var::Set(name, var) => {
@@ -1723,6 +1723,18 @@ mod tests {
         assert_eq!(known("http://a/k"), [" C: known", " D: none"]);
         assert_eq!(known("http://a/c/v"), [" C: v", " D: none"]);
         assert_eq!(known("http://a/s"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn leaves_a_table_of_the_response_unevaluated() {
+        for name in ["status", "bytes_sent", "body_bytes_sent", "upstream_addr", "upstream_status", "upstream_cache_status", "upstream_response_time", "upstream_response_length", "upstream_http_x", "upstream_cookie_x", "upstream_trailer_x", "sent_http_x", "sent_trailer_x"] {
+            let conf = format!("map ${name} $by {{ default d; }}\nmap $by $twice {{ default d; }}\nmap $uri $of {{ default ${name}; /k known; }}\nmap $of $deep {{ default d; known k; }}\nsplit_clients ${name} $half {{ 50% a; * b; }}\ngeo ${name} $g {{ default d; }}\nmap $uri $sure {{ default yes; }}\nmap $sure $both {{ yes y; }}\nserver {{ listen 80;\nadd_header A $by;\nadd_header B $twice;\nadd_header C $of;\nadd_header D $deep;\nadd_header E $half;\nadd_header F $g;\nadd_header G $sure;\nadd_header H $both;\n}}");
+            let said = |url: &str| explained(&conf, "GET", url, &[]).into_iter().filter_map(|l| l.split_once(ADDED_FOR).map(|(_, v)| v.trim().to_string())).collect::<Vec<_>>();
+            let unknown = ["unevaluated A: $by", "unevaluated B: $twice", "unevaluated C: $of", "unevaluated D: $deep", "unevaluated E: $half", "unevaluated F: $g", "G: yes", "H: y"];
+            assert_eq!(said("http://a/"), unknown, "{name}");
+            let known = ["unevaluated A: $by", "unevaluated B: $twice", "C: known", "D: k", "unevaluated E: $half", "unevaluated F: $g", "G: yes", "H: y"];
+            assert_eq!(said("http://a/k"), known, "{name}");
+        }
     }
 
     #[test]
