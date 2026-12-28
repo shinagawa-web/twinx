@@ -403,7 +403,7 @@ fn plain_loads<T>(text: &str, notes: Option<&mut Vec<crate::config::Note>>, pick
 fn limit_zone_loads_name_their_zone() {
     use crate::limit::{Kind, ZoneLoad};
     let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=q:1m rate=1r/s;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=d:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
-    let load = |kind, zone: &str, size: u64, line: usize| ZoneLoad { kind, zone: zone.into(), size: size << 20, at: format!("t.conf:{line}") };
+    let load = |kind, zone: &str, size: u64, line: usize| ZoneLoad { kind, zone: zone.into(), key: if kind == Kind::StreamConn { "$remote_addr" } else { "$uri" }.into(), size: size << 20, at: format!("t.conf:{line}") };
     let expected = [load(Kind::Req, "r", 2, 3), load(Kind::Req, "q", 1, 4), load(Kind::Conn, "c", 1, 2), load(Kind::StreamConn, "d", 3, 8)];
     let pick = |l: Load| if let Load::Limit(l) = l { Some(l) } else { None };
     assert_eq!(plain_loads(text, None, pick), expected);
