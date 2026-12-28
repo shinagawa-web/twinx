@@ -17,13 +17,15 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(3);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(7);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
 %%TEST_GLOBALS%%
 
 daemon off;
+
+error_log %%TESTDIR%%/signal.log notice;
 
 events {
 }
@@ -40,6 +42,11 @@ http {
             resolver_timeout 30s;
             proxy_pass http://$1:%%PORT_8081%%;
         }
+
+        location /part {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_buffering off;
+        }
     }
 }
 
@@ -51,6 +58,15 @@ my $dns = IO::Socket::INET->new(
 	LocalAddr => '127.0.0.1',
 	LocalPort => port(8981),
 	Proto => 'udp'
+)
+	or die "Can't create listening socket: $!\n";
+
+my $backend = IO::Socket::INET->new(
+	LocalAddr => '127.0.0.1',
+	LocalPort => port(8081),
+	Proto => 'tcp',
+	Listen => 5,
+	Reuse => 1
 )
 	or die "Can't create listening socket: $!\n";
 
@@ -70,8 +86,19 @@ my $s = http_get('/name/a.example.net', start => 1);
 
 ok(IO::Select->new($dns)->can_read(5), 'request, waits for the name');
 
+my $p = http_get('/part', start => 1);
+my $c = IO::Select->new($backend)->can_read(5) && $backend->accept();
+ok($c, 'request, waits for the backend');
+
+my $log = "$d/signal.log";
+
 kill 'QUIT', $pid;
-select undef, undef, undef, 0.3;
+ok(wait_line($log, qr/: gracefully shutting down$/m), 'SIGQUIT, worker shuts down');
+
+print $c "HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\npart" if $c;
+like(read_until($p, qr/part$/), qr/part$/, 'SIGQUIT, worker still answers');
+is(waitpid($pid, WNOHANG), 0, 'SIGQUIT, master waits for the worker');
+
 kill 'TERM', $pid;
 
 my $exited;
@@ -88,3 +115,27 @@ if (!$exited) {
 
 ok($exited, 'SIGQUIT then SIGTERM, the master exits at once');
 ok(!-e "$d/nginx.pid", 'SIGQUIT then SIGTERM, pid file removed');
+
+sub wait_line {
+	my ($file, $re) = @_;
+
+	for (1 .. 500) {
+		open my $fh, '<', $file or die "Can't open $file: $!\n";
+		local $/;
+		return 1 if <$fh> =~ $re;
+		select undef, undef, undef, 0.01;
+	}
+
+	return 0;
+}
+
+sub read_until {
+	my ($s, $re) = @_;
+	my $text = '';
+
+	while ($text !~ $re && IO::Select->new($s)->can_read(5)) {
+		sysread($s, $text, 4096, length $text) or last;
+	}
+
+	return $text;
+}
