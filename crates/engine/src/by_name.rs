@@ -126,20 +126,18 @@ impl<A: Clone + Eq + Hash> ByAddress<A> {
     }
 
     fn tcp<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
-        self.tcp.get_or_init(|| table(servers, crate::conf::by_address(servers.iter().map(|s| &s.listen[..])), |s| &s.defaults))
+        self.tcp.get_or_init(|| table(servers, false, ServerOf::tcp_default))
     }
 
     fn quic<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
-        self.quic.get_or_init(|| {
-            let on = crate::conf::by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1);
-            table(servers, on.map(|(socket, on)| (&socket.0, on)).collect(), |s| &s.quic_defaults)
-        })
+        self.quic.get_or_init(|| table(servers, true, |s, address| s.quic_defaults.contains(address)))
     }
 }
 
-fn table<K: Kind<Addr = A>, A: Clone + Eq + Hash>(servers: &[ServerOf<K>], on: Vec<(&A, Vec<usize>)>, defaults: fn(&ServerOf<K>) -> &[A]) -> HashMap<A, OnAddress> {
-    on.into_iter().map(|(address, on)| {
-        let default = on.iter().copied().find(|&i| defaults(&servers[i]).contains(address)).unwrap_or(on[0]);
+fn table<K: Kind<Addr = A>, A: Clone + Eq + Hash>(servers: &[ServerOf<K>], quic: bool, is_default: fn(&ServerOf<K>, &A) -> bool) -> HashMap<A, OnAddress> {
+    let on = crate::conf::by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1 == quic);
+    on.map(|((address, _), on)| {
+        let default = on.iter().copied().find(|&i| is_default(&servers[i], address)).unwrap_or(on[0]);
         let by_name = ByName::new(on.iter().map(|&i| (i, names_of(&servers[i]))));
         let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
         let flags = NameFlags::of(&servers[default].level);
