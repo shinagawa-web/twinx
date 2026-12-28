@@ -38,7 +38,7 @@ Every change reaches main through a pull request that the `ci` check passes; mai
 
 ## Running commands
 
-Run every build and test through `scripts/run.sh`: in place on Linux, inside the Lima VM on macOS. To run several worktrees at once in the same VM, give each its own `VM_DIR` (a directory name in the VM's home, default `twinx`), so none empties another's copy. `results/*.json` holds, for each nginx-tests file, every subtest's result (`ok`, `not ok` or `skip`), the plan, and the end of its error output.
+Run every build and test through `scripts/run.sh`: in place on Linux, inside the Lima VM on macOS. To run several worktrees at once in the same VM, give each its own `VM_DIR` (a directory name in the VM's home, default `twinx`), so none empties another's copy. `cargo build --profile fast` (at `target/fast/twinx`) is the quick build for tests; `--release` with its LTO is for shipped binaries and performance numbers. `results/*.json` holds, for each nginx-tests file, every subtest's result (`ok`, `not ok` or `skip`), the plan, and the end of its error output.
 
 ## Releasing
 
