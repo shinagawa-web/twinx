@@ -91,9 +91,9 @@ for my $uri ('/updating', '/header') {
 	my @r = map { brief(part($_, 2, qr/\x0d\x0a\x0d\x0a./)) } @s;
 	is(shift @r, 'STALE 1', "$uri, first request");
 	is(join(', ', @r), 'UPDATING 1, UPDATING 1, UPDATING 1', "$uri, next requests");
-	select undef, undef, undef, 1.3;
+	my $updated = settled($uri);
 	is(count($uri), 2, "$uri, requests to the server");
-	is(state($uri), 'HIT 2', "$uri, updated");
+	is($updated, 'HIT 2', "$uri, updated");
 }
 
 for my $c ('', 'chunked', 'close') {
@@ -143,6 +143,17 @@ sub brief {
 
 sub state {
 	return brief(get(@_));
+}
+
+sub settled {
+	my ($uri) = @_;
+	my $r;
+	for (1 .. 200) {
+		$r = state($uri);
+		last unless defined $r && $r =~ /^UPDATING/;
+		select undef, undef, undef, 0.05;
+	}
+	return $r;
 }
 
 sub begin {
