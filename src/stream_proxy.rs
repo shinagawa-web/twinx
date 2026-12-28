@@ -214,14 +214,24 @@ impl Group {
         Hashing { key, hash, rehash: 0, tries: 0 }
     }
 
-    fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
-        match (hashing, &self.balance) {
+    fn choose(self: &Arc<Self>, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<Held> {
+        let i = match (hashing, &self.balance) {
             (Some(h), Balance::Random(two)) => self.pick_random(tried, h, *two),
-            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.state.lock()[self.slot(0)])).then_some(0),
+            (_, _) if self.single() => self.pick_single(tried),
             (Some(h), _) => self.pick_hashed(tried, h),
             (None, Balance::LeastConn) => self.pick_least(tried),
             (None, _) => self.pick(tried),
-        }
+        }?;
+        Some(Held(self.clone(), i))
+    }
+
+    fn pick_single(&self, tried: &[usize]) -> Option<usize> {
+        if !tried.is_empty() || self.peers[0].down { return None }
+        let mut state = self.state.lock();
+        let s = &mut state[self.slot(0)];
+        if self.full(0, s) { return None }
+        s.conns += 1;
+        Some(0)
     }
 
     fn full(&self, i: usize, s: &State) -> bool {
@@ -235,12 +245,8 @@ impl Group {
 
     fn chosen(&self, i: usize, s: &mut State, now: u64) -> Option<usize> {
         if now.saturating_sub(s.checked) > self.peers[i].fail_timeout.as_secs() { s.checked = now }
+        s.conns += 1;
         Some(i)
-    }
-
-    fn hold(self: &Arc<Self>, i: usize) -> Held {
-        if let Some(s) = self.state.lock().get_mut(self.slot(i)) { s.conns += 1 }
-        Held(self.clone(), i)
     }
 
     fn turn(&self, live: &[usize], state: &mut [State]) -> Option<usize> {
@@ -1343,7 +1349,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
             Some(group) => match group.choose(&tried, hashing.as_mut()) {
-                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); *session.resumed.borrow_mut() = Some((group.clone(), i)); *session.held.borrow_mut() = Some(group.hold(i)); group.peers[i].addr }
+                Some(held) => { let i = held.1; tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); *session.resumed.borrow_mut() = Some((group.clone(), i)); *session.held.borrow_mut() = Some(held); group.peers[i].addr }
                 None => {
                     if tried.is_empty() {
                         *session.upstream_name.borrow_mut() = Some(group.name.clone());
@@ -2390,6 +2396,40 @@ mod tests {
         assert_eq!(line("$upstream_addr!$upstream_bytes_received!$upstream_connect_time!$upstream_session_time"), "127.0.0.1:8081, 127.0.0.1:8080!0, 4!-, -!0.003, 1.200\n");
     }
 
+    fn look(g: &Arc<Group>, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
+        g.choose(tried, hashing).map(|held| held.1)
+    }
+
+    fn hold(g: &Arc<Group>, i: usize) -> Held {
+        g.state.lock()[g.slot(i)].conns += 1;
+        Held(g.clone(), i)
+    }
+
+    #[test]
+    fn a_chosen_peer_is_counted_until_it_is_dropped() {
+        let peer = |port: u16| Peer { max_conns: 1, addr: SocketAddr::from(([127, 0, 0, 1], port)), ..template(1) };
+        let found = |port: u16| (SocketAddr::from(([127, 0, 0, 1], port)), 1, false);
+        for balance in [Balance::RoundRobin, Balance::LeastConn, Balance::Hash(Vec::new()), Balance::Random(false), Balance::Random(true)] {
+            for (fixed, names) in [(1, 0), (2, 0), (0, 1), (0, 2), (1, 1)] {
+                let mut g = Group::new("c".into(), (0..fixed).map(|i| peer(i + 1)).collect());
+                g.balance = balance.clone();
+                g.resolving = vec![Resolving { peer: peer(0), host: "example.net".into(), port: 80, service: None }];
+                let g = if names == 0 { g } else { g.with(&[(0..names).map(|i| found(i + 8)).collect()]) };
+                let g = Arc::new(g);
+                let conns = || (0..g.peers.len()).map(|i| g.state.lock()[g.slot(i)].conns).collect::<Vec<_>>();
+                let take = || { let mut h = g.hashing(b"key".to_vec()); g.choose(&[], g.key().is_some().then_some(&mut h)) };
+                for _ in 0..2 {
+                    let held: Vec<Held> = g.peers.iter().map(|_| take().unwrap()).collect();
+                    assert_eq!(conns(), vec![1; g.peers.len()]);
+                    assert!(take().is_none());
+                    assert_eq!(conns(), vec![1; g.peers.len()]);
+                    drop(held);
+                    assert_eq!(conns(), vec![0; g.peers.len()]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_peer_at_max_conns_is_passed_over_by_every_balancer_until_a_session_ends() {
         let peer = |port: u16, max_conns, backup| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns };
@@ -2397,18 +2437,18 @@ mod tests {
             let mut g = Group::new("m".into(), vec![peer(1, 2, false), peer(2, 0, true)]);
             g.balance = balance;
             let g = Arc::new(g);
-            let held = [g.hold(g.choose(&[], None).unwrap()), g.hold(g.choose(&[], None).unwrap())];
+            let held = [g.choose(&[], None).unwrap(), g.choose(&[], None).unwrap()];
             assert_eq!(held.iter().map(|h| h.1).collect::<Vec<_>>(), [0, 0]);
-            assert_eq!(g.choose(&[], None), Some(1));
+            assert_eq!(look(&g, &[], None), Some(1));
             drop(held);
-            assert_eq!(g.choose(&[], None), Some(0));
+            assert_eq!(look(&g, &[], None), Some(0));
         }
         let mut g = Group::new("h".into(), vec![peer(1, 1, false), peer(2, 1, false)]);
         g.balance = Balance::Hash(Vec::new());
         let g = Arc::new(g);
         let pick = || g.pick_hashed(&[], &mut g.hashing(b"127.0.0.1".to_vec()));
-        let first = g.hold(pick().unwrap());
-        let second = g.hold(pick().unwrap());
+        let first = Held(g.clone(), pick().unwrap());
+        let second = Held(g.clone(), pick().unwrap());
         assert_eq!((first.1, second.1), (1, 0));
         assert_eq!(pick(), None);
     }
@@ -2421,25 +2461,25 @@ mod tests {
             g.balance = Balance::Random(two);
             let g = Arc::new(g);
             let mut h = g.hashing(Vec::new());
-            assert!([(); 20].iter().all(|_| g.choose(&[], Some(&mut g.hashing(Vec::new()))) != Some(1)));
-            assert_eq!(g.choose(&[0], Some(&mut h)), Some(2));
-            assert_eq!(g.choose(&[0, 2], Some(&mut h)), None);
+            assert!([(); 20].iter().all(|_| look(&g, &[], Some(&mut g.hashing(Vec::new()))) != Some(1)));
+            assert_eq!(look(&g, &[0], Some(&mut h)), Some(2));
+            assert_eq!(look(&g, &[0, 2], Some(&mut h)), None);
         }
         let mut g = Group::new("t".into(), vec![peer(1, false), peer(2, false)]);
         g.balance = Balance::Random(true);
         let g = Arc::new(g);
-        let _held = g.hold(0);
-        assert!([(); 20].iter().all(|_| g.choose(&[], Some(&mut g.hashing(Vec::new()))) == Some(1)));
+        let _held = hold(&g, 0);
+        assert!([(); 20].iter().all(|_| look(&g, &[], Some(&mut g.hashing(Vec::new()))) == Some(1)));
         let z = Group::new("z".into(), vec![peer(1, false), peer(2, false)]);
         z.share().unwrap();
         let z = Arc::new(z);
-        let held = z.hold(1);
+        let held = hold(&z, 1);
         assert_eq!(z.state.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [0, 1]);
         drop(held);
         assert_eq!(z.state.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [0, 0]);
         let mut one = Group::new("o".into(), vec![peer(1, false)]);
         one.balance = Balance::Random(true);
-        assert_eq!(Arc::new(one).choose(&[], Some(&mut g.hashing(Vec::new()))), Some(0));
+        assert_eq!(look(&Arc::new(one), &[], Some(&mut g.hashing(Vec::new()))), Some(0));
     }
 
     #[test]
@@ -2469,19 +2509,20 @@ mod tests {
     #[test]
     fn a_lone_server_is_tried_however_often_it_failed() {
         let peer = Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], 1)), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
-        let g = Group::new("u".into(), vec![peer.clone()]);
+        let g = Arc::new(Group::new("u".into(), vec![peer.clone()]));
         g.free(0, true);
         g.free(0, true);
-        assert_eq!((g.choose(&[], None), g.choose(&[0], None)), (Some(0), None));
+        assert_eq!((look(&g, &[], None), look(&g, &[0], None)), (Some(0), None));
         let mut hashed = Group::new("u".into(), vec![peer.clone()]);
         hashed.balance = Balance::LeastConn;
+        let hashed = Arc::new(hashed);
         hashed.free(0, true);
-        assert_eq!(hashed.choose(&[], None), Some(0));
-        let down = Group::new("u".into(), vec![Peer { down: true, ..peer.clone() }]);
-        assert_eq!(down.choose(&[], None), None);
-        let two = Group::new("u".into(), vec![peer.clone(), Peer { backup: true, ..peer }]);
+        assert_eq!(look(&hashed, &[], None), Some(0));
+        let down = Arc::new(Group::new("u".into(), vec![Peer { down: true, ..peer.clone() }]));
+        assert_eq!(look(&down, &[], None), None);
+        let two = Arc::new(Group::new("u".into(), vec![peer.clone(), Peer { backup: true, ..peer }]));
         two.free(0, true);
-        assert_eq!(two.choose(&[], None), Some(1));
+        assert_eq!(look(&two, &[], None), Some(1));
     }
 
     fn template(weight: u64) -> Peer {
@@ -2535,19 +2576,19 @@ mod tests {
         let mut g = Group::new("l".into(), vec![peer(1, 1, false), peer(2, 1, false), peer(3, 1, true)]);
         g.balance = Balance::LeastConn;
         let g = Arc::new(g);
-        assert_eq!([(); 4].map(|_| g.choose(&[], None)), [Some(0), Some(1), Some(0), Some(1)]);
-        let held = g.hold(0);
-        assert_eq!([(); 3].map(|_| g.choose(&[], None)), [Some(1); 3]);
-        let other = g.hold(1);
-        let more = g.hold(1);
-        assert_eq!(g.choose(&[], None), Some(0));
+        assert_eq!([(); 4].map(|_| look(&g, &[], None)), [Some(0), Some(1), Some(0), Some(1)]);
+        let held = hold(&g, 0);
+        assert_eq!([(); 3].map(|_| look(&g, &[], None)), [Some(1); 3]);
+        let other = hold(&g, 1);
+        let more = hold(&g, 1);
+        assert_eq!(look(&g, &[], None), Some(0));
         drop((held, other, more));
-        assert_eq!(g.choose(&[0, 1], None), Some(2));
+        assert_eq!(look(&g, &[0, 1], None), Some(2));
         let mut w = Group::new("w".into(), vec![peer(1, 1, false), peer(2, 3, false)]);
         w.balance = Balance::LeastConn;
         let w = Arc::new(w);
-        let _held = [w.hold(0), w.hold(1), w.hold(1)];
-        assert_eq!(w.choose(&[], None), Some(1));
+        let _held = [hold(&w, 0), hold(&w, 1), hold(&w, 1)];
+        assert_eq!(look(&w, &[], None), Some(1));
     }
 
     #[test]
