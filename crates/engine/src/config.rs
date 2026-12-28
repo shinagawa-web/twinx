@@ -61,7 +61,7 @@ pub struct Directive {
     pub end: String,
 }
 
-fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
+fn tokenize(b: &[u8], limit: usize, ended: &str, out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
     let (mut i, mut line, mut stmt) = (0, 1, 0);
     let mut lua = None;
     while i < b.len() {
@@ -102,7 +102,7 @@ fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (
                     i += 1;
                 }
                 too_long(b, from, i, limit, Some(c)).map_err(|e| (e, start))?;
-                if i >= b.len() { return Err(("unexpected end of file, expecting \";\" or \"}\"".into(), line)); }
+                if i >= b.len() { return Err((ended.into(), line)); }
                 too_long(b, from, i + 1 + blank(b, i + 1), limit, None).map_err(|e| (e, start))?;
                 let next = b.get(i + 1).copied().unwrap_or(b' ');
                 if !b" \t\r\n;{})".contains(&next) { return Err((format!("unexpected \"{}\"", next as char), line)); }
@@ -248,6 +248,8 @@ fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of:
 }
 
 pub const COMMAND_LINE: &str = "command line";
+const END_OF_PARAMETER: &str = "unexpected end of parameter, expecting \";\"";
+const END_OF_FILE: &str = "unexpected end of file, expecting \";\" or \"}\"";
 
 pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
@@ -274,9 +276,11 @@ fn walk(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
 
 #[allow(clippy::too_many_arguments)]
 fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
-    let at = |line: usize| if file == Path::new(COMMAND_LINE) { COMMAND_LINE.to_string() } else { format!("{}:{}", file.display(), line) };
+    let parameter = file == Path::new(COMMAND_LINE);
+    let ended = if parameter { END_OF_PARAMETER } else { END_OF_FILE };
+    let at = |line: usize| if parameter { COMMAND_LINE.to_string() } else { format!("{}:{}", file.display(), line) };
     let mut toks = Vec::new();
-    let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
+    let split = tokenize(text, limit, ended, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
     if line_of == LineOf::FirstWord { split.clone()?; }
     let mut words: Vec<(String, usize)> = Vec::new();
     let mut toks = toks.into_iter();
@@ -286,6 +290,7 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
             Tok::Semi | Tok::Open => {
                 let c = if tok == Tok::Semi { ';' } else { '{' };
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
+                if parameter && tok == Tok::Open { return Err(format!("block directives are not supported in -g option in {COMMAND_LINE}")); }
                 let first = words.remove(0);
                 let as_nginx = line_of == LineOf::LastToken || named_at_its_end(&first.0) || toks.as_slice().is_empty() && nginx_refusal(&first.0, None, words.len(), None) == Some(Refusal::Arguments);
                 let here = at(if as_nginx { line } else { first.1 });
@@ -321,7 +326,7 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
     }
     split?;
     let end = at(1 + text.iter().filter(|&&c| c == b'\n').count());
-    if !words.is_empty() { return Err(format!("unexpected end of file, expecting \";\" or \"}}\" in {end}")); }
+    if !words.is_empty() { return Err(format!("{ended} in {end}")); }
     if stack.len() > 1 { return Err(format!("unexpected end of file, expecting \"}}\" in {end}")); }
     Ok(())
 }
@@ -1067,6 +1072,12 @@ pub(crate) mod tests {
         let error = |text: &str| read_parameter(text, Path::new("/c"), &files).1;
         assert_eq!(error("pid x;\n}").as_deref(), Some("unexpected \"}\" in command line"));
         assert_eq!(error(";").as_deref(), Some("unexpected \";\" in command line"));
+        for text in ["daemon off", "env \"A", "env 'A;"] {
+            assert_eq!(error(text).as_deref(), Some("unexpected end of parameter, expecting \";\" in command line"), "{text}");
+        }
+        for text in ["events {", "events { }"] {
+            assert_eq!(error(text).as_deref(), Some("block directives are not supported in -g option in command line"), "{text}");
+        }
         assert_eq!(read_parameter("pid x;", Path::new("/c"), &files).0.directives[0].at, "command line");
     }
 
