@@ -15,12 +15,17 @@ pub enum Status {
     Unknown,
 }
 
+#[repr(C)]
 struct Entry {
-    len: usize,
-    key: [u8; 128],
-    status: u8,
     valid: i64,
-    stored: u64,
+    head: u32,
+    next: u32,
+    newer: u32,
+    older: u32,
+    root: u32,
+    key: [u8; 128],
+    len: u8,
+    status: u8,
 }
 
 const _: () = assert!(size_of::<Entry>() == twinx_engine::ocsp::ENTRY);
@@ -29,6 +34,12 @@ struct Zone {
     lock: crate::shm::Owned,
     memory: crate::shm::Trial,
     n: usize,
+    seed: std::hash::RandomState,
+}
+
+struct Table<'a> {
+    entries: &'a mut [Entry],
+    seed: &'a std::hash::RandomState,
 }
 
 static ZONES: Mutex<Vec<(String, u64, Weak<Zone>)>> = Mutex::new(Vec::new());
@@ -43,7 +54,7 @@ pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let known = zones.iter().filter(|z| z.0 == name && z.1 == size).find_map(|z| z.2.upgrade());
     let zone = match known {
         Some(zone) => zone,
-        None => Arc::new(Zone { lock: crate::shm::Lock::shared(name)?, memory: crate::shm::Trial::new(memory(size) as usize)?, n: memory(size) as usize / size_of::<Entry>() }),
+        None => Arc::new(Zone { lock: crate::shm::Lock::shared(name)?, memory: crate::shm::Trial::new(memory(size) as usize)?, n: memory(size) as usize / size_of::<Entry>(), seed: std::hash::RandomState::new() }),
     };
     zones.retain(|z| z.2.strong_count() > 0 && !z.2.ptr_eq(&Arc::downgrade(&zone)));
     zones.push((name.to_string(), size, Arc::downgrade(&zone)));
@@ -56,31 +67,126 @@ impl Zone {
         ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().rev().filter(|z| z.0 == name).find_map(|z| z.2.upgrade())
     }
 
-    fn locked<R>(&self, f: impl FnOnce(&mut [Entry]) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(Table) -> R) -> R {
         let _locked = self.lock.lock();
         let entries = self.memory.start().cast::<Entry>();
-        f(unsafe { std::slice::from_raw_parts_mut(entries, self.n) })
+        f(Table { entries: unsafe { std::slice::from_raw_parts_mut(entries, self.n) }, seed: &self.seed })
     }
 
     fn lookup(&self, key: &[u8], now: i64) -> Option<Status> {
-        self.locked(|entries| {
-            let e = entries.iter_mut().find(|e| e.len > 0 && &e.key[..e.len] == key)?;
-            if e.valid > now { return Some([Status::Good, Status::Revoked, Status::Unknown][usize::from(e.status)]) }
-            e.len = 0;
-            None
-        })
+        self.locked(|mut table| table.lookup(key, now))
     }
 
     fn store(&self, key: &[u8], status: Status, valid: i64, now: i64) {
         if valid < now || key.len() > 128 { return }
-        self.locked(|entries| {
-            let stored = entries.iter().map(|e| e.stored).max().unwrap_or(0) + 1;
-            let same = entries.iter().position(|e| e.len > 0 && &e.key[..e.len] == key);
-            let Some(at) = same.or_else(|| entries.iter().position(|e| e.len == 0)).or_else(|| (0..entries.len()).min_by_key(|&i| entries[i].stored)) else { return };
-            let mut e = Entry { len: key.len(), key: [0; 128], status: status as u8, valid, stored };
-            e.key[..key.len()].copy_from_slice(key);
-            entries[at] = e;
-        })
+        self.locked(|mut table| table.store(key, status, valid));
+    }
+}
+
+const NEWEST: usize = 0;
+const USED: usize = 1;
+
+fn followed(link: u32) -> Option<usize> {
+    link.checked_sub(1).map(|i| i as usize)
+}
+
+impl Table<'_> {
+    fn bucket(&self, key: &[u8]) -> usize {
+        use std::hash::BuildHasher;
+        ((u128::from(self.seed.hash_one(key)) * self.entries.len() as u128) >> 64) as usize
+    }
+
+    fn key(&self, i: usize) -> &[u8] {
+        &self.entries[i].key[..usize::from(self.entries[i].len)]
+    }
+
+    fn chain(&self, bucket: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(followed(self.entries[bucket].head), |&i| followed(self.entries[i].next)).take(self.entries.len())
+    }
+
+    fn find(&self, key: &[u8]) -> Option<usize> {
+        self.chain(self.bucket(key)).find(|&i| self.key(i) == key)
+    }
+
+    fn unlink(&mut self, i: usize) {
+        let (bucket, this) = (self.bucket(self.key(i)), i as u32 + 1);
+        let before = self.chain(bucket).find(|&j| self.entries[j].next == this);
+        let next = std::mem::take(&mut self.entries[i].next);
+        match before {
+            Some(j) => self.entries[j].next = next,
+            None => self.entries[bucket].head = next,
+        }
+        self.entries[i].len = 0;
+    }
+
+    fn link(&mut self, i: usize, key: &[u8]) {
+        let bucket = self.bucket(key);
+        self.entries[i].key[..key.len()].copy_from_slice(key);
+        self.entries[i].len = key.len() as u8;
+        self.entries[i].next = self.entries[bucket].head;
+        self.entries[bucket].head = i as u32 + 1;
+    }
+
+    fn detach(&mut self, i: usize) {
+        let (newer, older) = (self.entries[i].newer, self.entries[i].older);
+        self.entries[newer as usize].older = older;
+        self.entries[older as usize].newer = newer;
+        if self.entries[NEWEST].root == i as u32 + 1 { self.entries[NEWEST].root = if older == i as u32 { 0 } else { older + 1 } }
+    }
+
+    fn attach(&mut self, i: usize, newest: bool) {
+        let this = i as u32;
+        let last = followed(self.entries[NEWEST].root);
+        let (older, newer) = last.map_or((this, this), |l| (l as u32, self.entries[l].newer));
+        self.entries[i].older = older;
+        self.entries[i].newer = newer;
+        self.entries[older as usize].newer = this;
+        self.entries[newer as usize].older = this;
+        if newest || last.is_none() { self.entries[NEWEST].root = this + 1 }
+    }
+
+    fn lookup(&mut self, key: &[u8], now: i64) -> Option<Status> {
+        let i = self.find(key)?;
+        let e = &self.entries[i];
+        if e.valid > now { return Some([Status::Good, Status::Revoked, Status::Unknown][usize::from(e.status)]) }
+        self.unlink(i);
+        self.detach(i);
+        self.attach(i, false);
+        None
+    }
+
+    fn place(&mut self) -> usize {
+        let oldest = followed(self.entries[NEWEST].root).map(|l| self.entries[l].newer as usize);
+        let used = self.entries[USED].root as usize;
+        match oldest {
+            Some(i) if self.entries[i].len == 0 || used == self.entries.len() => {
+                if self.entries[i].len > 0 { self.unlink(i) }
+                self.detach(i);
+                i
+            }
+            _ => {
+                self.entries[USED].root += 1;
+                used
+            }
+        }
+    }
+
+    fn store(&mut self, key: &[u8], status: Status, valid: i64) {
+        if self.entries.len() <= USED { return }
+        let i = match self.find(key) {
+            Some(i) => {
+                self.detach(i);
+                i
+            }
+            None => {
+                let i = self.place();
+                self.link(i, key);
+                i
+            }
+        };
+        self.entries[i].status = status as u8;
+        self.entries[i].valid = valid;
+        self.attach(i, true);
     }
 }
 
@@ -384,6 +490,36 @@ fn valid(single: &[Item], now: i64) -> Option<(Status, Option<i64>)> {
 mod tests {
     use super::*;
     use rustls::pki_types::pem::PemObject;
+
+    #[test]
+    fn a_zone_drops_its_oldest_answer_when_full() {
+        for n in [2, 3, 16, 64] {
+            let mut entries: Vec<Entry> = (0..n).map(|_| Entry { valid: 0, head: 0, next: 0, newer: 0, older: 0, root: 0, key: [0; 128], len: 0, status: 0 }).collect();
+            let seed = std::hash::RandomState::new();
+            let mut table = Table { entries: &mut entries, seed: &seed };
+            let mut expected: Vec<(Vec<u8>, Status, i64)> = Vec::new();
+            let mut random = 1u64;
+            for now in 0..20_000 {
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let pick = random >> 33;
+                let number = pick % (2 * n as u64);
+                let key = vec![number as u8 + 1; 1 + number as usize % 128];
+                let at = expected.iter().position(|e| e.0 == key);
+                if pick & 0x1000 == 0 {
+                    let status = [Status::Good, Status::Revoked, Status::Unknown][(pick >> 13) as usize % 3];
+                    let valid = now + (pick >> 16) as i64 % (8 * n as i64);
+                    table.store(&key, status, valid);
+                    if let Some(at) = at { expected.remove(at); } else if expected.len() == n { expected.remove(0); }
+                    expected.push((key, status, valid));
+                } else {
+                    let found = at.filter(|&at| expected[at].2 > now).map(|at| expected[at].1);
+                    if let (Some(at), None) = (at, found) { expected.remove(at); }
+                    assert_eq!(table.lookup(&key, now), found, "{n} entries, step {now}");
+                }
+                assert_eq!((0..n).map(|b| table.chain(b).count()).sum::<usize>(), expected.len(), "{n} entries, step {now}");
+            }
+        }
+    }
 
     #[test]
     fn reads_and_writes_der() {
