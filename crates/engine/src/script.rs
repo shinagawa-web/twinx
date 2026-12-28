@@ -380,18 +380,22 @@ pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool
 pub enum Access {
     #[default]
     Allowed,
+    LetIn,
     Denied,
     Unevaluated,
 }
 
 impl Access {
     fn of<K: Kind>(level: &LevelOf<K>, client: Option<core::net::IpAddr>) -> Self {
-        let Some((net, _)) = level.access.first().filter(|_| level.access.iter().any(|(_, allow)| !allow)) else { return Self::Allowed };
-        if net.is_some() && client.is_none() { return Self::Unevaluated }
-        match crate::geo::denied(&level.access, client.unwrap_or(core::net::Ipv4Addr::LOCALHOST.into())) {
-            true if level.satisfy_any => Self::Unevaluated,
-            true => Self::Denied,
-            false => Self::Allowed,
+        let rules = &level.access;
+        let denies = rules.iter().any(|(_, allow)| !allow);
+        let same = rules.first().is_some_and(|(net, _)| net.is_none()) || !denies && rules.iter().any(|(net, _)| net.is_none());
+        let known = client.or(same.then_some(core::net::Ipv4Addr::LOCALHOST.into()));
+        match known.map(|ip| crate::geo::verdict(rules, ip)) {
+            Some(Some(true)) if level.satisfy_any => Self::LetIn,
+            Some(Some(false)) if !level.satisfy_any => Self::Denied,
+            None | Some(Some(false)) if denies => Self::Unevaluated,
+            _ => Self::Allowed,
         }
     }
 }
@@ -419,6 +423,9 @@ pub struct Asked {
     pub logged: Vec<(String, String)>,
     pub invalid_referer: Option<bool>,
     pub access: Access,
+    pub satisfy_any: bool,
+    pub realm: Option<Template>,
+    pub auth_request: bool,
 }
 
 static INVALID_REFERER: u8 = 0;
@@ -586,11 +593,16 @@ impl Env for Asked {
     }
 
     fn access(&self) -> Vec<String> {
-        match self.access {
-            Access::Allowed => Vec::new(),
-            Access::Denied => vec!["access status=403".into()],
-            Access::Unevaluated => vec!["access unevaluated".into()],
-        }
+        let basic = || self.realm.as_ref().is_some_and(|t| render(t, self).known() != Some("off")).then_some("auth_basic unevaluated");
+        let auth = || basic().or(self.auth_request.then_some("auth_request unevaluated"));
+        let said = match self.access {
+            Access::LetIn => None,
+            Access::Denied => Some("access status=403"),
+            Access::Unevaluated if self.satisfy_any => auth().or(Some("access unevaluated")),
+            Access::Unevaluated => Some("access unevaluated"),
+            Access::Allowed => auth(),
+        };
+        said.map(String::from).into_iter().collect()
     }
 
     fn searching(&mut self) {
@@ -633,6 +645,9 @@ impl<'l, K: Kind> At<'l, K> for Asked {
         let valid = level.referers.as_ref().is_none_or(|r| r.valid(self.header("referer"), &Steps::default(), &mut |_| failed = true));
         self.invalid_referer = (!failed).then_some(!valid);
         self.access = Access::of(level, self.client);
+        self.satisfy_any = level.satisfy_any;
+        self.realm = level.auth_basic.clone().filter(|_| level.auth_basic_user_file.is_some());
+        self.auth_request = level.auth_request.is_some();
     }
 }
 
