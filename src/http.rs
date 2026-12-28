@@ -25,7 +25,7 @@ use twinx_engine::pass::{PassGroup, PlainPass};
 use twinx_engine::backtrack::Steps;
 use twinx_engine::pattern::Failed;
 use twinx_engine::request::{Authority, Head, NameFlags, decode, http11, lent, valid_host};
-use twinx_engine::location::{ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
+use twinx_engine::location::{ErrorPage, ErrorPageTarget, error_page_allowed, error_page_for, error_page_status, error_page_target};
 use twinx_engine::route;
 use twinx_engine::script::{At, Env, Scripted, Stop as Ran, Value, Values, joined_or_only, render, store};
 pub(crate) use twinx_engine::script::Script;
@@ -2817,7 +2817,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
     let mut sub = subrequest_of(to, uri, uri);
-    let (mut resp, at, mut moved) = run_subrequest(server, &mut sub).await;
+    let (mut resp, at, mut moved) = run_subrequest(server, &mut sub, true).await;
     if let Some(late) = sub_line(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true) { late.write(0); }
     if !level.auth_request_set.is_empty() {
         note_subrequest(&mut resp, true);
@@ -2841,7 +2841,7 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
 
 #[cfg(test)]
 async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Response>, &'a Level, Request) {
-    subrequest_at(server, to, uri, uri).await
+    subrequest_at(server, to, uri, uri, true).await
 }
 
 fn mirror(server: &Server, level: &Level, r: &Request) {
@@ -2855,7 +2855,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         let handle = crate::clock::spawn_local(async move {
             let server = &config.servers[at];
             let method = sub.method.clone();
-            let (mut resp, at, moved) = run_subrequest(server, &mut sub).await;
+            let (mut resp, at, moved) = run_subrequest(server, &mut sub, true).await;
             let done = moved.as_deref().unwrap_or(&sub);
             let head_only = resp.rest.as_ref().is_some_and(|rest| rest.store.is_none());
             if head_only && let Some(late) = sub_line(at, done, &method, &mut resp, true) { late.write(main.sent.get()); }
@@ -2867,9 +2867,9 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
     }
 }
 
-async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str) -> (Box<Response>, &'a Level, Request) {
+async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str, pages: bool) -> (Box<Response>, &'a Level, Request) {
     let mut sub = subrequest_of(to, uri, target);
-    let (resp, at, moved) = run_subrequest(server, &mut sub).await;
+    let (resp, at, moved) = run_subrequest(server, &mut sub, pages).await;
     (resp, at, moved.map_or(sub, |m| *m))
 }
 
@@ -2886,12 +2886,16 @@ fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     sub
 }
 
-async fn run_subrequest<'a>(server: &'a Server, sub: &mut Request) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
+async fn run_subrequest<'a>(server: &'a Server, sub: &mut Request, pages: bool) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == sub.uri);
     let found = named.map_or_else(|| located(server, sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
-    let (resp, at, mut moved) = answer(server, sub, Ok(()), found, None).await;
+    let (mut resp, mut at, mut moved) = answer(server, sub, Ok(()), found, None).await;
+    if pages && intercepted_page(at, &resp).is_some() {
+        let ((followed, level, last), Followed { redirected, .. }) = Box::pin(follow_error_pages(server, sub, (resp, at, moved), Followed::default(), None)).await;
+        (resp, at, moved) = (followed, level, last.or(redirected));
+    }
     let done = moved.as_deref_mut().unwrap_or(sub);
-    done.upstream = resp.upstream.clone();
+    if resp.upstream.is_empty() { resp.upstream = done.upstream.clone(); } else { done.upstream = resp.upstream.clone(); }
     (resp, at, moved)
 }
 
@@ -2970,7 +2974,7 @@ async fn sub_body<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &st
 }
 
 async fn sub_answer<'a>(server: &'a Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>, (in_memory, stub): (bool, Option<Stub>), flow: &Passings<'a>) -> (Result<Vec<u8>, Failure>, usize) {
-    let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let (mut resp, at, done) = subrequest_at(server, r, uri, target, stub.is_none()).await;
     let runs = stub.as_ref().is_some_and(|stub| stub_runs(at, &resp, stub));
     let sliced = resp.slices.is_some();
     let mut logged = if sliced { sub_line(at, &done, &r.method, &mut resp, false) } else { None };
@@ -4605,29 +4609,30 @@ fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<()
     exchange_from(stream, server, r, parsed, Begun::Found(found), local, ahead)
 }
 
-async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
-    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
-        Begun::Answered(answered) => *answered,
-        Begun::Found(found) => {
-            let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
-            if precondition_fails(first, &answered.0) { refuse(&mut answered.0, 412); }
-            (answered, Followed::default())
-        }
-    };
-    let r = first;
+fn intercepted_page<'a>(level: &'a Level, resp: &Response) -> Option<&'a ErrorPage> {
+    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
+    error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400)))
+}
+
+async fn follow_error_pages<'a>(server: &'a Server, r: &Request, (mut resp, mut level, mut last): Answered<'a>, followed: Followed, mut client: Option<&mut Stream>) -> (Answered<'a>, Followed) {
+    let Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes } = followed;
     while !spent {
         let from = redirected.as_deref().unwrap_or(r);
-        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
-        let Some(ep) = error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400))) else { break };
+        let Some(ep) = intercepted_page(level, &resp) else { break };
+        let peer = from.peer.get();
+        if let Some(known) = from.shared.realip.get() { from.peer.set(known.1); }
+        let url = ep.url.render(from, &Sent::default());
+        let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
+        let target = error_page_target(ep, &url, named.is_some());
+        if r.shared.subrequest && target != ErrorPageTarget::Uri {
+            from.peer.set(peer);
+            break;
+        }
         closes |= matches!(resp.status, 400 | 413 | 414 | 494..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || unsatisfied && resp.generated || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
         if !resp.generated { resp.upstream_bytes.iter_mut().filter_map(|b| b.last_mut()).for_each(|b| b[0] = 0); }
-        if let Some(known) = from.shared.realip.get() { from.peer.set(known.1); }
-        let url = ep.url.render(from, &Sent::default());
-        let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
-        let target = error_page_target(ep, &url, named.is_some());
         if let ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) = target {
             let page = if let ErrorPageTarget::Redirect(status) = target { redirect(status, url) } else { special(500) };
             *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..page };
@@ -4654,7 +4659,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         to.set_internal();
         let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
         let root_tested = to.shared.root_tested.get();
-        (resp, level, last) = Box::pin(answer(server, &to, Ok(()), found, Some(&mut *stream))).await;
+        (resp, level, last) = Box::pin(answer(server, &to, Ok(()), found, client.as_deref_mut())).await;
         to.shared.root_tested.set(root_tested);
         redirected = Some(to);
         if !resp.generated && status != 0 { (resp.status, resp.status_line) = (status, None); }
@@ -4662,6 +4667,23 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let own = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("location"));
         resp.headers.splice(0..0, kept.into_iter().filter(|h| !own || !h.0.eq_ignore_ascii_case("location")));
         spent = !recursive;
+    }
+    ((resp, level, last), Followed { redirected, pages, spent, unsatisfied, closes })
+}
+
+async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
+    let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
+        Begun::Answered(answered) => *answered,
+        Begun::Found(found) => {
+            let mut answered = answer(server, first, parsed, found, Some(&mut *stream)).await;
+            if precondition_fails(first, &answered.0) { refuse(&mut answered.0, 412); }
+            (answered, Followed::default())
+        }
+    };
+    let r = first;
+    if !spent && intercepted_page(level, &resp).is_some() {
+        let followed = Followed { redirected, pages, spent, unsatisfied, closes };
+        ((resp, level, last), Followed { redirected, pages, spent, closes, .. }) = Box::pin(follow_error_pages(server, r, (resp, level, last), followed, Some(&mut *stream))).await;
     }
     let base = redirected.as_deref().unwrap_or(r);
     if (494..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
