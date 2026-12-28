@@ -104,12 +104,13 @@ the index module sends the request to when one of the index files is there:
   index -> URI
 
 then, when the location has limit_except, whether its level applies to the
-request, and whether allow and deny answer 403 and auth_basic asks for a
-password, said before try_files:
+request, and whether allow and deny answer 403, auth_basic asks for a
+password and auth_request asks another URI, said before try_files:
 
   limit_except FILE:LINE (METHODS) applies|not applied
   access status=403|unevaluated
   auth_basic FILE:LINE unevaluated
+  auth_request FILE:LINE URI unevaluated
 
 then, when the location has proxy_pass, where it sends the request and the
 request line URI it sends there:
@@ -193,6 +194,13 @@ effect: the server answers 401 without a right password, and the lines below
 hold with one. explain reads no password file, so the line always says
 \"unevaluated\". There is no line with auth_basic off, after access
 status=403, or when satisfy is any and allow lets the client in.
+
+The auth_request line is there when auth_request is in effect, with its URI as
+written: the server answers 401 or 403 when a subrequest to the URI does, and
+the lines below hold when it answers 2xx. explain does not follow the
+subrequest, so the line always says \"unevaluated\". There is no line with
+auth_request off, after access status=403, or when satisfy is any and allow
+lets the client in.
 
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
@@ -613,17 +621,20 @@ fn access_line(level: &ReadLevel, client: Option<IpAddr>) -> Option<String> {
 
 fn access_lines(level: &ReadLevel, r: &crate::vars::Request, client: Option<IpAddr>) -> Vec<String> {
     let access = access_line(level, client);
-    let basic = auth_basic_line(level, r, client).filter(|_| access.as_ref().is_none_or(|a| !a.ends_with("status=403")));
-    access.into_iter().chain(basic).collect()
+    if access.as_ref().is_some_and(|a| a.ends_with("status=403")) || level.satisfy_any && allowed(level, client) { return access.into_iter().collect() }
+    let request = level.auth_request.as_ref().map(|uri| format!("auth_request {} {uri} unevaluated", level.auth_request_at));
+    access.into_iter().chain(auth_basic_line(level, r)).chain(request).collect()
 }
 
-fn auth_basic_line(level: &ReadLevel, r: &crate::vars::Request, client: Option<IpAddr>) -> Option<String> {
+fn allowed(level: &ReadLevel, client: Option<IpAddr>) -> bool {
+    let ruled = client.is_some() || level.access.first().is_some_and(|(net, _)| net.is_none());
+    ruled && crate::geo::verdict(&level.access, client.unwrap_or(Ipv4Addr::LOCALHOST.into())) == Some(true)
+}
+
+fn auth_basic_line(level: &ReadLevel, r: &crate::vars::Request) -> Option<String> {
     let realm = level.auth_basic.as_ref().filter(|_| level.auth_basic_user_file.is_some())?;
     let known = !realm.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)));
-    if known && realm.render(r, &Sent::default()) == "off" { return None }
-    let ruled = client.is_some() || level.access.first().is_some_and(|(net, _)| net.is_none());
-    let allowed = ruled && crate::geo::verdict(&level.access, client.unwrap_or(Ipv4Addr::LOCALHOST.into())) == Some(true);
-    (!level.satisfy_any || !allowed).then(|| format!("auth_basic {} unevaluated", level.auth_basic_at))
+    (!known || realm.render(r, &Sent::default()) != "off").then(|| format!("auth_basic {} unevaluated", level.auth_basic_at))
 }
 
 fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
@@ -1611,6 +1622,37 @@ mod tests {
         assert!(written("GET").contains(&asks.to_string()));
         assert!(written("DELETE").contains(&"auth_basic t:19 unevaluated".to_string()));
         assert_eq!(from_client(&conf, "http://a:81/", &[]), [""; 0]);
+    }
+
+    #[test]
+    fn says_auth_request_where_the_server_sends_the_subrequest() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-auth-request-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let conf = format!("server {{ listen 80; root {d}; auth_basic_user_file /none/users;\nauth_request /auth;\nlocation / {{ }}\nlocation /own {{\nauth_request /own?a=$uri;\nproxy_pass http://127.0.0.1:81; }}\nlocation /off {{ auth_request off; try_files $uri @app; }}\nlocation /try {{ try_files $uri @app; }}\nlocation /both {{\nauth_basic r;\ntry_files $uri @app; }}\nlocation /return {{ return 204; }}\nlocation /deny {{ deny all; try_files $uri @app; }}\nlocation /all {{ allow 192.0.2.0/24; deny all; }}\nlocation /any {{ satisfy any; allow 192.0.2.0/24; deny all; try_files $uri @app; }}\nlocation /open {{ satisfy any; allow all; }}\nlocation /unruled {{ satisfy any; }}\nlocation @app {{ auth_request off; return 200; }}\n}}");
+        let run = |path: &str, options: &[&str]| from_client(&conf, &format!("http://a{path}"), options);
+        let (inside, outside) = (["--client", "192.0.2.7"], ["--client", "198.51.100.1"]);
+        let (off, tried, both) = (run("/off", &[]), run("/try", &[]), run("/both", &[]));
+        let (any_in, any_out, any) = (run("/any", &inside), run("/any", &outside), run("/any", &[]));
+        let (deny, returned) = (run("/deny", &[]), run("/return", &[]));
+        std::fs::remove_dir_all(&dir).ok();
+        let moved = |at: usize| format!("try_files t:{at} $uri @app -> @app (fallback)");
+        let (asks, answered) = ("auth_request t:4 /auth unevaluated", "return t:20 200");
+        assert_eq!(run("/", &[]), [asks]);
+        assert_eq!(run("/own", &[])[..2], ["auth_request t:7 /own?a=$uri unevaluated", "upstream t:8 http://127.0.0.1:81"]);
+        assert_eq!(off, [&moved(9), answered]);
+        assert_eq!(tried, [asks, &moved(10), answered]);
+        assert_eq!(both, ["auth_basic t:12 unevaluated", asks, &moved(13), answered]);
+        assert_eq!(returned, ["return t:14 204"]);
+        assert_eq!(deny, ["access status=403"]);
+        assert_eq!(run("/all", &inside), [asks]);
+        assert_eq!(run("/all", &outside), ["access status=403"]);
+        assert_eq!(run("/all", &[]), ["access unevaluated", asks]);
+        assert_eq!(any_in, ["access unevaluated", &moved(17), answered]);
+        assert_eq!(any_out, ["access unevaluated", asks, &moved(17), answered]);
+        assert_eq!(any, any_out);
+        assert_eq!(run("/open", &[]), ["access unevaluated"]);
+        assert_eq!(run("/unruled", &inside), [asks]);
     }
 
     #[test]
