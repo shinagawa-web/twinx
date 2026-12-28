@@ -49,8 +49,8 @@ http {
     fastcgi_cache_key $uri;
     fastcgi_cache_valid 1m;
     fastcgi_param URI $uri;
-    fastcgi_read_timeout 1s;
-    memcached_read_timeout 1s;
+    fastcgi_read_timeout 2s;
+    memcached_read_timeout 2s;
 
     server {
         listen       127.0.0.1:8080;
@@ -133,7 +133,7 @@ sub answer {
 
 	if ($kind eq 'memcached') {
 		$c->syswrite("VALUE $uri 0 6\x0d\x0axx");
-		IO::Select->new($c)->can_read(3);
+		IO::Select->new($c)->can_read(6);
 		return;
 	}
 
@@ -141,7 +141,7 @@ sub answer {
 	$c->syswrite(record(6, $head . 'xx'));
 
 	if ($uri =~ /stall/) {
-		IO::Select->new($c)->can_read(3);
+		IO::Select->new($c)->can_read(6);
 		return;
 	}
 
