@@ -18,7 +18,7 @@ use Digest::MD5 qw/ md5_hex /;
 plan(skip_all => 'can leave orphaned process group')
 	unless $ENV{TEST_NGINX_UNSAFE};
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)
+my $t = Test::Nginx->new()->has(qw/http proxy cache rewrite/)
 	->write_file_expand('nginx.conf', <<'EOC');
 
 %%TEST_GLOBALS%%
@@ -42,6 +42,10 @@ http {
             proxy_pass   http://127.0.0.1:8081;
             proxy_cache  c;
         }
+
+        location /pid {
+            return 200 $pid;
+        }
     }
 
     server {
@@ -53,7 +57,7 @@ http {
 EOC
 
 $t->write_file('t.html', 'SEE-THIS');
-$t->run()->plan(6);
+$t->run()->plan(11);
 
 my $d = $t->testdir();
 my $pid = $t->read_file('nginx.pid');
@@ -65,10 +69,28 @@ kill 'USR2', $pid;
 ok(wait_for(10, sub { -s "$d/nginx.pid" && -e "$d/nginx.pid.oldbin" }),
 	'new master');
 
-kill 'WINCH', $pid;
-ok(wait_for(10, \&worker_exited, $t, $pid), 'old workers stopped');
+my $new = $t->read_file('nginx.pid');
+chomp $new;
+ok(wait_for(10, sub { started($t, $new) }), 'new worker');
 
-kill 'QUIT', $t->read_file('nginx.pid');
+my ($first) = started($t, $pid);
+kill 'WINCH', $pid;
+ok(wait_for(10, \&worker_exited, $t, $pid, $first), 'old workers stopped');
+
+kill 'HUP', $pid;
+ok(wait_for(10, sub { started($t, $pid) == 2 }), 'old workers started again');
+
+my ($worker) = started($t, $new);
+kill 'WINCH', $new;
+ok(wait_for(10, \&worker_exited, $t, $new, $worker), 'new workers stopped');
+
+my $again = (started($t, $pid))[1] // 'none';
+like(http_get('/pid'), qr/\x0d\x0a\x0d\x0a$again$/, 'started worker serves');
+
+kill 'WINCH', $pid;
+ok(wait_for(10, \&worker_exited, $t, $pid, $again), 'old workers stopped again');
+
+kill 'QUIT', $new;
 ok(wait_for(10, sub { ! -e "$d/nginx.pid.oldbin" }), 'back to old master');
 
 like(http_get('/t.html?after'), qr/SEE-THIS/, 'old master serves');
@@ -88,8 +110,15 @@ sub wait_for {
 	return 0;
 }
 
-sub worker_exited {
+sub started {
 	my ($t, $pid) = @_;
+	my @workers = $t->read_file('error.log')
+		=~ /\[notice\] $pid#\d+: start worker process (\d+)$/mg;
+	return @workers;
+}
+
+sub worker_exited {
+	my ($t, $pid, $worker) = @_;
 	return $t->read_file('error.log')
-		=~ /\[notice\] $pid#.*worker process \d+ exited with code 0/;
+		=~ /\[notice\] $pid#\d+: worker process $worker exited with code 0$/m;
 }
