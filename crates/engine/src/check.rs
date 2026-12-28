@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::conf::cache::{place_default, written_paths};
 use crate::conf::merge::{core_merge_error, merge_error};
 use crate::conf::same_locations;
-use crate::config::{Directive, NoteKind, Notes};
+use crate::config::{Directive, Note, NoteKind, Notes};
 use crate::directive_checks::{NOT_BUILT, Refusal, nginx_command, nginx_has, nginx_named, nginx_refusal, nginx_takes};
 use crate::host::Host;
 use crate::nginx_directives::Args;
@@ -550,10 +550,15 @@ pub fn refuse_unread_flag(block: &[Directive], i: usize) -> Result<(), String> {
     crate::units::flag(d).map(|_| ()).map_err(|e| format!("{e} in {}", d.at))
 }
 
+fn unimplemented(d: &Directive) -> Note {
+    let kind = if nginx_has(&d.name) { NoteKind::Plain } else { NoteKind::Unknown { name: d.name.clone() } };
+    Note { kind, ..Note::new(&d.at, unimplemented_note(&d.name)) }
+}
+
 pub fn note_unread(d: &Directive, ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
     let name = &d.name;
     refuse_unread(d, ctx)?;
-    notes.note(&d.at, unimplemented_note(name));
+    notes.push(unimplemented(d));
     if let Some(var) = defined_variable(d) {
         notes.note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
     }
@@ -567,7 +572,7 @@ pub fn note_inside(block: &[Directive], ctx: Option<Context>, notes: &mut Notes)
     for d in block {
         let name = &d.name;
         refuse_unread(d, ctx)?;
-        notes.note(&d.at, unimplemented_note(name));
+        notes.push(unimplemented(d));
         if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
             note_inside(inner, Some(inner_ctx), notes)?;
         }
