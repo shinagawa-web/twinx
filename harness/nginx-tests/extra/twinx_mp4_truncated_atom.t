@@ -106,9 +106,62 @@ for my $k (1 .. 3) {
 
 $t->write_file($_, $files{$_}) for keys %files;
 
+sub duration {
+	my ($atom, $ms) = @_;
+	my $old = pack('N', 10000);
+	$atom =~ s/\Q$old\E/pack('N', $ms)/e;
+	return $atom;
+}
+
+sub co64_moov {
+	my ($count, $stsc, @offsets) = @_;
+	my $ms = $count * 1000;
+	my $stbl = atom('stbl',
+		full('stsd', pack('N', 1) . atom('mp4v', "\0" x 8))
+		. full('stts', pack('NNN', 1, $count, 1000))
+		. full('stsc', pack('N*', @$stsc / 3, @$stsc))
+		. full('stsz', pack('NN', 0, $count) . pack('N', 100) x $count)
+		. full('co64', pack('NQ>*', scalar @offsets, @offsets)));
+	return atom('moov', duration($mvhd, $ms)
+		. atom('trak', duration($tkhd, $ms)
+			. atom('mdia', duration($mdhd, $ms) . $hdlr
+				. atom('minf', $vmhd . $dinf . $stbl))));
+}
+
+sub co64_cut {
+	my ($from, $to, $stsc, @starts) = @_;
+	my $head = length($ftyp) + 8
+		+ length(co64_moov($to - $from, $stsc, @starts));
+	return $ftyp . co64_moov($to - $from, $stsc,
+			map { $head + ($_ - $from) * 100 } @starts)
+		. atom('mdat', substr($mdat, 8 + $from * 100, ($to - $from) * 100));
+}
+
+sub write_co64 {
+	my ($t, $name, $gap) = @_;
+	my $first = length($ftyp) + $gap + 8;
+	open my $f, '>', $t->testdir() . "/$name" or die "Can't create $name: $!";
+	binmode $f;
+	print $f $ftyp, pack('N', 1) . 'free' . pack('Q>', $gap);
+	seek($f, $first - 8, 0);
+	print $f $mdat, co64_moov(10, [1, 2, 1],
+		map { $first + $_ * 200 } 0 .. 4);
+	close $f or die "Can't write $name: $!";
+}
+
+my %co64 = ('co64.mp4' => 1024, 'co64_4g.mp4' => 2 ** 32);
+write_co64($t, $_, $co64{$_}) for keys %co64;
+
+my @cuts = (
+	['?start=3', 3, 10, [1, 1, 1, 2, 2, 1], 3, 4, 6, 8],
+	['?end=7', 0, 7, [1, 2, 1, 4, 1, 1], 0, 2, 4, 6],
+	['?start=3&end=7', 3, 7, [1, 1, 1, 2, 2, 1, 3, 1, 1], 3, 4, 6],
+);
+
 my @queries = ('?start=1', '?start=1&end=2', '?end=1');
 
-$t->plan(scalar(keys %files) * (@queries + 3))->run();
+$t->plan(scalar(keys %files) * (@queries + 3)
+	+ keys(%co64) * @cuts * 2)->run();
 
 for my $name (sort keys %files) {
 	for my $q (@queries) {
@@ -118,6 +171,16 @@ for my $name (sort keys %files) {
 	like($r, qr/^HTTP\/1\.1 200 /, "$name without arguments");
 	is(length(http_content($r)), length($files{$name}),
 		"$name without arguments, whole file");
+}
+
+for my $name (sort keys %co64) {
+	for (@cuts) {
+		my ($q, @cut) = @$_;
+		my $r = http_get("/$name$q");
+		like($r, qr/^HTTP\/1\.1 200 /, "$name$q cut");
+		is(unpack('H*', http_content($r)), unpack('H*', co64_cut(@cut)),
+			"$name$q atoms, offsets and media");
+	}
 }
 
 $t->stop();
