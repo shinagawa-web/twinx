@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-The experiment and its loop are described in docs/experiment.md. How a change reaches main is in docs/loop.md.
+How twinx is tested, and what CI checks, is in docs/testing.md. How a change reaches main is in docs/loop.md.
 
 ## Language
 
