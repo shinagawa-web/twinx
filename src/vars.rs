@@ -113,6 +113,15 @@ impl Vars {
         self.ends.clear();
     }
 
+    fn trade(&mut self, other: &mut Vars) {
+        let numbered = |v: &mut (String, String)| v.0.bytes().all(|c| c.is_ascii_digit());
+        let own: Vec<_> = self.set.extract_if(.., numbered).collect();
+        let others: Vec<_> = other.set.extract_if(.., numbered).collect();
+        std::mem::swap(&mut self.set, &mut other.set);
+        self.set.extend(own);
+        other.set.extend(others);
+    }
+
     fn capture<'n, 'c>(&mut self, count: usize, names: impl Iterator<Item = Option<&'n str>>, group: impl Fn(usize) -> Cow<'c, str>) {
         self.clear_captures();
         self.ends.reserve(count);
@@ -629,6 +638,11 @@ impl Request {
 
     pub fn set_var(&self, name: &str, value: String) {
         self.shared.vars.borrow_mut().put(name, value);
+    }
+
+    pub fn trade_vars(&self, other: &Request) {
+        self.shared.vars.borrow_mut().trade(&mut other.shared.vars.borrow_mut());
+        self.shared.geo.swap(&other.shared.geo);
     }
 
     pub fn set_captures(&self, re: &Regex, caps: &Captures) {

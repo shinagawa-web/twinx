@@ -2817,6 +2817,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
     let mut sub = subrequest_of(to, uri, uri);
+    sub.shared.geo.borrow_mut().clone_from(&to.shared.geo.borrow());
     let (mut resp, at, mut moved) = run_subrequest(server, &mut sub, true).await;
     if let Some(late) = sub_line(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true) { late.write(0); }
     if !level.auth_request_set.is_empty() {
@@ -2827,10 +2828,13 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
         for op in &level.auth_request_set {
             if let Op::Set(name, value) = op {
                 let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default() });
+                to.trade_vars(&done);
                 store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+                to.trade_vars(&done);
             }
         }
     }
+    to.trade_vars(moved.as_deref().unwrap_or(&sub));
     if let Some(moved) = moved.as_mut() { moved.recycle(); }
     sub.recycle();
     recycle_tries((resp.upstream_addr.take(), resp.upstream_status.take(), resp.upstream_time.take(), resp.upstream_bytes.take()));
