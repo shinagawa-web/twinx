@@ -448,13 +448,15 @@ my @texts = (
 	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
 	'variables of the reference build that fit no variables_hash_max_size'
 		=> '{ events { } http { variables_hash_max_size 740; } stream { variables_hash_max_size 0; } }',
-	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 740 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size',
+	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 740 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size'
+		. "\n" . 'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
 	'variables of the reference build that fit variables_hash_max_size'
 		=> '{ events { } http { variables_hash_max_size 741; } stream { variables_hash_max_size 0; } }',
 	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
 	'stream variables of the reference build that fit no variables_hash_max_size'
 		=> '{ events { } stream { variables_hash_max_size 249; } http { variables_hash_max_size 0; } }',
-	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 249 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size',
+	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 249 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size'
+		. "\n" . 'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
 	'stream variables of the reference build that fit variables_hash_max_size'
 		=> '{ events { } stream { variables_hash_max_size 250; } http { variables_hash_max_size 0; } }',
 	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
@@ -530,7 +532,8 @@ my @texts = (
 	'listen quic with ssl' => 'server { listen 127.0.0.1:8080 quic ssl; }',
 	'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
 	'listen quic with http2' => 'server { listen 127.0.0.1:8080 quic http2; }',
-	'warn the "listen ... http2" directive is deprecated, use the "http2" directive instead',
+	'warn the "listen ... http2" directive is deprecated, use the "http2" directive instead'
+		. "\n" . 'emerg "listen" directive "http2" parameter is incompatible with "quic"',
 	'listen quic with so_keepalive' => 'server { listen 127.0.0.1:8080 quic so_keepalive=off; }',
 	'emerg "listen" directive "so_keepalive" parameter is incompatible with "quic"',
 	'listen quic with proxy_protocol' => 'server { listen 127.0.0.1:8080 quic proxy_protocol; }',
@@ -711,14 +714,23 @@ sub handshake {
 }
 
 sub said {
-	my $err = checked(@_);
-	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
+	my ($err, $status) = checked(@_);
+	my @lines = messages($err);
+	return $err unless @lines;
+	return $lines[0] if $status eq '0' || $lines[0] =~ /^emerg /;
+	return join "\n", @lines, "status $status" unless grep { /^emerg / } @lines;
+	return join "\n", @lines;
 }
 
 sub said_all {
-	my $err = checked(@_);
+	my ($err) = checked(@_);
+	return join("\n", messages($err)) || $err;
+}
+
+sub messages {
+	my ($err) = @_;
 	my @lines = $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/mg;
-	return @lines ? join "\n", map { "$lines[2 * $_] $lines[2 * $_ + 1]" } 0 .. $#lines / 2 : $err;
+	return map { "$lines[2 * $_] $lines[2 * $_ + 1]" } 0 .. @lines / 2 - 1;
 }
 
 sub checked {
@@ -737,14 +749,19 @@ sub checked {
 			or POSIX::_exit(1);
 	}
 
+	my $status = 'none after 5 s';
+
 	for (1 .. 500) {
-		last if waitpid($pid, WNOHANG) != 0;
+		if (waitpid($pid, WNOHANG) != 0) {
+			$status = $?;
+			last;
+		}
 		select undef, undef, undef, 0.01;
 	}
 
 	unlink "$d/nginx.pid";
 
-	return $t->read_file('test.err');
+	return ($t->read_file('test.err'), $status);
 }
 
 sub refusal {
