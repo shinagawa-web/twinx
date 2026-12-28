@@ -176,6 +176,10 @@ fn der(tag: u8, content: &[u8]) -> Vec<u8> {
     [&[tag][..], &len, content].concat()
 }
 
+pub fn length(answer: &[u8]) -> Option<usize> {
+    tlv(answer).filter(|_| answer[1] != 0x80).map(|(_, _, whole, _)| whole.len())
+}
+
 fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
     let (&tag, rest) = d.split_first()?;
     let (&first, rest) = rest.split_first()?;
