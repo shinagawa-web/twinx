@@ -47,6 +47,7 @@ mod pkcs11;
 mod ocsp;
 #[allow(dead_code)]
 mod openssl_conf;
+mod resolved;
 mod resolver;
 mod rsa;
 mod shm;

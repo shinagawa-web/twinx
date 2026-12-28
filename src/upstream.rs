@@ -1,8 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
-use std::net::{IpAddr, SocketAddr};
-use std::rc::Rc;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
@@ -12,6 +11,7 @@ use tokio::io::Interest;
 
 pub use twinx_engine::upstream::{Addr, Balance, Expires, Keepalive, LearnPlain, Peer, Resolving, StickyCookie, samesite};
 
+use crate::resolved::{Name, Resolved};
 use crate::stream::Stream;
 use crate::vars::Template;
 
@@ -225,15 +225,8 @@ pub struct Upstream {
     out: AtomicUsize,
 }
 
-type Found = (SocketAddr, i64, bool);
+type Found = crate::resolved::Found<i64>;
 pub type Placed<F> = (usize, F, Arc<usize>);
-
-fn same(a: &[Found], b: &[Found]) -> bool {
-    let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    a.sort();
-    b.sort();
-    a == b
-}
 
 #[derive(Debug)]
 struct Zone(Arc<crate::shm::Owned>, *mut State, #[expect(dead_code)] crate::shm::Trial);
@@ -425,6 +418,51 @@ impl Shared {
     }
 }
 
+impl Resolved for Upstream {
+    type Weight = i64;
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn names(&self) -> Vec<Name<'_, i64>> {
+        self.resolving.iter().map(|r| Name { host: &r.host, port: r.port, service: r.service.as_deref(), weight: r.peer.weight }).collect()
+    }
+
+    fn resolver(&self) -> Option<(Arc<crate::resolver::Resolver>, Duration)> {
+        self.resolver.clone()
+    }
+
+    fn memory(&self) -> Option<&crate::shm::Zone> {
+        self.memory.get().map(|m| &**m)
+    }
+
+    fn resolved(&self) -> &RwLock<Option<Arc<Upstream>>> {
+        &self.resolved
+    }
+
+    fn has_backups(&self) -> bool {
+        matches!(self.balance, Balance::RoundRobin | Balance::LeastConn)
+    }
+
+    fn with(&self, resolved: &[Vec<Found>]) -> Upstream {
+        let mut peers = self.peers.clone();
+        for (r, found) in self.resolving.iter().zip(resolved) {
+            peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string().into(), addr: addr.into(), weight, backup, ..r.peer.clone() }));
+        }
+        let mut up = Upstream::new(peers);
+        (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
+        up.cache = self.cache.clone();
+        up.state = self.state.clone();
+        up.placed = Some(self.place(resolved));
+        up.balance = match &self.balance {
+            Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap_or_default()),
+            b => b.clone(),
+        };
+        up
+    }
+}
+
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = Arc::new(Shared::new(peers.iter().map(|p| p.weight)));
@@ -445,23 +483,6 @@ impl Upstream {
         self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    fn with(&self, resolved: &[Vec<Found>]) -> Upstream {
-        let mut peers = self.peers.clone();
-        for (r, found) in self.resolving.iter().zip(resolved) {
-            peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string().into(), addr: addr.into(), weight, backup, ..r.peer.clone() }));
-        }
-        let mut up = Upstream::new(peers);
-        (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
-        up.cache = self.cache.clone();
-        up.state = self.state.clone();
-        up.placed = Some(self.place(resolved));
-        up.balance = match &self.balance {
-            Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap_or_default()),
-            b => b.clone(),
-        };
-        up
-    }
-
     fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed<Found>> {
         let previous = self.renewed();
         self.state.place(previous.as_ref().and_then(|u| u.placed.as_deref()), resolved, |f| f.1)
@@ -469,68 +490,6 @@ impl Upstream {
 
     fn slot(&self, i: usize) -> usize {
         self.state.slot(self.placed.as_deref(), i)
-    }
-
-    pub fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
-        let Some((resolver, timeout)) = self.resolver.clone() else { return Vec::new() };
-        let known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
-        if known.iter().any(Option::is_some) { self.publish(&known) }
-        let known = Rc::new(RefCell::new(known));
-        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, (resolver.clone(), timeout, log), known.clone()))).collect()
-    }
-
-    async fn keep_name(self: Arc<Self>, i: usize, (resolver, timeout, log): (Arc<crate::resolver::Resolver>, Duration, bool), known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
-        let r = &self.resolving[i];
-        loop {
-            let (found, until) = self.lookup(&resolver, r, timeout, log).await;
-            if let Some(found) = found.filter(|f| known.borrow()[i].as_deref().is_none_or(|k| !same(k, f))) {
-                self.remember(r, &found);
-                known.borrow_mut()[i] = Some(found);
-                self.publish(&known.borrow());
-            }
-            let next = until.min(Instant::now() + Duration::from_secs(3600));
-            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
-        }
-    }
-
-    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration, log: bool) -> (Option<Vec<Found>>, Instant) {
-        let Some(service) = &r.service else {
-            let (addrs, until) = resolver.renew(&r.host, timeout, log).await;
-            return (addrs.map(|a| a.into_iter().map(|ip| (SocketAddr::new(ip, r.port), r.peer.weight, false)).collect()), until)
-        };
-        let (services, until) = resolver.service(&crate::resolver::service_name(service, &r.host), timeout, log.then_some((service, &r.host))).await;
-        (services.map(|s| self.served(r, s)), until)
-    }
-
-    fn served(&self, r: &Resolving, services: Vec<crate::resolver::Service>) -> Vec<Found> {
-        let backups = matches!(self.balance, Balance::RoundRobin | Balance::LeastConn);
-        let first = services.iter().map(|s| s.2).min().unwrap_or_default();
-        let weight = |w: u16| if r.peer.weight != 1 { r.peer.weight } else { i64::from(w) };
-        services.into_iter().filter(|s| backups || s.2 == first).map(|(addr, w, priority)| (addr, weight(w), priority != first)).collect()
-    }
-
-    fn publish(&self, known: &[Option<Vec<Found>>]) {
-        let resolved: Vec<Vec<Found>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
-        *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
-    }
-
-    fn memory_key(&self, r: &Resolving) -> Vec<u8> {
-        format!("{}\0{}\0{}", self.name, r.host, r.service.as_deref().unwrap_or_default()).into_bytes()
-    }
-
-    fn remembered(&self, r: &Resolving) -> Option<Vec<Found>> {
-        let value = String::from_utf8(self.memory.get()?.get(&self.memory_key(r), 0)?).ok()?;
-        value.split_whitespace().map(|e| {
-            let mut parts = e.split(',');
-            let (addr, weight, backup) = (parts.next()?.parse::<SocketAddr>().ok()?, parts.next()?.parse().ok()?, parts.next()? == "1");
-            Some(match r.service { None => (SocketAddr::new(addr.ip(), r.port), r.peer.weight, false), Some(_) => (addr, weight, backup) })
-        }).collect()
-    }
-
-    fn remember(&self, r: &Resolving, found: &[Found]) {
-        let Some(memory) = self.memory.get() else { return };
-        let value = found.iter().map(|(addr, weight, backup)| format!("{addr},{weight},{}", u8::from(*backup))).collect::<Vec<_>>().join(" ");
-        memory.put(&self.memory_key(r), value.as_bytes(), u64::MAX);
     }
 
     pub fn share(&self) -> Result<(), String> {
@@ -850,7 +809,7 @@ mod tests {
     use super::*;
     use crate::stream::block_on;
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     impl Upstream {
@@ -1115,7 +1074,7 @@ mod tests {
         assert!(matches!(now.balance, Balance::LeastConn) && now.resolving.is_empty());
         u.publish(&[None]);
         assert_eq!(u.now().peers.len(), 1);
-        let served = u.served(&u.resolving[0], vec![("127.0.0.6:81".parse().unwrap(), 5, 10), ("127.0.0.7:82".parse().unwrap(), 5, 20)]);
+        let served = u.served(&u.names()[0], vec![("127.0.0.6:81".parse().unwrap(), 5, 10), ("127.0.0.7:82".parse().unwrap(), 5, 20)]);
         assert_eq!(served, [("127.0.0.6:81".parse().unwrap(), 3, false), ("127.0.0.7:82".parse().unwrap(), 3, true)]);
     }
 
