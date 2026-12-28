@@ -1966,8 +1966,16 @@ fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
-    let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && sends_files(stream);
+pub type Next<'t> = std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>> + 't>>;
+
+pub trait Through {
+    fn feed(&mut self, data: &[u8]);
+    fn end(&mut self);
+    fn next(&mut self) -> Next<'_>;
+}
+
+async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), (mut through, ending): (Option<&mut dyn Through>, E)) -> (bool, (usize, usize), Vec<(String, String)>) {
+    let direct = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0 && sends_files(stream);
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
     let (mut parts, none) = (resp.parts.iter(), &[][..]);
@@ -1991,22 +1999,33 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
                 &*piece
             } else { std::mem::take(&mut lead) };
             loop {
-                let (mut part, mut all) = (piece, true);
+                let mut all = true;
                 if let Some(c) = &mut file.coder {
                     let Ok(is) = c.code(piece, false, false) else { return false };
                     all = is;
                     if all && file.len == 0 && parts.len() == 0 && c.end().is_err() { return false }
-                    part = c.ready();
                 }
                 let last = all && file.len == 0 && parts.len() == 0;
-                in_chunk(chunked, raw.len() + part.len(), &mut size, &mut tail);
-                if let Some(ending) = ending.take_if(|_| chunked && last) { trailers = ending(resp, &mut tail); }
-                if last || !raw.is_empty() || !part.is_empty() {
-                    if let Some(tcp) = stream.tcp().filter(|_| last && asked.1.tcp_nodelay) { set_nodelay(tcp, asked.0); }
-                    let (before, sent) = (pace.sent, send_watched(stream, &[head, &size, raw, part, &tail], &mut pace, time).await);
-                    passed += (pace.sent - before).saturating_sub(head.len() + size.len()).min(raw.len() + part.len());
-                    if !sent || last { return sent }
-                    (head, raw) = (&[], &[]);
+                if let Some(t) = &mut through {
+                    t.feed(file.coder.as_ref().map_or(piece, |c| c.ready()));
+                    if last { t.end(); }
+                }
+                let mut begun = false;
+                loop {
+                    let given = match &mut through { Some(t) => t.next().await, None => None };
+                    let part = match (&given, &file.coder) { (Some(given), _) => given, _ if through.is_some() => none, (_, Some(c)) => c.ready(), _ => piece };
+                    let ends = last && given.is_none();
+                    in_chunk(chunked, raw.len() + part.len(), &mut size, &mut tail);
+                    if let Some(ending) = ending.take_if(|_| chunked && ends) { trailers = ending(resp, &mut tail); }
+                    if ends && !begun || !raw.is_empty() || !part.is_empty() || !tail.is_empty() {
+                        if let Some(tcp) = stream.tcp().filter(|_| last && asked.1.tcp_nodelay) { set_nodelay(tcp, asked.0); }
+                        let (before, sent) = (pace.sent, send_watched(stream, &[head, &size, raw, part, &tail], &mut pace, time).await);
+                        passed += (pace.sent - before).saturating_sub(head.len() + size.len()).min(raw.len() + part.len());
+                        if !sent { return false }
+                        (head, raw, begun) = (&[], &[], true);
+                    }
+                    if ends { return true }
+                    if given.is_none() { break }
                 }
                 if let Some(c) = &mut file.coder { c.written(); }
                 if all { break }
@@ -3138,13 +3157,12 @@ fn ssis(level: &Level, resp: &Response) -> bool {
     level.ssi && !bodiless(resp) && typed(&level.ssi_types, resp)
 }
 
-async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, held: Option<&crate::ssi::Held>, flow: &Passings<'a>) {
+async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, streamed: bool, flow: &Passings<'a>) {
     let kept = |name: &str| !["content-length", "accept-ranges"].iter().chain(if level.ssi_last_modified { &[][..] } else { &["last-modified", "etag"][..] }).any(|n| name.eq_ignore_ascii_case(n));
     resp.headers.retain(|h| kept(&h.0));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
-    if r.method == "HEAD" { return; }
-    if let Some(held) = held { return code_with(resp, Coder::ssi(held.clone())) }
+    if r.method == "HEAD" || streamed { return; }
     let url = resp.rest.as_ref().map(|rest| rest.url());
     finish(resp, (level, r)).await;
     load(r, level, resp);
@@ -4760,6 +4778,12 @@ async fn follow_error_pages<'a>(server: &'a Server, r: &Request, (mut resp, mut 
     ((resp, level, last), Followed { redirected, pages, spent, unsatisfied, closes })
 }
 
+type Beside<'a> = (Passings<'a>, std::cell::OnceCell<Box<crate::vars::Shared>>, RefCell<Option<crate::ssi::Leading>>);
+
+fn goes_through(beside: &Option<Box<Beside>>) -> bool {
+    beside.as_ref().is_some_and(|beside| beside.2.borrow().is_some())
+}
+
 async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
         Begun::Answered(answered) => *answered,
@@ -4824,13 +4848,13 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
     header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
-    let mut flow = (adding || including).then(Box::<(Passings, std::cell::OnceCell<Box<crate::vars::Shared>>, Option<crate::ssi::Held>)>::default);
+    let flow = (adding || including).then(Box::<Beside>::default);
     let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, &flow.0)).await.map(Box::new), _ => None };
-    if let Some(flow) = flow.as_mut().filter(|_| streamed_ssi) { flow.2 = Some(Default::default()); }
-    if let Some((flow, kept, held)) = flow.as_deref().filter(|_| including) {
+    if let Some(flow) = flow.as_ref().filter(|_| streamed_ssi) { flow.2.replace(Some(Default::default())); }
+    if let Some((flow, kept, _)) = flow.as_deref().filter(|_| including) {
         if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
         if !level.add_trailer.is_empty() { kept.get_or_init(Box::default).copy_vars(&r.shared); }
-        Box::pin(ssi(server, level, r, &mut resp, held.as_ref(), flow)).await;
+        Box::pin(ssi(server, level, r, &mut resp, streamed_ssi, flow)).await;
     }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
     if !streams { finish(&mut resp, (level, r)).await; }
@@ -4867,7 +4891,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let mut headed = false;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(level, r, &format!("thread pool \"{name}\" not found"));
-        headed = level.sendfile && sends_files(stream) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
+        headed = level.sendfile && !goes_through(&flow) && sends_files(stream) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
         if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
@@ -4878,13 +4902,13 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     if [204, 304].contains(&resp.status) { without_body(&mut resp); }
     let once = if level.sendfile && sends_files(stream) { PIECE / 2 } else { PIECE };
-    let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
+    let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some() || goes_through(&flow));
     if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
     let status = resp.status;
     let silent = [408, 444, 499].contains(&status);
     let mut cut = (resp.cut.is_some() || resp.aborted) && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
     let silent = silent || cut && resp.cut.as_ref().is_some_and(|c| c.malformed);
-    if let Some(flow) = flow.as_mut().filter(|_| silent) { flow.2 = None; }
+    if let Some(flow) = flow.as_ref().filter(|_| silent) { flow.2.replace(None); }
     let whole = || resp.cut.as_ref().filter(|_| cut).map_or(Some(resp.len()), |c| c.length);
     let length = resp.told.unwrap_or_else(|| resp.rest.as_ref().map_or_else(whole, |rest| rest.length)).filter(|_| !resp.unknown_length);
     let unknown = length.is_none() && r.method != "HEAD" && ![204, 304].contains(&status);
@@ -4981,20 +5005,22 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         in_chunk(chunked, lead, &mut size, &mut tail);
         out.extend([&size[..], &before[..], &tail].concat());
     }
-    let later = before.is_some() || flow.as_ref().is_some_and(|flow| flow.2.is_some());
+    let later = before.is_some() || goes_through(&flow);
     let ended = |resp: &Response, to: &mut Vec<u8>| if later { Vec::new() } else { ending(resp, to) };
     let mut after_pace = pace.clone();
     if let Some(rest) = resp.rest.take() {
-        (written, (bytes, data), trailers) = if !chunked && rest.all_here() {
+        (written, (bytes, data), trailers) = if !chunked && !goes_through(&flow) && rest.all_here() {
             let (written, bytes) = pass_whole(stream, rest, &mut resp, &out, pace, level).await;
             (written, bytes, Vec::new())
         } else {
-            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ended)).await
+            let mut through = flow.as_ref().map(|flow| flow.2.borrow_mut());
+            Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), (through.as_deref_mut().and_then(|t| t.as_mut()).map(|t| t as &mut dyn Through), ended))).await
         };
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
     } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
-        (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), ended)).await;
+        let mut through = flow.as_ref().map(|flow| flow.2.borrow_mut());
+        (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), (through.as_deref_mut().and_then(|t| t.as_mut()).map(|t| t as &mut dyn Through), ended))).await;
         body = bytes.saturating_sub(head_len);
     } else {
         let mut tail = Vec::new();
@@ -5021,7 +5047,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if later {
         data += lead.min(body);
         if written && (!cut || before.is_none() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
-            let after = match &flow { Some(flow) if let Some(held) = &flow.2 => Box::pin(ssi_page(server, (level, r), &mut resp, held.take(), &flow.0)).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
+            let after = match &flow { Some(flow) if let Some(mut leading) = flow.2.take() => Box::pin(ssi_page(server, (level, r), &mut resp, leading.held(), &flow.0)).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
             if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(&flow.0, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
@@ -5346,12 +5372,12 @@ fn code_with(resp: &mut Response, coder: Coder) {
     *place = Some(Box::new(match place.take() { Some(first) => first.then(coder), None => coder }));
 }
 
-async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, rest: Box<Rest>, resp: &mut Response, head: (&[u8], bool), mut pace: Pace, of: (&Level, &Request), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
+async fn pass<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, rest: Box<Rest>, resp: &mut Response, head: (&[u8], bool), mut pace: Pace, of: (&Level, &Request), (through, ending): (Option<&mut dyn Through>, E)) -> (bool, (usize, usize), Vec<(String, String)>) {
     let (mut rest, mut read, mut passed, mut trailers) = (Some(rest), 0, 0, Vec::new());
     let ending = |resp: &Response, to: &mut Vec<u8>| trailers = ending(resp, to);
     let written = tokio::select! {
         biased;
-        written = pass_pieces(stream, (&mut rest, &mut read, &mut passed), resp, head, &mut pace, of, ending) => written.unwrap_or_else(|| {
+        written = pass_pieces(stream, (&mut rest, &mut read, &mut passed), resp, head, &mut pace, of, (through, ending)) => written.unwrap_or_else(|| {
             if pace.sent == 0 { resp.status = 499; }
             let action = |rest: &Rest| if rest.sizes.is_err() && pace.sent > 0 { "sending to client" } else { "reading upstream" };
             if let Some((rest, gone)) = rest.as_ref().and_then(|rest| Some((rest, client_gone(stream, action(rest))?))) { log_at(of.0, of.1, "info", &gone, &rest.url()); }
@@ -5543,7 +5569,7 @@ async fn behind<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], mut fro
     }
 }
 
-async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box<Rest>>, &mut usize, &mut usize), resp: &mut Response, (mut head, chunked): (&[u8], bool), pace: &mut Pace, of: (&Level, &Request), ending: impl FnOnce(&Response, &mut Vec<u8>)) -> Option<bool> {
+async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box<Rest>>, &mut usize, &mut usize), resp: &mut Response, (mut head, chunked): (&[u8], bool), pace: &mut Pace, of: (&Level, &Request), (mut through, ending): (Option<&mut dyn Through>, impl FnOnce(&Response, &mut Vec<u8>))) -> Option<bool> {
     let Some(from) = rest.as_mut() else { return Some(true) };
     let (level, time) = (of.0, send_timeout(of.0));
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
@@ -5608,10 +5634,11 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             let mut owned = !lent.is_empty();
             let end = if owned { 0 } else { incoming.buffers.part(incoming.ended || !chunked && pace.rate == 0) };
             let mut part: &[u8] = if owned { &lent } else { &incoming.buffers.data[..end] };
-            let (mut goes, mut last) = (true, incoming.ended && incoming.spool.left() == 0 && (!owned || incoming.buffers.ready == 0));
+            let mut last = incoming.ended && incoming.spool.left() == 0 && (!owned || incoming.buffers.ready == 0);
+            let flush = unbuffered && !part.is_empty();
+            let mut goes = through.is_none() || last || flush && !head.is_empty();
             if let Some(c) = &mut coder {
                 let failed = |error| Some(Box::new(Cut { length: None, malformed: false, failed: Some(error) }));
-                let flush = unbuffered && !part.is_empty();
                 let all = match c.code(part, flush, last && incoming.resp.cut.is_some()) {
                     Ok(all) => all,
                     Err(error) => {
@@ -5624,46 +5651,57 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 goes = last;
                 if last && incoming.resp.cut.is_none() { if let Err(error) = c.end() { (incoming.resp.cut, goes) = (failed(error), matches!(stream, Stream::Pipe(_))); } }
                 part = c.ready();
-                goes |= !part.is_empty() || all && flush && !head.is_empty();
+                goes |= through.is_none() && !part.is_empty() || all && flush && !head.is_empty();
             }
-            in_chunk(chunked, part.len(), &mut size, &mut tail);
-            if let Some(ending) = ending.take_if(|_| last) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
-            if goes {
-                let (before, lead, mut length) = (pace.sent, head.len() + size.len(), part.len());
-                if last && ends_after_the_store(!tail.is_empty(), lead + length, level.postpone_output) { incoming.late.put(); }
-                let sent = {
-                    let (parts, late) = ([head, &size, part, &tail], &mut incoming.late);
-                    let mut sending = std::pin::pin!(send_now(stream, &parts, pace));
-                    std::future::poll_fn(|cx| { let sent = sending.as_mut().poll(cx); late.put(); sent }).await
-                };
-                let written = match sent {
-                    Some(sent) => if sent { Ok(()) } else { Err(Some(false)) },
-                    None => {
-                        let (mut done, mut first) = (pace.sent - before, [head, size.as_slice()]);
-                        let part = if let Some(c) = &coder { c.ready() } else {
-                            if !owned {
-                                let (data, mut whole) = (done.saturating_sub(lead).min(end), 0);
-                                length = if incoming.ended { end } else { incoming.buffers.part_of(data).min(end) };
-                                if !incoming.ended { whole = incoming.buffers.whole(data); }
-                                if whole > 0 {
-                                    incoming.buffers.written(whole);
-                                    (done, first) = (done - lead - whole, [&[][..]; 2]);
+            if let Some(t) = &mut through {
+                t.feed(part);
+                if last && incoming.resp.cut.is_none() { t.end(); }
+                if coder.is_none() { release(&mut incoming.buffers, &mut lent, owned, end); }
+            }
+            let mut begun = false;
+            loop {
+                let given = match &mut through { Some(t) => t.next().await, None => None };
+                let part: &[u8] = if through.is_some() { given.as_deref().unwrap_or_default() } else if let Some(c) = &coder { c.ready() } else if owned { &lent } else { &incoming.buffers.data[..end] };
+                in_chunk(chunked, part.len(), &mut size, &mut tail);
+                if let Some(ending) = ending.take_if(|_| last && given.is_none()) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
+                if given.as_ref().map_or(goes && (!begun || !head.is_empty() || !tail.is_empty()), |given| !given.is_empty()) {
+                    let (before, lead, mut length) = (pace.sent, head.len() + size.len(), part.len());
+                    if last && ends_after_the_store(!tail.is_empty(), lead + length, level.postpone_output) { incoming.late.put(); }
+                    let sent = {
+                        let (parts, late) = ([head, &size, part, &tail], &mut incoming.late);
+                        let mut sending = std::pin::pin!(send_now(stream, &parts, pace));
+                        std::future::poll_fn(|cx| { let sent = sending.as_mut().poll(cx); late.put(); sent }).await
+                    };
+                    let written = match sent {
+                        Some(sent) => if sent { Ok(()) } else { Err(Some(false)) },
+                        None => {
+                            let (mut done, mut first) = (pace.sent - before, [head, size.as_slice()]);
+                            let part = if through.is_some() { given.as_deref().unwrap_or_default() } else if let Some(c) = &coder { c.ready() } else {
+                                if !owned {
+                                    let (data, mut whole) = (done.saturating_sub(lead).min(end), 0);
+                                    length = if incoming.ended { end } else { incoming.buffers.part_of(data).min(end) };
+                                    if !incoming.ended { whole = incoming.buffers.whole(data); }
+                                    if whole > 0 {
+                                        incoming.buffers.written(whole);
+                                        (done, first) = (done - lead - whole, [&[][..]; 2]);
+                                    }
+                                    if lent.capacity() == 0 { lent = body_buffer(); }
+                                    incoming.buffers.lend(length - whole, &mut lent);
+                                    owned = true;
                                 }
-                                if lent.capacity() == 0 { lent = body_buffer(); }
-                                incoming.buffers.lend(length - whole, &mut lent);
-                                owned = true;
-                            }
-                            &lent
-                        };
-                        Box::pin(behind(stream, &[first[0], first[1], part, &tail], done, pace, &mut incoming)).await
-                    }
-                };
-                *passed += (pace.sent - before).saturating_sub(lead).min(length);
-                if let Err(written) = written { return written }
-                if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay && !head.is_empty() && !last) { set_nodelay(tcp, of.1); }
-                head = &[];
+                                &lent
+                            };
+                            Box::pin(behind(stream, &[first[0], first[1], part, &tail], done, pace, &mut incoming)).await
+                        }
+                    };
+                    *passed += (pace.sent - before).saturating_sub(lead).min(length);
+                    if let Err(written) = written { return written }
+                    if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay && !head.is_empty() && !last) { set_nodelay(tcp, of.1); }
+                    (head, begun) = (&[], true);
+                }
+                if given.is_none() { break }
             }
-            match &mut coder { Some(c) => c.written(), None => release(&mut incoming.buffers, &mut lent, owned, end) }
+            match &mut coder { Some(c) => c.written(), None if through.is_none() => release(&mut incoming.buffers, &mut lent, owned, end), None => {} }
         }
     }
     recycle_body(std::mem::take(&mut incoming.buffers.data));
@@ -16211,7 +16249,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 file.start += if got == 0 && to > 0 { to } else { 0 };
                 file.len -= file.start;
                 let level = &config.servers[0].level;
-                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, level), |_, _| Vec::new()).await;
+                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, level), (None, |_, _| Vec::new())).await;
                 drop(s);
                 assert_eq!(client.read_to_end(&mut Vec::new()).await.unwrap(), 0);
                 sent
@@ -16246,7 +16284,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             length(to);
             block_on(async {
                 let (mut s, mut client) = pair().await;
-                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), |_, _| Vec::new()).await;
+                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), (None, |_, _| Vec::new())).await;
                 drop(s);
                 let mut got = Vec::new();
                 client.read_to_end(&mut got).await.unwrap();
@@ -16279,7 +16317,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let mut s = Stream::Ktls(Box::new(crate::ktls::Ktls::new(tcp, Vec::new())));
                 let file = resp.file.unwrap();
                 assert!(sends_files(&s) && file.coder.is_none() && file.directio == 0);
-                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), |_, _| Vec::new()).await;
+                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), (None, |_, _| Vec::new())).await;
                 drop(s);
                 let mut got = Vec::new();
                 client.read_to_end(&mut got).await.unwrap();
