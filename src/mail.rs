@@ -1232,20 +1232,20 @@ async fn smtp_login(of: Context<'_>, addr: SocketAddr, state: &Smtp, (passwd, no
     Ok((up.io, b"235 2.0.0 OK\r\n".to_vec()))
 }
 
-pub fn serve(server: Arc<Server>, tcp: TcpStream, addrs: (SocketAddr, SocketAddr, u64)) -> impl Future<Output = ()> {
+pub fn serve(server: Arc<Server>, stream: Stream, ssl: Option<Box<crate::tls::Session>>, addrs: (SocketAddr, SocketAddr, SocketAddr, u64)) -> impl Future<Output = ()> {
     let busy = crate::http::Busy::new();
     async move {
         let _busy = busy;
-        tokio::select! { biased; () = session(server, tcp, addrs) => {} () = crate::http::halted() => {} }
+        tokio::select! { biased; () = session(server, stream, ssl, addrs) => {} () = crate::http::halted() => {} }
     }
 }
 
-async fn session(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
+async fn session(server: Arc<Server>, mut stream: Stream, ssl: Option<Box<crate::tls::Session>>, (peer, addr, local, number): (SocketAddr, SocketAddr, SocketAddr, u64)) {
     info(&server, &format!("*{number} client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)));
-    let local = tcp.local_addr().unwrap_or(addr);
     let deadline = tokio::time::Instant::now() + server.timeout;
     let proxied = if server.proxy_protocol.contains(&addr) {
-        match tokio::time::timeout_at(deadline, crate::proxy_protocol::read(&mut tcp)).await {
+        let Stream::Tcp(tcp) = &mut stream else { return };
+        match tokio::time::timeout_at(deadline, crate::proxy_protocol::read(tcp)).await {
             Ok(Ok(p)) => Some(p),
             Ok(Err(_)) => return,
             Err(_) => return info(&server, &format!("*{number} client timed out (110: Connection timed out) while reading PROXY protocol, client: {}, server: {}", crate::unix::ip(&peer), crate::unix::show(&addr))),
@@ -1257,7 +1257,7 @@ async fn session(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number): 
     let during = |what: &str, action: &str| info(&server, &format!("*{number} {what} while {action}, client: {}, server: {}", crate::unix::ip(&peer), crate::unix::show(&addr)));
     let state = |what: &str| during(what, "in auth state");
     let salt = salt(&server);
-    let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
+    let mut io = Io { ssl, ..Io::new(stream, server.timeout) };
     io.deadline = deadline;
     if server.ssl.contains(&addr) {
         io = match io.secure(&server).await {
@@ -1591,7 +1591,7 @@ mod tests {
         early.write_all(b"HELO example.com\r\n").await.unwrap();
         let (tcp, peer) = listener.accept().await.unwrap();
         let mut seen = Vec::new();
-        let ((), read) = tokio::join!(serve(s.clone(), tcp, (peer, addr, 1)), early.read_to_end(&mut seen));
+        let ((), read) = tokio::join!(serve(s.clone(), Stream::Tcp(tcp), None, (peer, addr, addr, 1)), early.read_to_end(&mut seen));
         read.unwrap();
         assert_eq!(seen, b"503 5.5.0 Improper use of SMTP command pipelining\r\n");
         let mut patient = TcpStream::connect(addr).await.unwrap();
@@ -1599,10 +1599,35 @@ mod tests {
         let started = std::time::Instant::now();
         let mut buf = [0u8; 64];
         tokio::select! {
-            _ = serve(s, tcp, (peer, addr, 2)) => panic!("the session ended"),
+            _ = serve(s, Stream::Tcp(tcp), None, (peer, addr, addr, 2)) => panic!("the session ended"),
             n = patient.read(&mut buf) => assert!(buf[..n.unwrap()].starts_with(b"220 ")),
         }
         assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn the_backend_is_told_of_the_local_address_given_to_serve() {
+        let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (listener, auth, backend) = (bind().await.unwrap(), bind().await.unwrap(), bind().await.unwrap());
+        let (addr, up) = (listener.local_addr().unwrap(), backend.local_addr().unwrap());
+        let mut s = server(Protocol::Pop3, &[], PLAIN, Starttls::Off);
+        s.auth_http = Some(AuthHttp { addr: auth.local_addr().unwrap().into(), host: "localhost".into(), uri: "/".into() });
+        s.send_proxy_protocol = true;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"USER u\r\nPASS p\r\n").await.unwrap();
+        let (tcp, peer) = listener.accept().await.unwrap();
+        let told = async {
+            let (mut asked, _) = auth.accept().await.unwrap();
+            asked.write_all(format!("HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: {}\r\n\r\n", up.port()).as_bytes()).await.unwrap();
+            let mut seen = [0u8; 128];
+            let n = backend.accept().await.unwrap().0.read(&mut seen).await.unwrap();
+            String::from_utf8_lossy(&seen[..n]).into_owned()
+        };
+        let told = tokio::select! {
+            _ = serve(Arc::new(s), Stream::Tcp(tcp), None, (peer, addr, "192.0.2.7:110".parse().unwrap(), 1)) => panic!("the session ended"),
+            told = tokio::time::timeout(Duration::from_secs(10), told) => told.unwrap(),
+        };
+        assert_eq!(told, format!("PROXY TCP4 127.0.0.1 192.0.2.7 {} 110\r\n", peer.port()));
     }
 
     #[test]
