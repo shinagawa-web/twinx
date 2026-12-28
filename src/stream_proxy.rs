@@ -20,6 +20,7 @@ pub use twinx_engine::piece::template_with;
 use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
+use crate::http::Module;
 use crate::upstream::{Placed, Shared, State, now};
 use crate::vars::Escape;
 
@@ -862,12 +863,20 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
         }
     };
     if let End::Pass(to, _) = &end && let (Some(stream), Some(config)) = (client.take(), config) {
-        if to.1 {
+        if to.1 == Module::Stream {
             let remote = session.remote;
             passed(config, stream, to.0, (remote, local), (busy, session.into())).await;
             return
         }
         let number = session.number;
+        if to.1 == Module::Mail {
+            let (cipher, protocol) = (session.ssl_cipher.take().unwrap_or_default(), session.ssl_protocol.take().unwrap_or_default());
+            let ssl = session.ssl_client.take().map(|s| Box::new(crate::tls::Session { cipher, protocol, ..s }));
+            let remote = session.remote;
+            drop((session, busy));
+            mailed(config, stream, ssl, to.0, (remote, local, number)).await;
+            return
+        }
         drop((session, busy));
         Box::pin(crate::http::handed(config, stream, to.0, (local, peer, number))).await;
         return
@@ -891,12 +900,21 @@ fn passed(config: Arc<crate::conf::Config>, client: crate::stream::Stream, to: S
     })
 }
 
-fn listener(config: &crate::conf::Config, to: SocketAddr) -> Option<(SocketAddr, bool)> {
-    let stream = |a: SocketAddr| config.stream.on(&a).map(|_| (a, true));
-    let http = crate::http::listener(config, to);
+async fn mailed(config: Arc<crate::conf::Config>, client: crate::stream::Stream, ssl: Option<Box<crate::tls::Session>>, to: SocketAddr, (peer, local, number): (SocketAddr, SocketAddr, u64)) {
+    let connected = client.tcp().and_then(|t| t.local_addr().ok()).unwrap_or(local);
+    let local = if to.ip().is_unspecified() { connected } else { to };
+    let on = |addr: SocketAddr| config.mail.iter().find(|s| s.listen.contains(&addr)).map(|s| (s.clone(), addr));
+    let Some((server, addr)) = on(SocketAddr::new(local.ip(), to.port())).or_else(|| on(to)) else { return };
+    Box::pin(crate::mail::serve(server, client, ssl, (peer, addr, local, number))).await
+}
+
+fn listener(config: &crate::conf::Config, to: SocketAddr) -> Option<(SocketAddr, Module)> {
+    let stream = |a: SocketAddr| config.stream.on(&a).map(|_| (a, Module::Stream));
+    let mail = |a: SocketAddr| config.mail.iter().any(|s| s.listen.contains(&a));
+    let http = crate::http::listener(config, to).map(|a| (a, Module::Http));
     let any: IpAddr = if to.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
-    let wildcard = || Some(SocketAddr::new(any, to.port())).filter(|_| !crate::unix::is(&to)).and_then(stream);
-    stream(to).or_else(|| http.filter(|a| *a == to).map(|a| (a, false))).or_else(wildcard).or(http.map(|a| (a, false)))
+    let wildcard = Some(SocketAddr::new(any, to.port())).filter(|_| !crate::unix::is(&to));
+    stream(to).or_else(|| http.filter(|on| on.0 == to)).or_else(|| wildcard.and_then(stream)).or(http).or_else(|| (mail(to) && !wildcard.is_some_and(|a| a != to && mail(a))).then_some((to, Module::Mail)))
 }
 
 fn unverified(session: &Session<'_>, owner: &Server) -> bool {
@@ -916,7 +934,7 @@ async fn close(stream: &mut crate::stream::Stream) {
 
 enum End {
     Up(Up),
-    Pass((SocketAddr, bool), Option<Vec<crate::limit::Held>>),
+    Pass((SocketAddr, Module), Option<Vec<crate::limit::Held>>),
     Done,
 }
 
@@ -1138,12 +1156,12 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             return (Some(client), End::Done)
         }
         session.status.set(200);
-        let Some((listen, stream)) = config.and_then(|c| listener(c, target)) else {
+        let Some((listen, module)) = config.and_then(|c| listener(c, target)) else {
             let name = if crate::unix::is(&target) { value } else { target.to_string() };
             session.error(&server.error_log, ERROR, &format!("port not found for \"{name}\" while passing connection to port"), true);
             return (Some(client), End::Done)
         };
-        return (Some(client), End::Pass((if stream { target } else { listen }, stream), held))
+        return (Some(client), End::Pass((if module == Module::Http { listen } else { target }, module), held))
     }
     if let Some(ret) = &server.ret {
         session.doing.set(" while returning text");
