@@ -105,56 +105,75 @@ my $mvhd = full('mvhd', pack('NNNN', 0, 0, 1000, 10000)
 my $tkhd = full('tkhd', pack('NNNNN', 0, 0, 1, 0, 10000) . "\0" x 52
 	. pack('NN', 320 << 16, 240 << 16), 3);
 my $mdhd = full('mdhd', pack('NNNNnn', 0, 0, 1000, 10000, 0x55c4, 0));
+my $long = 2 ** 32 + 10000;
+my $time = 2 ** 32 + 1;
+my $mvhd64 = full('mvhd', pack('Q>Q>NQ>', $time, $time, 1000, $long)
+	. pack('Nn', 0x10000, 0x100) . "\0" x 70 . pack('N', 2), 1 << 24);
+my $tkhd64 = full('tkhd', pack('Q>Q>NNQ>', $time, $time, 1, 0, $long)
+	. "\0" x 52 . pack('NN', 320 << 16, 240 << 16), 1 << 24 | 3);
+my $mdhd64 = full('mdhd', pack('Q>Q>NQ>nn', $time, $time, 1000, $long,
+	0x55c4, 0), 1 << 24);
 my $hdlr = full('hdlr', "\0" x 4 . 'vide' . "\0" x 12 . "V\0");
 my $vmhd = full('vmhd', "\0" x 8, 1);
 my $dinf = atom('dinf', full('dref', pack('N', 1) . full('url ', '', 1)));
 my $mdat = atom('mdat', join('', map { chr(65 + $_) x 100 } 0 .. 9));
 
 sub duration {
-	my ($atom, $ms) = @_;
-	my $old = pack('N', 10000);
-	$atom =~ s/\Q$old\E/pack('N', $ms)/e;
+	my ($atom, $from, $to) = @_;
+	my ($format, $full) = ord(substr($atom, 8, 1))
+		? ('Q>', $long) : ('N', 10000);
+	my $ms = $to < 10 ? ($to - $from) * 1000 : $full - $from * 1000;
+	my $old = pack($format, $full);
+	$atom =~ s/\Q$old\E/pack($format, $ms)/e or die "no duration in atom";
 	return $atom;
 }
 
 sub co64_moov {
-	my ($count, $stsc, @offsets) = @_;
-	my $ms = $count * 1000;
+	my ($headers, $from, $to, $stsc, @offsets) = @_;
+	my ($mvhd, $tkhd, $mdhd) = map { duration($_, $from, $to) } @$headers;
+	my $count = $to - $from;
 	my $stbl = atom('stbl',
 		full('stsd', pack('N', 1) . atom('mp4v', "\0" x 8))
 		. full('stts', pack('NNN', 1, $count, 1000))
 		. full('stsc', pack('N*', @$stsc / 3, @$stsc))
 		. full('stsz', pack('NN', 0, $count) . pack('N', 100) x $count)
 		. full('co64', pack('NQ>*', scalar @offsets, @offsets)));
-	return atom('moov', duration($mvhd, $ms)
-		. atom('trak', duration($tkhd, $ms)
-			. atom('mdia', duration($mdhd, $ms) . $hdlr
+	return atom('moov', $mvhd
+		. atom('trak', $tkhd
+			. atom('mdia', $mdhd . $hdlr
 				. atom('minf', $vmhd . $dinf . $stbl))));
 }
 
 sub co64_cut {
-	my ($from, $to, $stsc, @starts) = @_;
+	my ($headers, $from, $to, $stsc, @starts) = @_;
 	my $head = length($ftyp) + 8
-		+ length(co64_moov($to - $from, $stsc, @starts));
-	return $ftyp . co64_moov($to - $from, $stsc,
+		+ length(co64_moov($headers, $from, $to, $stsc, @starts));
+	return $ftyp . co64_moov($headers, $from, $to, $stsc,
 			map { $head + ($_ - $from) * 100 } @starts)
 		. atom('mdat', substr($mdat, 8 + $from * 100, ($to - $from) * 100));
 }
 
 sub write_co64 {
-	my ($t, $name, $gap) = @_;
+	my ($t, $name, $gap, $headers) = @_;
 	my $first = length($ftyp) + $gap + 8;
 	open my $f, '>', $t->testdir() . "/$name" or die "Can't create $name: $!";
 	binmode $f;
 	print $f $ftyp, pack('N', 1) . 'free' . pack('Q>', $gap);
 	seek($f, $first - 8, 0);
-	print $f $mdat, co64_moov(10, [1, 2, 1],
+	print $f $mdat, co64_moov($headers, 0, 10, [1, 2, 1],
 		map { $first + $_ * 200 } 0 .. 4);
 	close $f or die "Can't write $name: $!";
 }
 
-my %co64 = ('co64.mp4' => 1024, 'co64_4g.mp4' => 2 ** 32);
-write_co64($t, $_, $co64{$_}) for keys %co64;
+my $headers32 = [$mvhd, $tkhd, $mdhd];
+my %co64 = (
+	'co64.mp4' => [1024, $headers32],
+	'co64_4g.mp4' => [2 ** 32, $headers32],
+	'mvhd64.mp4' => [1024, [$mvhd64, $tkhd, $mdhd]],
+	'tkhd64.mp4' => [1024, [$mvhd, $tkhd64, $mdhd]],
+	'mdhd64.mp4' => [1024, [$mvhd, $tkhd, $mdhd64]],
+);
+write_co64($t, $_, @{$co64{$_}}) for keys %co64;
 
 my @cuts = (
 	['?start=3', 3, 10, [1, 1, 1, 2, 2, 1], 3, 4, 6, 8],
@@ -187,7 +206,8 @@ for my $name (sort keys %co64) {
 		my ($q, @cut) = @$_;
 		my $r = http_get("/mp4/$name$q");
 		like($r, qr/^HTTP\/1\.1 200 /, "$name$q cut");
-		is(unpack('H*', http_content($r)), unpack('H*', co64_cut(@cut)),
+		is(unpack('H*', http_content($r)),
+			unpack('H*', co64_cut($co64{$name}[1], @cut)),
 			"$name$q atoms, offsets and media");
 	}
 }
