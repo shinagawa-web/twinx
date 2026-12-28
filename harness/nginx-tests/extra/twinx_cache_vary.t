@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use IO::Select;
 use POSIX ();
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(25);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(27);
 my $d = $t->testdir();
 
 $t->run_daemon(\&http_daemon, port(8081), $d);
@@ -57,6 +57,11 @@ http {
         location /valid/ {
             proxy_pass http://127.0.0.1:8081;
             proxy_cache_valid 200 1m;
+            proxy_cache_revalidate on;
+        }
+        location /short/ {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_cache_valid 200 1s;
             proxy_cache_revalidate on;
         }
         location /novalid/ {
@@ -105,10 +110,11 @@ is(seq("/ignored/l3${v}Foo,+" . 'a' x 124, 'Foo: a', 'Foo: b'), 'MISS 1, HIT 1',
 	'129 bytes, ignored');
 
 my $e = '?h=Cache-Control:+max-age=1&h=ETag:+';
+my $old = '?h=X-Accel-Expires:+@1&h=ETag:+"e"';
 my $not = '?s=304+Not+Modified';
 
-state($_) for "/novalid/r1$e\"e\"", "/novalid/r2$e\"e\"", "/valid/r3$e\"e\"",
-	"/valid/r4$e", "/valid/r5${e}W/\"e\"";
+state($_) for "/novalid/r1$e\"e\"", "/novalid/r2$e\"e\"", "/valid/r3$old",
+	"/valid/r4$e", "/valid/r5${e}W/\"e\"", "/valid/r7$old", "/short/r8?h=ETag:+\"e\"";
 is(field(get("/valid/r6$e\"e\"&h=ETag:+\"f\""), 'ETag'), '"e"', 'two etags');
 
 select undef, undef, undef, 2.2;
@@ -117,7 +123,11 @@ is(seq("/novalid/r1$not", undef, undef), 'REVALIDATED 1, HIT 1', 'not modified, 
 is(seq("/novalid/r2$not&h=Cache-Control:+no-cache", undef, undef), 'REVALIDATED 1, HIT 1',
 	'not modified, no-cache');
 is(seq("/valid/r3$not&h=Cache-Control:+max-age=60", undef, undef), 'REVALIDATED 1, HIT 1',
-	'not modified, max-age');
+	'not modified, max-age before the stored time');
+is(seq("/valid/r7$not", undef, undef), 'REVALIDATED 1, REVALIDATED 1',
+	'not modified, stored time before proxy_cache_valid');
+is(seq("/short/r8$not", undef, undef), 'REVALIDATED 1, HIT 1',
+	'not modified, proxy_cache_valid');
 state("/valid/r$_$not") for 4 .. 6;
 is(seen('/valid/r4'), ' / ', 'empty etag');
 is(seen('/valid/r5'), ' / If-None-Match: W/"e"', 'weak etag');
