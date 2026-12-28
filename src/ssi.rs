@@ -185,18 +185,31 @@ pub fn test(given: &str, steps: &twinx_engine::backtrack::Steps, lookup: impl Fn
     Ok((matched != negative, captures))
 }
 
-pub fn encode(value: &[u8], encoding: &str) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Encoding { None, Url, Entity }
+
+impl Encoding {
+    pub fn named(name: &str) -> Option<Encoding> {
+        match name {
+            "none" => Some(Encoding::None),
+            "url" => Some(Encoding::Url),
+            "entity" => Some(Encoding::Entity),
+            _ => None,
+        }
+    }
+}
+
+pub fn encode(value: &[u8], encoding: Encoding) -> Vec<u8> {
     match encoding {
-        "none" => Some(value.to_vec()),
-        "entity" => Some(value.iter().flat_map(|&c| match c {
+        Encoding::None => value.to_vec(),
+        Encoding::Entity => value.iter().flat_map(|&c| match c {
             b'<' => b"&lt;".to_vec(),
             b'>' => b"&gt;".to_vec(),
             b'&' => b"&amp;".to_vec(),
             b'"' => b"&quot;".to_vec(),
             c => vec![c],
-        }).collect()),
-        "url" => Some(value.iter().flat_map(|&c| if c.is_ascii_graphic() && !b"\"#%'<>\\^`{|}".contains(&c) { vec![c] } else { format!("%{c:02X}").into_bytes() }).collect()),
-        _ => None,
+        }).collect(),
+        Encoding::Url => value.iter().flat_map(|&c| if c.is_ascii_graphic() && !b"\"#%'<>\\^`{|}".contains(&c) { vec![c] } else { format!("%{c:02X}").into_bytes() }).collect(),
     }
 }
 
@@ -235,9 +248,9 @@ mod tests {
         let lookup = |n: &str| (n == "a").then(|| b"1".to_vec());
         assert_eq!(evaluate("x$a${a}\\$a$b.", lookup).unwrap(), b"x11$a.");
         assert!(evaluate("${a", lookup).is_err());
-        assert_eq!(encode(b"<a&\"b\">", "entity").unwrap(), b"&lt;a&amp;&quot;b&quot;&gt;");
-        assert_eq!(encode(b"a b", "url").unwrap(), b"a%20b");
-        assert!(encode(b"", "other").is_none());
+        assert_eq!(encode(b"<a&\"b\">", Encoding::Entity), b"&lt;a&amp;&quot;b&quot;&gt;");
+        assert_eq!(encode(b"a b", Encoding::Url), b"a%20b");
+        assert!(Encoding::named("other").is_none());
     }
 
     #[test]
@@ -264,7 +277,7 @@ mod tests {
         for c in 0..=255u8 {
             let escaped = table[usize::from(c >> 5)] >> (c & 31) & 1 == 1;
             let expected = if escaped { format!("%{c:02X}").into_bytes() } else { vec![c] };
-            assert_eq!(encode(&[c], "url").unwrap(), expected, "{c:#04x}");
+            assert_eq!(encode(&[c], Encoding::Url), expected, "{c:#04x}");
         }
     }
 
