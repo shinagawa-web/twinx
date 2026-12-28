@@ -830,7 +830,8 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
     let local = local_of(conn.local_ip());
-    let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), ..crate::tls::Session::default() };
+    let id = crate::tls::new_session_id().iter().map(|b| format!("{b:02x}")).collect();
+    let mut session = crate::tls::Session { id, protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
     let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
     let owner = if server.tls.is_some() { server } else { crate::http::default_server(&config, listen) };
