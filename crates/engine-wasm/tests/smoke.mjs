@@ -108,7 +108,7 @@ const cached = engine.check({ "site.conf": "server {\n    listen 80;\n    proxy_
 assert.deepEqual([cached.error, cached.refused, cached.notes], [null, false, [{ message: "\"proxy_cache\" zone \"one\" is unknown", file: "site.conf", line: 3 }]]);
 const lateFormat = engine.check({ "nginx.conf": "events { }\nhttp {\n    server {\n        listen 127.0.0.1:8080;\n        access_log a.log m;\n    }\n    log_format m \"$status\";\n}\n" }, "nginx.conf");
 assert.deepEqual([lateFormat.error, lateFormat.refused], [{ message: "unknown log format \"m\"", file: "nginx.conf", line: 5 }, true]);
-const lateStreamFormat = engine.check({ "nginx.conf": "stream {\n    server {\n        listen 9000;\n        return a;\n        access_log a.log m;\n    }\n    log_format m \"$status\";\n}\n" }, "nginx.conf");
+const lateStreamFormat = engine.check({ "nginx.conf": "events { } stream {\n    server {\n        listen 9000;\n        return a;\n        access_log a.log m;\n    }\n    log_format m \"$status\";\n}\n" }, "nginx.conf");
 assert.deepEqual([lateStreamFormat.error, lateStreamFormat.refused], [{ message: "unknown log format \"m\"", file: "nginx.conf", line: 5 }, true]);
 const lateSiteFormat = engine.check({ "site.conf": "server {\n    listen 80;\n    access_log a.log m;\n}\nlog_format m \"$status\";\n" }, "site.conf");
 assert.deepEqual([lateSiteFormat.error, lateSiteFormat.refused, lateSiteFormat.notes.find((n) => n.message.startsWith("unknown log format"))], [null, false, { message: "unknown log format \"m\", read as \"combined\"", file: "site.conf", line: 3 }]);
