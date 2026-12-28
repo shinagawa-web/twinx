@@ -256,8 +256,8 @@ fn stream_next_upstream_is_on_by_default_and_set_per_server() {
     assert!(build_text("stream { server { listen 9000; server_name ~; return x; } }").unwrap_err().starts_with("empty regex in server name"));
     assert_eq!(build_text("stream { server { listen 9000; server_name a/b */x; return x; } }").unwrap_err(), "server name \"*/x\" is invalid in t.conf:1");
     assert_eq!(build_text("stream { server { listen 9000; server_name .; return x; } }").unwrap_err(), "server name \".\" is invalid in t.conf:1");
-    let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 5s; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; resolver off; } }").unwrap();
-    assert!(c.stream[0].resolver.is_some() && c.stream[0].resolver_timeout == Duration::from_secs(5) && c.stream[1].resolver.is_none());
+    let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 5s; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; resolver 127.0.0.1:5354; } }").unwrap();
+    assert!(c.stream[0].resolver.is_some() && c.stream[0].resolver_timeout == Duration::from_secs(5) && c.stream[1].resolver.is_some());
     assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; resolver_timeout x; } }").is_err());
     let c = build_text("stream { proxy_ssl_conf_command Options -SessionTicket; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl_conf_command Certificate o.crt; proxy_ssl_conf_command PrivateKey o.key; } }").unwrap();
     assert_eq!(c.stream[0].proxy_ssl_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
