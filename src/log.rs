@@ -33,6 +33,16 @@ fn unopened(call: &str, path: &Path, e: &std::io::Error) -> Lost {
     Lost { full: false, severity: "crit", text: format!("{call} \"{path}\" failed {}", crate::http::os_error(e)) }
 }
 
+fn untested(root: &Path) -> Option<Lost> {
+    let e = match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => return None,
+        Ok(_) => std::io::Error::from_raw_os_error(libc::ENOTDIR),
+        Err(e) => e,
+    };
+    let path = twinx_engine::try_files::path_text(root);
+    Some(Lost { full: false, severity: "error", text: format!("testing \"{path}\" existence failed {}", crate::http::os_error(&e)) })
+}
+
 fn put(mut file: &File, path: &Path, data: &[u8], gzip: bool) -> Option<Lost> {
     let (full, why) = match file.write(data) {
         Ok(n) if n == data.len() => return None,
@@ -57,7 +67,7 @@ impl Failures {
 
     pub fn note(&self, lost: Lost, tell: impl FnOnce(&str, &str)) {
         use std::sync::atomic::Ordering::Relaxed;
-        if lost.severity == "crit" { return tell(lost.severity, &lost.text) }
+        if lost.severity != "alert" { return tell(lost.severity, &lost.text) }
         let now = crate::clock::seconds();
         if lost.full { self.full.store(now, Relaxed) }
         if self.told.try_update(Relaxed, Relaxed, |at| (now - at > 59).then_some(now)).is_ok() { tell(lost.severity, &lost.text) }
@@ -246,10 +256,10 @@ impl AccessLog {
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
             (Target::File(file), None) => if let Some(l) = file.put(&line, self.gzip.is_some()) { lost(l) },
-            (Target::Path(_), _) if !r.shared.root_tested.get() && !twinx_engine::try_files::dir(level, |t| t.render(r, s)).is_dir() => {}
             (Target::Path(path), _) => {
-                let path = twinx_engine::try_files::os_path(&path.render(r, s));
-                if let Some(l) = write_path(level.log_cache.as_deref(), &path, &line) { lost(l) }
+                let root = if r.shared.root_tested.get() { None } else { untested(&twinx_engine::try_files::dir(level, |t| t.render(r, s))) };
+                let failed = root.or_else(|| write_path(level.log_cache.as_deref(), &twinx_engine::try_files::os_path(&path.render(r, s)), &line));
+                if let Some(l) = failed { lost(l) }
             }
         }
         if line.capacity() <= 4096 { LINE.set(line) }
