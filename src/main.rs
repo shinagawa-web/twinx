@@ -355,22 +355,28 @@ fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool
 #[derive(Clone, Copy)]
 enum Role {
     Worker(usize),
+    CacheManager,
 }
 
 impl Role {
     fn name(self) -> &'static str {
-        match self { Role::Worker(_) => "worker process" }
+        match self { Role::Worker(_) => "worker process", Role::CacheManager => "cache manager process" }
     }
 }
 
 type Child = (pid_t, Role);
 
 fn roles(config: &conf::Config) -> impl Iterator<Item = Role> + use<> {
-    (0..config.workers).map(Role::Worker)
+    (0..config.workers).map(Role::Worker).chain((!config.caches.is_empty()).then_some(Role::CacheManager))
 }
 
 fn has_worker(started: &[Child]) -> bool {
-    started.iter().any(|&(_, role)| match role { Role::Worker(_) => true })
+    started.iter().any(|&(_, role)| matches!(role, Role::Worker(_)))
+}
+
+fn dismiss(children: Vec<Child>, old: &mut Vec<Child>) {
+    children.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
+    old.extend(children);
 }
 
 #[derive(Default)]
@@ -404,10 +410,6 @@ fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<(c_int, p
 fn manage(config: &conf::Config) -> Duration {
     let next = config.caches.iter().map(|z| z.manage()).min().unwrap_or(Duration::from_secs(3600));
     next.clamp(Duration::from_millis(1), Duration::from_secs(3600))
-}
-
-fn manager_start(config: &conf::Config) -> Option<Instant> {
-    (!config.caches.is_empty()).then(Instant::now)
 }
 
 fn load_caches(config: &conf::Config) -> Option<Duration> {
@@ -466,13 +468,10 @@ fn run(a: &Args) -> Result<(), String> {
     let mut children = spawn_first(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade { pid: config.pid.clone(), ..Upgrade::default() };
-    let mut managing = manager_start(&config);
     let mut loading = loader_start(&config);
     let sig = loop {
-        let Some(got) = wait_signal_until(&master, [managing, loading].into_iter().flatten().min()) else {
-            let now = Instant::now();
-            if loading.is_some_and(|t| t <= now) { loading = load_caches(&config).map(|d| Instant::now() + d) }
-            if managing.is_some_and(|t| t <= now) { managing = Some(Instant::now() + manage(&config)) }
+        let Some(got) = wait_signal_until(&master, loading) else {
+            loading = load_caches(&config).map(|d| Instant::now() + d);
             continue
         };
         let sig = got.0;
@@ -481,7 +480,7 @@ fn run(a: &Args) -> Result<(), String> {
         if sig == SIGCHLD {
             let noaccepting = up.noaccepting;
             reap(&config, &mut listeners, &set, &mut children, &mut old, &mut up);
-            if noaccepting && !up.noaccepting { (managing, loading) = (manager_start(&config), loader_start(&config)) }
+            if noaccepting && !up.noaccepting { loading = loader_start(&config) }
             continue
         }
         if sig == SIGUSR1 {
@@ -503,7 +502,7 @@ fn run(a: &Args) -> Result<(), String> {
             if daemonized {
                 up.noaccepting = true;
                 up.lost.clear();
-                (managing, loading) = (None, None);
+                loading = None;
                 children.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
                 old.append(&mut children);
             }
@@ -512,10 +511,13 @@ fn run(a: &Args) -> Result<(), String> {
         if sig != SIGHUP { break sig }
         if up.new_binary > 0 {
             let started = spawn(&config, &mut listeners, &set, &mut Replaced::default());
-            if !has_worker(&started) { continue }
+            if !has_worker(&started) {
+                dismiss(started, &mut old);
+                continue
+            }
             children.extend(started);
             up.noaccepting = false;
-            (managing, loading) = (manager_start(&config), loader_start(&config));
+            loading = loader_start(&config);
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
@@ -543,6 +545,7 @@ fn run(a: &Args) -> Result<(), String> {
         before.listeners = std::mem::replace(&mut listeners, open);
         let started = spawn(&config, &mut listeners, &set, &mut before);
         if !has_worker(&started) {
+            dismiss(started, &mut old);
             if let Some(kept) = before.config.take() {
                 go_back(&listeners, &mut before);
                 (config, listeners) = (kept, before.listeners);
@@ -556,10 +559,9 @@ fn run(a: &Args) -> Result<(), String> {
         shm::taken();
         up.lost.clear();
         let replaced = std::mem::replace(&mut children, started);
-        (managing, loading) = (manager_start(&config), loader_start(&config));
+        loading = loader_start(&config);
         std::thread::sleep(Duration::from_millis(100));
-        replaced.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
-        old.extend(replaced);
+        dismiss(replaced, &mut old);
     };
     let addrs = http::addresses(&listeners);
     if sig == SIGQUIT { listeners.clear() }
@@ -779,23 +781,50 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 #[inline(never)]
 fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, role: Role) -> std::io::Result<pid_t> {
     if child == 0 {
-        match role { Role::Worker(n) => worker(config, std::mem::take(listeners), set, n) }
+        match role {
+            Role::Worker(n) => worker(config, std::mem::take(listeners), set, n),
+            Role::CacheManager => cache_manager(config, std::mem::take(listeners), set),
+        }
     }
     (child > 0).then_some(child).ok_or_else(std::io::Error::last_os_error)
 }
 
-fn worker(config: &Arc<conf::Config>, listeners: Vec<http::Listener>, set: &sigset_t, n: usize) -> ! {
+fn prepare(config: &conf::Config, worker: Option<usize>) {
     log::keep_pid();
     set_environment(config);
-    if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
+    if worker.is_some() && config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
         alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));
     }
     if let Some(n) = config.rlimit_nofile { set_limit(config, libc::RLIMIT_NOFILE, "RLIMIT_NOFILE", n) }
     if let Some(n) = config.rlimit_core { set_limit(config, libc::RLIMIT_CORE, "RLIMIT_CORE", n) }
     if let Some(u) = &config.user { switch_user(config, u) }
-    if let Some(cpus) = config.worker_cpus(n) { set_affinity(config, &cpus) }
+    if let Some(cpus) = worker.and_then(|n| config.worker_cpus(n)) { set_affinity(config, &cpus) }
     if !enter_working_directory(config) { std::process::exit(2) }
+}
+
+fn worker(config: &Arc<conf::Config>, listeners: Vec<http::Listener>, set: &sigset_t, n: usize) -> ! {
+    prepare(config, Some(n));
     serve(config, http::own(listeners, n), set, n, None);
+    std::process::exit(0)
+}
+
+fn cache_manager(config: &conf::Config, listeners: Vec<http::Listener>, set: &sigset_t) -> ! {
+    drop((listeners, h3::swap(Vec::new()), stream_udp::swap(Vec::new())));
+    prepare(config, None);
+    let mut due = Instant::now();
+    loop {
+        let Some(got) = wait_signal_until(set, Some(due)) else {
+            due = Instant::now() + manage(config);
+            continue
+        };
+        heard_by_child(config, got);
+        match got.0 {
+            SIGUSR1 => reopen(config, None),
+            SIGQUIT | SIGTERM | SIGINT => break,
+            _ => {}
+        }
+    }
+    log(&config.notice_logs, "notice", "exiting");
     std::process::exit(0)
 }
 
@@ -950,10 +979,15 @@ async fn heard(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os
     let daemonized = DAEMONIZED.load(std::sync::atomic::Ordering::Relaxed);
     if single {
         log(&config.notice_logs, "notice", &signal_line(sig, from, master_action(sig, daemonized, false)));
-    } else if from != unsafe { libc::getppid() } {
-        log(&config.notice_logs, "notice", &signal_line(sig, from, worker_action(sig, daemonized)));
+    } else {
+        heard_by_child(config, (sig, from));
     }
     sig
+}
+
+fn heard_by_child(config: &conf::Config, (sig, from): (c_int, pid_t)) {
+    if from == std::os::unix::process::parent_id() as pid_t { return }
+    log(&config.notice_logs, "notice", &signal_line(sig, from, worker_action(sig, DAEMONIZED.load(std::sync::atomic::Ordering::Relaxed))));
 }
 
 async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> (c_int, pid_t) {
