@@ -57,6 +57,7 @@ pub struct Shared {
     pub accessed: Cell<bool>,
     pub scripted: Cell<Option<(Option<usize>, bool)>>,
     pub server_scripted: Cell<bool>,
+    pub moves: Cell<u8>,
     pub limited: RefCell<Option<Box<crate::http::Response>>>,
     pub realip: OnceCell<(SocketAddr, SocketAddr)>,
     pub client: [Cell<Option<SocketAddr>>; 3],
@@ -157,12 +158,12 @@ impl Shared {
     pub fn next(&mut self) {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
-            nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, limited, realip, client, held, referers, browser, secure_link,
+            nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, moves, limited, realip, client, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
-        (err_status.set(0), evaluating.set(0), sent.set(0), preread.set(0), scripted.set(None));
+        (err_status.set(0), evaluating.set(0), sent.set(0), preread.set(0), scripted.set(None), moves.set(0));
         for flag in [nodelay, rewritten, prefix_lost, root_tested, unlocated, internal, body_read, body_taken, discarded, timedout, reset_timedout, accessed, server_scripted, cycled] { flag.set(false); }
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
@@ -1222,6 +1223,7 @@ pub(crate) mod tests {
         shared.steps.set(1);
         shared.err_status.set(502);
         shared.scripted.set(Some((Some(1), true)));
+        shared.moves.set(1);
         for flag in [&shared.nodelay, &shared.rewritten, &shared.prefix_lost, &shared.root_tested, &shared.unlocated, &shared.internal, &shared.body_read, &shared.body_taken, &shared.discarded, &shared.timedout, &shared.reset_timedout, &shared.accessed, &shared.server_scripted] { flag.set(true); }
         shared.vars.borrow_mut().put("a", "b".into());
         shared.geo.borrow_mut().push((1, "g".into()));

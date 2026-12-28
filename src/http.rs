@@ -1246,7 +1246,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let mut found = located(server, &r, if second || many || origin.as_ref().is_some_and(|o| o.refuse == Some(494)) { "" } else { &r.uri });
         let framing = parsed.and_then(|()| framing(&r));
         if framing.is_ok() { realip(&server.level, &r); }
-        if !server.level.script.is_empty() && framing.is_ok_and(|n| n != Some(0) || expects(&r)) { found = server_ahead(server, &mut r, found); }
+        found = ahead(server, &mut r, found, framing);
         let level = found.1;
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && expects(&r);
@@ -2627,14 +2627,14 @@ fn if_level(level: &Level, at: Option<usize>) -> &Level {
     match at.and_then(|at| level.script.get(at)) { Some(Op::If(_, _, inner, _)) => inner, _ => level }
 }
 
-fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, moves: bool) -> Option<(Script<'a, Runtime>, Option<Request>)> {
+fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, kept: impl Fn(&Script<'a, Runtime>) -> bool) -> Option<(Script<'a, Runtime>, Option<Request>)> {
     let shared = &r.shared;
     let (vars, geo, rate, steps) = (shared.vars.borrow().clone(), shared.geo.borrow().clone(), shared.limit_rate.get(), shared.steps.left());
     let (internal, rewritten) = (shared.internal.get(), shared.rewritten.get());
     let (mut to, mut s) = (Cow::Borrowed(r), Script::new(level, false));
     let mut scope = Scope { to: &mut to, level, now: crate::vars::Now::default(), held: Some(Vec::new()) };
     let stop = twinx_engine::script::run(&mut scope, &level.script, &mut s, &shared.steps);
-    if !matches!(stop, Ran::No | Ran::Yes) || s.moved && !moves || unproxied(&s, level) {
+    if !matches!(stop, Ran::No | Ran::Yes) || !kept(&s) || unproxied(&s, level) {
         (*shared.vars.borrow_mut(), *shared.geo.borrow_mut()) = (vars, geo);
         shared.limit_rate.set(rate.unwrap_or(u64::MAX));
         shared.steps.set(steps);
@@ -2649,7 +2649,7 @@ fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, moves: bool) -> 
 
 fn run_ahead<'a>(server: &Server, level: &'a Level, r: &mut Request) -> Option<&'a Level> {
     if level.script.is_empty() { return Some(level) }
-    let (s, to) = run_held(server, level, r, false)?;
+    let (s, to) = run_held(server, level, r, |s| !s.moved)?;
     let at = level.script.iter().position(|op| matches!(op, Op::If(_, _, inner, _) if std::ptr::eq::<Level>(&**inner, s.level)));
     r.shared.scripted.set(Some((at, s.proxied)));
     if let Some(to) = to { *r = to; }
@@ -2658,11 +2658,42 @@ fn run_ahead<'a>(server: &Server, level: &'a Level, r: &mut Request) -> Option<&
 
 fn server_ahead<'a>(server: &'a Server, r: &mut Request, found: Found<'a>) -> Found<'a> {
     prepare(server, &server.level, "", r);
-    let Some((s, to)) = run_held(server, &server.level, r, true) else { return found };
+    let Some((s, to)) = run_held(server, &server.level, r, |_| true) else { return found };
     r.shared.server_scripted.set(true);
     keep_break(r, &s);
     if let Some(to) = to { *r = to; }
     if s.moved { located(server, r, &r.uri) } else { found }
+}
+
+fn ahead<'a>(server: &'a Server, r: &mut Request, mut found: Found<'a>, framing: Result<Option<u64>, u16>) -> Found<'a> {
+    if !server.level.script.is_empty() && framing.is_ok_and(|n| n != Some(0) || expects(r)) { found = server_ahead(server, r, found); }
+    match framing {
+        Ok(length @ (None | Some(1..))) => location_ahead(server, r, found, length.unwrap_or(0)),
+        _ => found,
+    }
+}
+
+fn moves(ops: &[Op]) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Rewrite(rw) => !rw.redirect && rw.flag != twinx_engine::rewrite::Flag::Break,
+        Op::If(_, body, ..) => moves(body),
+        _ => false,
+    })
+}
+
+fn location_ahead<'a>(server: &'a Server, r: &mut Request, mut found: Found<'a>, length: u64) -> Found<'a> {
+    if !server.level.script.is_empty() && !r.shared.server_scripted.get() { return found }
+    while r.shared.moves.get() < 10 {
+        let (prefix, level, auto) = found;
+        if auto || r.shared.unlocated.get() || level.internal && !r.internal() || length > level.max_body || !moves(&level.script) { break }
+        r.shared.rewritten.set(r.shared.prefix_lost.get());
+        prepare(server, level, prefix, r);
+        let Some((_, to)) = run_held(server, level, r, |s| s.changed) else { break };
+        if let Some(to) = to { *r = to; }
+        r.shared.moves.set(r.shared.moves.get() + 1);
+        found = located(server, r, &r.uri);
+    }
+    found
 }
 
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
@@ -6016,7 +6047,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
         _ => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
     };
     if let Some(moved) = moved { to = Cow::Owned(moved); }
-    let mut redirects = 0;
+    let mut redirects = i32::from(to.shared.moves.take());
     while let Some(internal) = resp.internal.take() {
         let (target, goal) = *internal;
         redirects += 1;
