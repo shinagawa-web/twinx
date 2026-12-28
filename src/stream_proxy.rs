@@ -573,7 +573,7 @@ impl Session<'_> {
             "remote_port" => port(&self.remote),
             "status" => format!("{:03}", self.status.get()),
             "protocol" => if self.udp { "UDP" } else { "TCP" }.to_string(),
-            "binary_remote_addr" => return Some(match self.remote.ip() { _ if crate::unix::is(&self.remote) => Vec::new(), IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
+            "binary_remote_addr" => return Some(match self.remote.ip() { _ if crate::unix::is(&self.remote) => crate::unix::ip(&self.remote).into_bytes(), IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             "server_addr" => crate::unix::ip(&self.local),
             "server_port" => port(&self.local),
             "proxy_protocol_addr" => pp.and_then(|p| p.src).map(|a| a.ip().to_string()).unwrap_or_default(),
