@@ -195,12 +195,11 @@ impl Parser {
         while self.at < self.held.len() {
             let Some(command) = &mut self.command else {
                 let rest = &self.held[self.from..];
-                let found = find(rest, OPEN);
-                let text = found.unwrap_or_else(|| rest.len() - (1..OPEN.len()).rev().find(|n| rest.ends_with(&OPEN[..*n])).unwrap_or(0));
+                let (text, found) = text_of(rest);
                 add_text(pieces, &rest[..text]);
                 self.from += text;
-                self.at = if found.is_some() { self.from + OPEN.len() } else { self.held.len() };
-                self.command = found.map(|_| Command::new());
+                self.at = if found { self.from + OPEN.len() } else { self.held.len() };
+                self.command = found.then(Command::new);
                 continue;
             };
             let taken = command.take(self.held[self.at], self.value_len);
@@ -222,6 +221,32 @@ impl Parser {
             }
         }
     }
+}
+
+fn text_of(rest: &[u8]) -> (usize, bool) {
+    let found = find(rest, OPEN);
+    let text = found.unwrap_or_else(|| rest.len() - (1..OPEN.len()).rev().find(|n| rest.ends_with(&OPEN[..*n])).unwrap_or(0));
+    (text, found.is_some())
+}
+
+pub type Held = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+
+#[derive(Debug)]
+pub struct Leading { begun: Vec<u8>, held: Held }
+
+impl Leading {
+    pub fn new(held: Held) -> Leading { Leading { begun: Vec::new(), held } }
+
+    pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        let mut held = self.held.borrow_mut();
+        if !held.is_empty() { return held.extend_from_slice(data) }
+        self.begun.extend_from_slice(data);
+        let (text, found) = text_of(&self.begun);
+        out.extend(self.begun.drain(..text));
+        if found { *held = std::mem::take(&mut self.begun); }
+    }
+
+    pub fn end(&mut self, out: &mut Vec<u8>) { out.append(&mut self.begun) }
 }
 
 fn add_text(pieces: &mut Vec<Piece>, text: &[u8]) {
@@ -456,6 +481,20 @@ mod tests {
             assert!(fed - given < OPEN.len());
         }
         assert_eq!(Parser::new(256).feed(b"abc<!--#echo var"), [Piece::Text(b"abc".to_vec())]);
+    }
+
+    #[test]
+    fn the_text_before_the_first_command_goes_out_and_the_rest_is_held() {
+        for page in ["a<b<!--c<!-", "a<!<!--#echo var=\"x\" -->b<!--#if", "<!--#x -->", ""] {
+            for size in 1..=page.len().max(1) {
+                let (held, mut out) = (Held::default(), Vec::new());
+                let mut leading = Leading::new(held.clone());
+                page.as_bytes().chunks(size).for_each(|c| leading.push(c, &mut out));
+                leading.end(&mut out);
+                let at = page.find("<!--#").unwrap_or(page.len());
+                assert_eq!((&out[..], &held.borrow()[..]), (&page.as_bytes()[..at], &page.as_bytes()[at..]), "{page} by {size}");
+            }
+        }
     }
 
     #[test]
