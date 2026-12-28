@@ -1,8 +1,6 @@
 # One change through the loop
 
-A change is made by a human, or by the Claude Code session a human instructs, and reaches main only when CI passes it. Only one thing runs on a schedule: the watcher, a Claude Code cloud scheduled task, does a round every day at 18:00 JST following `docs/watcher.md`; it changes no code, opens and closes issues labelled `watcher` and logs each round on #2104 (#2103). Until 2026-12-07 a scheduled session, the Fixer, took one failing file per run and opened a pull request for it (and before 2026-11-20 a second one, the Finder, wrote cases of its own); both are stopped and their schedules disabled.
-
-When a session starts, before any new work, it reads the open issues labelled `watcher` (`gh issue list --label watcher --state open`) and handles them first; each issue says what to do and when it is done.
+A change is made by a human, or by the Claude Code session a human instructs, and reaches main only when CI passes it. Until 2026-12-07 a scheduled session, the Fixer, took one failing file per run and opened a pull request for it (and before 2026-11-20 a second one, the Finder, wrote cases of its own); both are stopped and their schedules disabled.
 
 ## Which files fail on main
 
