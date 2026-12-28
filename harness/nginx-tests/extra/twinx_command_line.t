@@ -17,7 +17,7 @@ use IO::Select;
 use IO::Socket::INET;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy/)->plan(39);
+my $t = Test::Nginx->new()->has(qw/http proxy/)->plan(42);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -40,6 +40,9 @@ http {
 
         location / {
             include answer.conf;
+        }
+
+        location /missing {
         }
     }
 }
@@ -195,6 +198,25 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 is($r, 'two', '-s reload, new configuration answers');
+
+chomp(my $master = $t->read_file('nginx.pid'));
+rename("$d/error.log", "$d/error.log.old") or die "Can't rename: $!\n";
+
+($code, $out, $err) = nginx('-c', 'nginx.conf', '-s', 'reopen');
+is($code, 0, '-s reopen, exit code');
+
+my $log = '';
+for (1 .. 50) {
+	http_get('/missing');
+	$log = $t->read_file('error.log') if -e "$d/error.log";
+	last if $log =~ /\[error\] .*missing" failed/;
+	select undef, undef, undef, 0.1;
+}
+like($log, qr/\[error\] .*missing" failed/,
+	'-s reopen, next error in a new file at the old path');
+like($t->read_file('error.log.old'),
+	qr/\[notice\] $master#\d+: reopening logs$/m,
+	'-s reopen, "reopening logs" from the master in the moved file');
 
 my $upstream = IO::Socket::INET->new(
 	LocalAddr => '127.0.0.1:' . port(8082),
