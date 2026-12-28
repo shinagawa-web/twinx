@@ -3419,7 +3419,9 @@ fn in_slices(level: &Level) -> bool {
 }
 
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
-    if in_slices(level) { return Box::pin(sliced(level, r, prefix, false)).await }
+    let moved = level.proxy.as_deref().filter(|p| r.shared.prefix_lost.get() && p.uri.is_some());
+    if in_slices(level) { return Box::pin(sliced(level, r, prefix, moved.is_some())).await }
+    if let Some(p) = moved { return Box::pin(proxy_moved(p, level, r, prefix, client)).await }
     handled(level, r, prefix, client, otherwise).await
 }
 
