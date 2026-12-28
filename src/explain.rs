@@ -79,6 +79,9 @@ new location line when a rewrite searches the location again:
   rewrite FILE:LINE URI -> NEWURI (last|break|redirect|permanent|no flag)
   return FILE:LINE STATUS[ TEXT]
 
+A rewrite or return whose value explain cannot know is \"FILE:LINE
+unevaluated\" and its arguments as written.
+
 When the location has internal and the client's request was not rewritten,
 nginx answers 404 there:
 
@@ -235,8 +238,9 @@ order they are added. FILE:LINE is the add_header directive. WHEN is
 when the response has one of these statuses, which explain does not know.
 VALUE is the value for this request; a header with an empty value is not
 added. When the value uses a variable known only once the response is made,
-such as $status, $upstream_* or $sent_http_*, or one that other
-request processing gives, the line says \"unevaluated\" and VALUE is
+such as $status, $upstream_* or $sent_http_*, one that differs from one
+request to the next, such as $request_id, $msec or $remote_port, or one that
+other request processing gives, the line says \"unevaluated\" and VALUE is
 the value as written.
 
 With stream or mail in place of <METHOD>, it says which server of the stream
@@ -284,6 +288,8 @@ pub struct Ask {
     pub unix: Option<String>,
     pub client: Option<IpAddr>,
 }
+
+const UNEVALUATED: &str = "\0unevaluated";
 
 const UNKNOWN_CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
@@ -515,7 +521,7 @@ impl Values for Explained<'_, '_, '_> {
 impl Env for Explained<'_, '_, '_> {
     fn searching(&mut self) { *self.0.to.shared.files.borrow_mut() = None }
     fn set_var(&mut self, name: &str, value: Value) {
-        if matches!(value, Value::Unknown) && self.0.to.peer.get() == UNKNOWN_CLIENT { return self.0.to.shared.vars.borrow_mut().remove(name) }
+        if value == Value::Unknown && name != "limit_rate" { return self.0.to.set_var(name, UNEVALUATED.into()) }
         self.0.set_var(name, value)
     }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.0.set_captures(captures) }
@@ -565,7 +571,7 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
         None => w.value.strip_suffix(p.uri.unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("{}://{host}", if ssl { "https" } else { "http" }),
     };
-    let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
+    let uri = if level.try_files.is_some() && !tried || later(&Var::Args, r) { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     let unix = p.unix || host.starts_with("unix:");
     lines.extend(proxy_header_lines(level, r, Some(ProxyHost::new(host, ssl, unix))));
@@ -601,7 +607,9 @@ fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, lim
     if !r.uri.ends_with('/') { lines.push(format!("file {}", path.display())); return lines }
     let at = level.index_written.as_ref().map_or("default", |w| &w.at);
     lines.push(format!("index {at} {}", level.index_written.as_ref().map_or("index.html", |w| &w.value)));
-    for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
+    for t in &level.index {
+        if t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))) { lines.push("file unevaluated".into()); continue }
+        let name = t.render(r, &Sent::default());
         if name.starts_with('/') { lines.push(format!("internal {at} {name}")); break }
         lines.push(format!("file {}", path.join(&name).display()));
     }
@@ -655,7 +663,7 @@ fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars:
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
-            | Var::Scheme | Var::Https | Var::ContentLength)
+            | Var::Scheme | Var::Https | Var::ContentLength) && !later(v, r)
             || matches!(v, Var::RemoteAddr) && !later(v, r)
             || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
             || matches!(v, Var::User(_)) && !later(v, r);
@@ -700,7 +708,8 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 }
 
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
-    if let Var::User(name) = v { return r.shared.vars.borrow().get(name).is_none() }
+    if let Var::User(name) = v { return r.shared.vars.borrow().get(name).is_none_or(|v| v == UNEVALUATED) }
+    if varies(v, r, 0) { return true }
     if let Var::SecureLink | Var::SecureLinkExpires = v {
         let Some(link) = r.shared.secure_link.get().filter(|l| l.secret.is_none()) else { return false };
         if *v == Var::SecureLinkExpires { return r.shared.secure_link_expires.borrow().is_none() }
@@ -723,6 +732,31 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..)
         | Var::Geoip(_) | Var::SliceRange | Var::RequestBody | Var::RequestBodyFile | Var::TcpInfo(_) | Var::ProxyProtocol(..) | Var::ProxyProtocolTlv(_))
+}
+
+const NESTED: usize = 20;
+
+fn varies(v: &Var, r: &crate::vars::Request, depth: usize) -> bool {
+    if depth == NESTED { return false }
+    let any = |t: &crate::vars::Template| t.0.iter().any(|p| matches!(p, Part::Var(v) if varies(v, r, depth + 1)));
+    match v {
+        Var::RequestId | Var::Pid | Var::Connection | Var::ConnectionRequests | Var::ConnectionTime | Var::Pipe | Var::Stat(_)
+        | Var::RemotePort | Var::RealipRemote(true) | Var::Msec | Var::TimeIso8601 | Var::TimeLocal | Var::Date(_) | Var::RequestTime | Var::RequestLength => true,
+        Var::User(name) => r.shared.vars.borrow().get(name).is_some_and(|v| v == UNEVALUATED),
+        Var::Args | Var::IsArgs | Var::Arg(_) => r.shared.vars.borrow().get("args").is_some_and(|v| v == UNEVALUATED),
+        Var::Set(name, var) => {
+            let set = r.shared.vars.borrow().get(name).map(|v| v == UNEVALUATED);
+            set.unwrap_or_else(|| varies(var, r, depth + 1))
+        }
+        Var::Split(slot) => slot.0.get().is_some_and(|s| any(&s.source)),
+        Var::Geo(geo) => geo.source().is_some_and(any),
+        Var::Map(slot) => slot.0.get().is_some_and(|map| {
+            any(&map.source) || map.lookup(&map.source.render(r, &Sent::default()), &r.shared.steps, &mut |_| {}).is_some_and(|(value, captures)| {
+                value.0.iter().any(|p| matches!(p, Part::Var(v) if !matches!(v, Var::User(n) | Var::Set(n, _) if captures.iter().any(|c| c.0 == *n)) && varies(v, r, depth + 1)))
+            })
+        }),
+        _ => false,
+    }
 }
 
 fn default_line(chosen: &Chosen, host: Option<&str>) -> Option<String> {
@@ -1583,6 +1617,57 @@ mod tests {
         let length = "location / {\nif ($content_length = \"\") { }\n}";
         assert_eq!(ifs_of(length, "http://a:8080/", &[]), ["if t:5 ($content_length =  )"]);
         assert_eq!(ifs_of(length, "http://a:8080/", &["Transfer-Encoding: chunked"]), ["if t:5 unevaluated ($content_length =  )"]);
+    }
+
+    const OWN: [&str; 17] = [
+        "request_id", "remote_port", "realip_remote_port", "pid", "connection", "connection_requests", "connection_time", "pipe", "connections_active",
+        "msec", "time_iso8601", "time_local", "date_gmt", "date_local", "request_time", "request_length", "connections_waiting",
+    ];
+
+    #[test]
+    fn leaves_what_differs_between_requests_unevaluated() {
+        for name in OWN {
+            let conf = format!("location / {{\nadd_header X ${name};\n}}\nlocation /if {{\nif (${name} = 1) {{ }}\n}}\nlocation /p {{\nproxy_set_header X a${name};\nproxy_pass http://127.0.0.1:9000;\n}}\nlocation /set {{\nset $a ${name};\nadd_header X $a;\n}}");
+            assert_eq!(headers_of(&conf, "http://a:8080/"), [format!("header t:5 {ADDED_FOR} unevaluated X: ${name}")]);
+            assert_eq!(ifs_of(&conf, "http://a:8080/if", &[]), [format!("if t:8 unevaluated (${name} = 1)")]);
+            assert_eq!(proxy_headers_of(&conf, "http://a:8080/p")[0], format!("proxy_header t:11 unevaluated X: a${name}"));
+            assert_eq!(headers_of(&conf, "http://a:8080/set"), [format!("header t:16 {ADDED_FOR} unevaluated X: $a")]);
+        }
+    }
+
+    #[test]
+    fn leaves_a_table_of_what_differs_between_requests_unevaluated() {
+        let conf = "map $request_id $by { default d; }\nmap $by $twice { default d; }\nmap $uri $of { default $msec; /k known; ~^/c/(?<c>.*)$ $c; }\nmap $a $set { \"\" none; default some; }\nsplit_clients $request_id $half { 50% a; * b; }\ngeo $remote_port $g { default d; }\nserver { listen 80;\nif ($uri = /s) {\nset $a $pid;\n}\nadd_header A $by;\nadd_header B $twice;\nadd_header C $of;\nadd_header D $set;\nadd_header E $half;\nadd_header F $g;\n}";
+        let known = |url: &str| explained(conf, "GET", url, &[]).into_iter().filter_map(|l| l.split_once(ADDED_FOR).filter(|(_, v)| !v.starts_with(" unevaluated")).map(|(_, v)| v.to_string())).collect::<Vec<_>>();
+        assert_eq!(known("http://a/"), [" D: none"]);
+        assert_eq!(known("http://a/k"), [" C: known", " D: none"]);
+        assert_eq!(known("http://a/c/v"), [" C: v", " D: none"]);
+        assert_eq!(known("http://a/s"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn leaves_a_return_a_rewrite_or_a_fallback_that_differs_between_requests_unevaluated() {
+        let conf = "location /r {\nreturn 200 \"$msec $uri\";\n}\nlocation /w {\nrewrite ^ /to?t=$request_id last;\n}\nlocation /t {\nroot /usr;\ntry_files $uri /to?t=$pid;\n}\nlocation /to {\nreturn 204;\n}";
+        let said = |url: &str| explained(&format!("server {{ listen 80;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec();
+        assert_eq!(said("http://a/r"), ["return t:5 unevaluated 200 $msec $uri"]);
+        assert_eq!(said("http://a/w"), ["rewrite t:8 unevaluated ^ /to?t=$request_id last", "location t:14 /to", "return t:15 204"]);
+        assert_eq!(said("http://a/t/no-such-file"), ["try_files t:12 unevaluated $uri /to?t=$pid", "location t:14 /to", "return t:15 204"]);
+    }
+
+    #[test]
+    fn leaves_the_uri_unevaluated_after_a_set_of_args_that_differs_between_requests() {
+        let conf = "server { listen 80;\nlocation / {\nset $args $request_id;\nadd_header X $args;\nproxy_pass http://127.0.0.1:9000;\n}\n}";
+        let lines = explained(conf, "GET", "http://a/?q=1", &[]);
+        assert!(lines.contains(&"uri t:7 unevaluated".to_string()), "{lines:?}");
+        assert_eq!(lines.last().unwrap(), &format!("header t:6 {ADDED_FOR} unevaluated X: $args"));
+    }
+
+    #[test]
+    fn leaves_an_index_that_differs_between_requests_unevaluated() {
+        let lines = explained("server { listen 80;\nroot /r;\nindex $msec.html i.html;\n}\n", "GET", "http://a/", &[]);
+        assert!(!lines.iter().any(|l| l.contains("file /r/") && !l.ends_with("/i.html")), "{lines:?}");
+        let lines = explained("server { listen 80;\nlocation / {\nroot /r;\nindex $msec.html i.html;\n}\n}", "GET", "http://a/", &[]);
+        assert_eq!(lines[lines.len() - 2..], ["file unevaluated", "file /r/i.html"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {

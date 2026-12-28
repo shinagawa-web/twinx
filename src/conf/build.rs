@@ -85,7 +85,7 @@ impl Build<Op> for OpOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> Op {
         match self {
             OpOf::Rewrite(rewrite) => Op::Rewrite(rewrite),
-            OpOf::Return(code, text, at) => Op::Return(code, text, at),
+            OpOf::Return(code, text, written) => Op::Return(code, text, written),
             OpOf::Break => Op::Break,
             OpOf::Set(name, value) => Op::Set(name, value),
             OpOf::If(condition, body, level, written) => Op::If(condition, body.build(levels), level.build(levels), written),

@@ -8,6 +8,7 @@ use crate::conf::LevelOf;
 use crate::pattern::{Captures, Failed, Regex};
 use crate::rewrite::{Condition, Flag, Rewrite};
 use crate::vars::{Part, Template, Var, bytes, push_text, raw, text};
+use crate::written::Written;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -121,10 +122,14 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
                 s.proxied |= K::passes(level);
                 match run(env, body, s, steps) { Stop::No => continue, stop => return stop }
             }
-            OpOf::Return(code, text, at) => {
+            OpOf::Return(code, text, Written { value, at }) => {
                 if let Some(said) = &mut s.said {
-                    let shown = render(text, &*env).text;
-                    said.push(format!("return {at} {code}{}{shown}", if shown.is_empty() { "" } else { " " }));
+                    let shown = render(text, &*env);
+                    said.push(match shown.known() {
+                        None => format!("return {at} unevaluated {value}"),
+                        Some("") => format!("return {at} {code}"),
+                        Some(shown) => format!("return {at} {code} {shown}"),
+                    });
                 }
                 return Stop::Return(*code, text);
             }
@@ -141,6 +146,7 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
             env.log("notice", &msg);
         }
         if !matched { continue }
+        let known = s.said.is_none() || render(&rw.url, &*env).unknown.is_empty();
         let (mut target, mut at) = replacement(rw, &env.request_uri(), |v, out| { render_var(v, &*env, out); });
         s.is_args |= at.is_some();
         if rw.redirect {
@@ -163,7 +169,10 @@ pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &m
                 (true, _) if rw.status == 301 => "permanent", (true, _) => "redirect",
                 (_, Flag::Last) => "last", (_, Flag::Break) => "break", (_, Flag::Next) => "no flag",
             };
-            said.push(format!("rewrite {} {} -> {target} ({flag})", rw.written.at, env.uri()));
+            said.push(match known {
+                true => format!("rewrite {} {} -> {target} ({flag})", rw.written.at, env.uri()),
+                false => format!("rewrite {} unevaluated {}", rw.written.at, rw.written.value),
+            });
         }
         if rw.redirect {
             if logged { env.log("notice", &format!("rewritten redirect: \"{target}\"")); }
@@ -697,6 +706,14 @@ mod tests {
         env.target = format!("/?Name={}!", "a".repeat(30));
         let maps = r"map $arg_name $m_a { default other; ~^(a+)+\1$ bad; ~^a later; }";
         assert_eq!(mapped(&[], maps, "$m_a", &env).known(), Some("other"));
+    }
+
+    #[test]
+    fn a_return_or_rewrite_with_an_unknown_value_is_unevaluated() {
+        assert_eq!(decided("", "return 200 \"$msec $uri\";", "/a", &[]).1, ["return t:3 unevaluated 200 $msec $uri"]);
+        assert_eq!(decided("", "return https://$host/$request_id;", "/a", &[]).1, ["return t:3 unevaluated https://$host/$request_id"]);
+        assert_eq!(decided("", "rewrite ^ /b/$request_id redirect;", "/a", &[]).1, ["rewrite t:3 unevaluated ^ /b/$request_id redirect"]);
+        assert_eq!(decided("", "return 200 $arg_no;", "/a", &[]).1, ["return t:3 200"]);
     }
 
     #[test]

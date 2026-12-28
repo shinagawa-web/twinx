@@ -427,7 +427,8 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
         }
         Fallback::Uri(t) => {
             let (_, uri) = name(t, level, env, &mut read);
-            Tried::Uri(format!("{head} {uri} (fallback)"), uri)
+            let known = crate::script::render(t, env).unknown.is_empty();
+            Tried::Uri(if known { format!("{head} {uri} (fallback)") } else { format!("try_files {} unevaluated {}", tf.at, tf.written) }, uri)
         }
     })
 }
