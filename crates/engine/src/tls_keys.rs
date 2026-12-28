@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 use crate::nginx_version::{before, since};
-use crate::tls_files::{begin_line, end_line};
+use crate::tls_files::{begin_line, end_line, typed_key};
 
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -41,7 +41,7 @@ pub fn no_password(key: &[u8]) -> Option<&'static str> {
 fn legacy_encrypted(key: &[u8]) -> bool {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    lines.find(|l| begin_line(l).is_some_and(|n| n.ends_with(" PRIVATE KEY"))).is_some() && lines.next() == Some("Proc-Type: 4,ENCRYPTED")
+    lines.find(|l| begin_line(l).is_some_and(typed_key)).is_some() && lines.next() == Some("Proc-Type: 4,ENCRYPTED")
 }
 
 pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -161,7 +161,7 @@ fn key_exchange_only(alg: &[u8]) -> bool {
 fn legacy_cipher(key: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    lines.find(|l| begin_line(l).is_some_and(|n| n.ends_with(" PRIVATE KEY")))?;
+    lines.find(|l| begin_line(l).is_some_and(typed_key))?;
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     Some(lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?.0.to_string())
 }
@@ -187,7 +187,7 @@ fn cipher(name: &str) -> Option<Cipher> {
 fn legacy(key: &[u8]) -> Option<(String, Cipher, Vec<u8>, Vec<u8>)> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    let name = lines.find_map(|l| begin_line(l).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
+    let name = lines.find_map(|l| begin_line(l).filter(|n| typed_key(n)))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (name_of_cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
     let cipher = cipher(name_of_cipher)?;
@@ -257,7 +257,7 @@ fn bad_decrypt(empty: bool) -> &'static str {
 }
 
 pub fn mismatch(cert: &[u8], key: &[u8]) -> Option<&'static str> {
-    let (name, key) = block(key, |name| name == "PRIVATE KEY" || name.ends_with(" PRIVATE KEY"))?;
+    let (name, key) = block(key, |name| name == "PRIVATE KEY" || typed_key(name))?;
     mismatched(cert, &name, &key)
 }
 
@@ -1132,6 +1132,70 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
                     assert_eq!(read(&key, "secret\n"), plain, "{minor} {key:?}");
                     assert_eq!(read(&key, "wrong\n"), read(secret, "wrong\n"), "{minor} {key:?}");
                     assert_eq!(at_nginx(minor, || no_password(key.as_bytes())), at_nginx(minor, || no_password(secret.as_bytes())), "{minor} {key:?}");
+                }
+            }
+        }
+    }
+
+    const OPENSSH_ED25519: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACBQaDoO8uitzyLIk+7AWdtVF4UmmJpCBkefzF9/3avBlAAAAIh2yBzVdsgc
+1QAAAAtzc2gtZWQyNTUxOQAAACBQaDoO8uitzyLIk+7AWdtVF4UmmJpCBkefzF9/3avBlA
+AAAEBQlbYLbNfqBjPKFXXBtvP/mFWcMFL+Rp1JF66e7p0H5FBoOg7y6K3PIsiT7sBZ21UX
+hSaYmkIGR5/MX3/dq8GUAAAAAAECAwQF
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    const OPENSSH_RSA: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAlwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAIEAsDkJQqvniVXqJnC6bDaVW7mH/XZed6zef6ET0FfrB1cOMw5wa4et
+TZb5Ue0JbVEfv3JB/Zp5t1AoUDbn1peTD3GWQ8vUXxFQHvYhCTVoG7Qcn3ijVjKmWm7kpc
+RKxAKbQoJpTi0Z0PGuXKQOKRtYLtZiaBD+5MPYcFiOsxhMsY0AAAH40Nc569DXOesAAAAH
+c3NoLXJzYQAAAIEAsDkJQqvniVXqJnC6bDaVW7mH/XZed6zef6ET0FfrB1cOMw5wa4etTZ
+b5Ue0JbVEfv3JB/Zp5t1AoUDbn1peTD3GWQ8vUXxFQHvYhCTVoG7Qcn3ijVjKmWm7kpcRK
+xAKbQoJpTi0Z0PGuXKQOKRtYLtZiaBD+5MPYcFiOsxhMsY0AAAADAQABAAAAgH5kWjT8kP
+OasHdjsQH+YD/KoTP02yqgzXDi+hAbjtHT6bZK6+zkAjO9ThMpnPJQFiI89AHN8vC8yD1I
+NB5g1rMybbpTzJc4ysbGMJ2aqNNeL5GUjLZo6GBDSa6mzp83A/CH5uuHbx4wFTZAVB58Q8
+bQHCpevNBpmUZMSfIY9j6tAAAAQQCwW7PhnjDuWIthWBSZuhCTEOrNxMYazgMrPds8PL36
++fc3lzJhqd3HeLXkfPMfckB7dZLwMZ2wzU2jIUlU5CbFAAAAQQDk9KlxHo1G6V9rUjfhwc
+8K4kl2KeJbAedM/fgbJQk7ynGT8lGon5dhuUCWreghna6HIqQjJzJp5wDjZzf8mYiTAAAA
+QQDFCcvMO1xlI77gwhXkritKvHP+9yg6niy8fhsLqw2cPHlmi9Zw46evGi4kRRmUsbBUX8
+UtQeiBow3GxSREwdFfAAAAAAEC
+-----END OPENSSH PRIVATE KEY-----
+";
+
+    #[test]
+    fn an_openssh_key_is_refused_as_by_each_openssl() {
+        let old = "error:0909006C:PEM routines:get_name:no start line:Expecting: ANY PRIVATE KEY";
+        let new = "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM";
+        for (minor, e) in [("1.18", old), ("1.24", old), ("1.25", new), ("1.30", new), ("1.31", new)] {
+            for key in [OPENSSH_ED25519, OPENSSH_RSA] {
+                for text in [key.to_string(), format!("{RSA_2048}{key}")] {
+                    for passwords in [false, true] {
+                        assert_eq!(loaded_at(minor, &[("/c/rsa.crt", &format!("data:{text}"))], passwords), Err(format!("cannot load certificate key \"data:\": PEM_read_bio_PrivateKey() failed (SSL: {e})")), "{minor} {passwords} {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_openssh_key_beside_another_key_is_passed_over() {
+        for minor in ["1.24", "1.25", "1.30"] {
+            for ssh in [OPENSSH_ED25519, OPENSSH_RSA] {
+                for text in [format!("{ssh}{RSA_2048_KEY}"), format!("{RSA_2048_KEY}{ssh}")] {
+                    assert_eq!(loaded_at(minor, &[("/c/rsa.crt", &format!("data:{text}"))], false), Ok(()), "{minor} {text}");
+                }
+                let other = |key: &str| loaded_at(minor, &[("/c/rsa.crt", &format!("data:{key}"))], false);
+                assert!(other(RSA_2048_OTHER).unwrap_err().contains("key values mismatch"));
+                assert_eq!(other(&format!("{ssh}{RSA_2048_OTHER}")), other(RSA_2048_OTHER), "{minor}");
+                for secret in [PKCS8_SECRET, LEGACY_SECRET] {
+                    let text = format!("{ssh}{secret}");
+                    let read = |key: &str, password: &str| at_nginx(minor, || decrypted(key.as_bytes(), &password_lines(password.as_bytes())));
+                    assert!(matches!(read(&text, "secret\n"), Ok(Some(_))), "{minor}");
+                    assert_eq!(read(&text, "wrong\n"), read(secret, "wrong\n"), "{minor}");
+                    assert!(other(secret).is_err());
+                    assert_eq!(other(&text), other(secret), "{minor}");
                 }
             }
         }
