@@ -119,7 +119,7 @@ export interface ExplainServer extends Place {
 }
 
 export interface ExplainLocation extends Place {
-  reason: "exact" | "prefix" | "prefix_no_regex" | "regex";
+  reason: "exact" | "prefix" | "prefix_no_regex" | "regex" | "named" | "predicate";
   args: string[];
   adds_slash: boolean;
 }
@@ -1543,6 +1543,19 @@ mod tests {
         assert!(denied.contains(r#""handshake":"access_denied","status":null,"server":null,"#), "{denied}");
         assert!(at_nginx(Some("1.29"), explain_failed, || explain_json(&verifying, "m", resumed)).contains(r#""handshake":null,"#));
         assert_eq!(explain_json("{\"m\":\"events { }\\nhttp {\\nproxy_timeout 1s;\\n}\"}", "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"\"proxy_timeout\" directive is not allowed here","file":"m","line":3}"#, "null"));
+    }
+
+    #[test]
+    fn the_type_of_a_location_has_every_reason_that_explain_gives() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation = /e { }\nlocation /p { }\nlocation ^~ /n { }\nlocation ~ ^/r { }\nlocation /t {\nerror_page 403 @t;\nreturn 403;\n}\nlocation @t {\nreturn 200 t;\n}\nlocation $arg_v { }\n}\n}\n"));
+        let reasons = [("/e", "exact"), ("/p", "prefix"), ("/n", "prefix_no_regex"), ("/r", "regex"), ("/t", "named"), ("/v?v=1", "predicate")];
+        for (path, reason) in reasons {
+            let said = at_nginx(Some("1.31"), explain_failed, || explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#)));
+            let location = said.split_once(r#""location":{"#).unwrap_or_else(|| panic!("{path}: {said}")).1;
+            assert!(location.split_once('}').unwrap().0.contains(&format!(r#""reason":"{reason}""#)), "{path}: {said}");
+        }
+        let written = include_str!("lib.rs").split_once("interface ExplainLocation extends Place {\n  reason: ").unwrap().1.split_once(';').unwrap().0;
+        assert_eq!(written, reasons.map(|(_, r)| format!("\"{r}\"")).join(" | "));
     }
 
     #[test]
