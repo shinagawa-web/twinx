@@ -171,8 +171,7 @@ impl Builder<'_> {
             if !l.certificates.is_empty() && (ssl_at.is_some() || starttls.is_some() || ssl_on.is_some()) && (!self.analysis || self.loading) {
                 let keys = &l.keys;
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.clone(), k.clone())).collect();
-                let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
-                let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
+                let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), l.client_certificate.as_ref()].into_iter().flatten().filter(|_| l.verify > 0).cloned().collect();
                 let options = ssl::ServerOptions { verify: l.verify > 0, sessions: ssl::SessionOptions { zone: l.session_zone.clone(), ..l.sessions.clone() }, compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
                 let server = ssl::ServerLoad { files, passwords: l.password_file.clone(), named: None, trust, options };
                 let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), dhparam: l.dhparam.clone(), alpn: protocol.alpn(), server };
