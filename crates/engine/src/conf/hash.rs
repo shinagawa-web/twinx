@@ -8,7 +8,7 @@ fn hash_number(d: &Directive) -> Result<u64, String> {
 
 fn hash_numbers(block: &[Directive]) -> Result<(), String> {
     for d in block {
-        if d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size") { hash_number(d)?; }
+        if d.args.len() == 1 && (d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size")) { hash_number(d)?; }
         if let Some(inner) = d.block.as_deref() { if !matches!(d.name.as_str(), "types" | "map" | "geo" | "split_clients") { hash_numbers(inner)? } }
     }
     Ok(())
@@ -255,8 +255,8 @@ fn test_types_below(host: &dyn Host, block: &[Directive], name: &str, out: &mut 
 }
 
 fn map_hash(host: &dyn Host, before: &[Directive], map: &Directive) -> Result<Vec<String>, String> {
-    let bucket = hash_bucket(host, before.iter().find(|d| d.name == "map_hash_bucket_size"), host.cacheline())?;
-    let max = before.iter().find(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
+    let bucket = hash_bucket(host, before.iter().find(|d| d.name == "map_hash_bucket_size" && d.args.len() == 1), host.cacheline())?;
+    let max = before.iter().find(|d| d.name == "map_hash_max_size" && d.args.len() == 1).map(hash_number).transpose()?.unwrap_or(2048);
     let keys = map_keys(map);
     if keys.is_empty() { return Ok(Vec::new()) }
     keys.build(host, "map_hash", max, bucket)
@@ -347,4 +347,46 @@ pub fn variables_hash(host: &dyn Host, block: &[Directive], stream: bool, warnin
     let mut seen: HashSet<Option<&str>> = keys.iter().copied().collect();
     for n in &defined { if seen.insert(Some(n.as_str())) { keys.push(Some(n.as_str())) } }
     hash_init_into(host, "variables_hash", &keys, max, bucket, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nginx_directives::Context;
+    use crate::report::tests::checked;
+
+    #[test]
+    fn a_hash_size_without_one_value_is_refused_by_its_argument_count() {
+        let places = [
+            (Context::Http, "events { } http { ", " }", "server { listen 127.0.0.1:8080; }"),
+            (Context::HttpServer, "events { } http { server { listen 127.0.0.1:8080; ", " } }", "location / { }"),
+            (Context::HttpLocation, "events { } http { server { location / { ", " } } }", "root /r;"),
+            (Context::Stream, "events { } stream { ", " }", "server { listen 127.0.0.1:8080; return a; }"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for d in crate::nginx_version::directives().iter().filter(|d| d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size")) {
+            for (_, open, close, other) in places.iter().filter(|p| d.contexts.contains(&p.0)) {
+                seen.insert(d.name);
+                let error = |lines: String| checked(&lines, Vec::new()).error.map(|e| (e.message, e.at.map(|at| at.1)));
+                for values in ["", " 64 128", " x 128"] {
+                    let given = format!("{}{values};", d.name);
+                    let want = Some((format!("invalid number of arguments in \"{}\" directive", d.name), Some(1)));
+                    for body in [given.clone(), format!("{given} {other}"), format!("{other} {given}"), format!("{given}\n{other}")] {
+                        assert_eq!(error(format!("{open}{body}{close}\n")), want, "{open}{body}");
+                    }
+                }
+                let want = Some((format!("\"{}\" directive invalid number", d.name), Some(1)));
+                assert_eq!(error(format!("{open}{} x; {other}{close}\n", d.name)), want, "{open}{}", d.name);
+            }
+        }
+        assert_eq!(seen.len(), 12, "{seen:?}");
+    }
+
+    #[test]
+    fn a_misplaced_hash_size_without_one_value_is_not_allowed_there() {
+        let error = |text: &str| checked(text, Vec::new()).error.map(|e| e.message);
+        let server = "server { listen 127.0.0.1:8080; }";
+        for values in ["", " 64 128"] {
+            assert_eq!(error(&format!("events {{ }} http {{ server {{ map_hash_max_size{values}; }} {server} }}\n")).as_deref(), Some("\"map_hash_max_size\" directive is not allowed here"));
+        }
+    }
 }

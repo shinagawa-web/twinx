@@ -311,7 +311,7 @@ pub(crate) mod tests {
         fn files(&self) -> &dyn crate::config::Files { self.0 }
     }
 
-    fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
+    pub(crate) fn checked(text: &str, files: Vec<(&'static str, &'static str)>) -> Report {
         let files = Mem(files);
         check(text.as_bytes(), Path::new("/c/t.conf"), &files, &Holding(&files, Literals.cpus()))
     }
