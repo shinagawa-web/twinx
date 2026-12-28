@@ -822,6 +822,8 @@ impl rustls::server::ResolvesServerCert for Fixed {
     }
 }
 
+const LONGEST_STAPLE: usize = 0xffff - 8;
+
 #[derive(Debug)]
 struct Staple {
     source: Option<crate::ocsp::Source>,
@@ -834,10 +836,12 @@ struct Staple {
 impl Staple {
     fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>, logs: &MainLogs) -> Result<Option<Arc<Staple>>, String> {
         if let Some(file) = &stapling.file {
-            let response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
+            let mut response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
                 Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
                 None => format!("BIO_new_file(\"{}\") failed", file.display()),
             })?;
+            if let Some(length) = crate::ocsp::length(&response) { response.truncate(length) }
+            if response.len() > LONGEST_STAPLE { return Ok(None) }
             let stapled = Arc::new(rustls::sign::CertifiedKey { ocsp: Some(response), ..key.clone() });
             return Ok(Some(Arc::new(Staple { source: None, verify: false, certificate: shown(name), logs: logs.clone(), state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
@@ -2818,6 +2822,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap().unwrap();
         let fixed = Fixed(vec![key.clone()], vec![Some(filed)]);
         assert_eq!(fixed.choose(&[]).unwrap().ocsp.as_deref(), Some(&b"response"[..]));
+        let answer = |content: usize| [&[0x30, 0x83][..], &(content as u32).to_be_bytes()[1..], &vec![0; content]].concat();
+        for (content, added, stapled) in [(65522, 0, true), (65522, 1 << 20, true), (65523, 0, false)] {
+            std::fs::write(dir.join("long.der"), [answer(content), vec![0; added]].concat()).unwrap();
+            let long = Staple::new(&key, &stapling(Some("long.der"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap();
+            assert_eq!(long.and_then(|s| s.key(&key).ocsp.clone()), stapled.then(|| answer(content)), "{content} {added}");
+        }
         assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap_err().starts_with("BIO_new_file("));
         assert!(warnings.is_empty());
         assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings, &MainLogs::default()).unwrap().is_none());
