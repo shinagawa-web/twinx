@@ -3218,9 +3218,13 @@ fn ssi_command<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Re
             let found = ssi_variable(server, (r, sent), vars, param("var").ok_or(None)?, dates);
             if dates.failed.take() { return Err(None) }
             let value = found.or_else(|| param("default").map(crate::vars::bytes)).unwrap_or_else(|| b"(none)".to_vec());
-            let given = param("encoding").map(|e| crate::ssi::Encoding::named(e).ok_or_else(|| (!value.is_empty()).then(|| format!("unknown encoding \"{e}\" in the \"echo\" command")))).transpose()?;
             if value.is_empty() { return Ok(None) }
-            *encoding = given.unwrap_or(*encoding);
+            if let Some(e) = param("encoding") {
+                match crate::ssi::Encoding::named(e) {
+                    Some(given) => *encoding = given,
+                    None => ssi_fault(level, r, &format!("unknown encoding \"{e}\" in the \"echo\" command")),
+                }
+            }
             out.extend(crate::ssi::encode(&value, *encoding));
         }
         "set" => {
