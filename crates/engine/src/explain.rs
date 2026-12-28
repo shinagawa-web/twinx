@@ -536,10 +536,10 @@ impl Chosen<'_> {
         }
         if l.proxy_id.is_some() && l.grpc { out.extend(l.grpc_set_header.iter().map(|(n, _, w)| set("grpc_set_header", format!("{n} {}", w.value), &w.at))) }
         if l.fastcgi_id.is_some() {
-            let own = l.skipped.len() - l.skipped_own;
+            let pass = l.skipped.iter().rposition(|s| s.name == "fastcgi_pass");
             for (i, s) in l.skipped.iter().enumerate() {
                 let name = match s.name.as_str() {
-                    "fastcgi_pass" if i >= own => "fastcgi_pass",
+                    "fastcgi_pass" if Some(i) == pass => "fastcgi_pass",
                     "fastcgi_param" => "fastcgi_param",
                     "fastcgi_index" => "fastcgi_index",
                     "fastcgi_split_path_info" => "fastcgi_split_path_info",
@@ -1431,6 +1431,16 @@ server { listen 9000; server_name star.a; return a; }
         assert!(!said(post.settings()).iter().chain(&said(post.not_evaluated())).any(|s| s.contains("try_files")), "{:?} {:?}", post.settings(), post.not_evaluated());
         let dir = choose(&a.config, &ask("a", "GET", "/d/x")).unwrap().ok().unwrap();
         assert_eq!(said(dir.not_evaluated()), ["t:7 rewrite ^/o /n"]);
+    }
+
+    #[test]
+    fn says_the_fastcgi_settings_of_a_limit_except_that_applies() {
+        let a = accepted("server {\nlisten 80;\nfastcgi_param S server;\nlocation / {\nfastcgi_pass 127.0.0.1:81;\nlimit_except GET { allow all; }\nlocation /in/ { limit_except GET { allow all; } }\nlocation /own/ {\nfastcgi_pass 127.0.0.1:82;\nlimit_except GET { allow all; }\n}\n}\nlocation /p/ {\nfastcgi_pass 127.0.0.1:81;\nlimit_except GET { proxy_pass http://127.0.0.1:83; }\n}\n}");
+        let said = |target: &str| choose(&a.config, &ask("a", "POST", target)).unwrap().ok().unwrap().settings().into_iter().filter(|s| s.name.starts_with("fastcgi")).map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
+        assert_eq!(said("/x"), ["t:5 fastcgi_param S server", "t:7 fastcgi_pass 127.0.0.1:81"]);
+        assert_eq!(said("/own/x"), ["t:5 fastcgi_param S server", "t:11 fastcgi_pass 127.0.0.1:82"]);
+        assert!(said("/in/x").is_empty());
+        assert!(said("/p/x").is_empty());
     }
 
     #[test]
