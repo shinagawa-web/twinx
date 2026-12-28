@@ -71,11 +71,11 @@ like(check($t, "mail {\n    auth_http 127.0.0.1:%%PORT_8099%%;\n"
 	qr/unknown mail protocol for server in .*test\.conf:\d+/,
 	'mail: no protocol guessed from port 0');
 
-unlike(check($t, "mail {\n    auth_http 127.0.0.1:%%PORT_8099%%;\n"
+like(check($t, "mail {\n    auth_http 127.0.0.1:%%PORT_8099%%;\n"
 	. "    server {\n        listen [::1];\n        protocol imap;\n"
 	. "    }\n}\nstream {\n    server {\n"
 	. "        listen localhost;\n        return x;\n    }\n}\n"),
-	qr/emerg/, 'no port accepted');
+	qr/test is successful/, 'no port accepted');
 
 like(check($t, "mail {\n    auth_http 127.0.0.1:%%PORT_8099%%;\n"
 	. "    server {\n        listen 127.0.0.73;\n        protocol imap;\n"
