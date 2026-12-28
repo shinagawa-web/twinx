@@ -51,3 +51,36 @@ jobs:
           mapfile -t minors <<< "$list"
           echo "minors of group $((INDEX + 1)) of $TOTAL: ${minors[*]}"
           "$RUNNER_TEMP/h3/bin/python" -I harness/nginx-minors/run.py --strict target/debug/examples/at_nginx "${minors[@]}"
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Build the engine natively and for wasm32
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked -p twinx-engine-wasm --example at_nginx
+          cargo build --locked -p twinx-engine-wasm --target wasm32-unknown-unknown
+
+      - name: Run wasm-bindgen
+        env:
+          V: 0.2.130
+          SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+        run: |
+          tgz="$RUNNER_TEMP/wasm-bindgen.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
+          "$RUNNER_TEMP/wasm-bindgen" --target web --out-dir "$RUNNER_TEMP/pkg" target/wasm32-unknown-unknown/debug/twinx_engine_wasm.wasm
+
+      - name: Compare the wasm32 build with the native one at every minor
+        shell: bash
+        run: |
+          target/debug/examples/at_nginx versions | awk '{ print $1 }' |
+            xargs -P 4 -n 4 python3 -I harness/nginx-minors/wasm.py target/debug/examples/at_nginx "$RUNNER_TEMP/pkg"
