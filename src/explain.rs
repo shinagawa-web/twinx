@@ -91,7 +91,8 @@ then, when the location has try_files, what it does: the URI of the first
 file that exists, with its path, or its last argument, the fallback, a URI
 searched as a new location line says, or a status. Files are looked for under
 the root or alias on the machine explain runs on, as serving does; when that
-directory is not there, the line says \"unevaluated\":
+directory is not there, or an argument it comes to has a variable whose value
+is not known, the line says \"unevaluated\":
 
   try_files FILE:LINE ARGS -> URI (file PATH)
   try_files FILE:LINE ARGS -> URI|=STATUS (fallback)
@@ -189,8 +190,7 @@ received when proxy_pass has no URI part, else its URI part in place of the
 part the location matched. When proxy_pass uses a variable that request
 processing gives later, both lines say \"unevaluated\" and the upstream line
 gives the URL as written. After a rewrite, the URI is the rewritten one, sent
-whole as serving sends it. When try_files is not run, as its directory is
-not on this machine, the URI is \"unevaluated\"; when it is, the URI is the
+whole as serving sends it. When try_files is \"unevaluated\", the URI is \"unevaluated\"; when it is, the URI is the
 one it sets.
 When the URL is invalid, the upstream line says \"status=500\" and why.
 
@@ -1509,6 +1509,23 @@ mod tests {
     }
 
     #[test]
+    fn leaves_try_files_with_an_unknown_variable_unevaluated() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        let d = dir.display().to_string();
+        let conf = format!("server {{ listen 127.0.0.1:8080; root {d};\nlocation / {{ try_files $uri /f$request_id =404; }}\nlocation /l {{ try_files /none /f$pid; }}\nlocation /n {{ try_files /none @n$pid; }}\nlocation /p {{ try_files /f$pid /f; proxy_pass http://127.0.0.1:81; }}\nlocation @n {{ return 200 n; }}\n}}");
+        let run = |path: &str| explained(&conf, "GET", &format!("http://a:8080{path}"), &[])[2..].to_vec();
+        let (known, unknown, last, named, passed) = (run("/f"), run("/x"), run("/l"), run("/n"), run("/p"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(known, [format!("try_files t:4 $uri /f$request_id =404 -> /f (file {d}/f)")]);
+        assert_eq!(unknown, ["try_files t:4 unevaluated $uri /f$request_id =404"]);
+        assert_eq!(last, ["try_files t:5 unevaluated /none /f$pid"]);
+        assert_eq!(named, ["try_files t:6 unevaluated /none @n$pid"]);
+        assert_eq!(passed[..3], ["try_files t:7 unevaluated /f$pid /f", "upstream t:7 http://127.0.0.1:81", "uri t:7 unevaluated"]);
+    }
+
+    #[test]
     fn leaves_try_files_and_alias_to_the_rules_of_the_engine() {
         let dir = std::env::temp_dir().join(format!("twinx-explain-steps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1773,7 +1790,7 @@ mod tests {
         let said = |url: &str| explained(&format!("server {{ listen 80;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec();
         assert_eq!(said("http://a/r"), ["return t:5 unevaluated 200 $msec $uri"]);
         assert_eq!(said("http://a/w"), ["rewrite t:8 unevaluated ^ /to?t=$request_id last", "location t:14 /to", "return t:15 204"]);
-        assert_eq!(said("http://a/t/no-such-file"), ["try_files t:12 unevaluated $uri /to?t=$pid", "location t:14 /to", "return t:15 204"]);
+        assert_eq!(said("http://a/t/no-such-file"), ["try_files t:12 unevaluated $uri /to?t=$pid"]);
     }
 
     #[test]
