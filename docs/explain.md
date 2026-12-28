@@ -38,6 +38,8 @@ It prints one line for each of these, in this order, with `FILE:LINE` the direct
 
 A value is the one for this request. `unevaluated` marks one explain cannot know: a variable known only once the response is made, such as `$status`, `$upstream_*` or `$sent_http_*`, or one that `set`, `rewrite` or other request processing gives. Such a line gives the value as written instead. When `proxy_pass` itself uses such a variable, the `upstream` line says `unevaluated` with the URL as written, and so does the `uri` line; when `rewrite`, `set` or `try_files` would run before proxying, the URI is `unevaluated`.
 
+`$invalid_referer` is what `valid_referers` gives for the `Referer` of `-H`, or for a request without one. `$secure_link` is evaluated from the URL and the headers given, with the current time for a link that expires; it is `unevaluated` when `secure_link` or `secure_link_md5` uses a variable explain cannot know. `$secure_link_expires` has a value once a line before it has evaluated `$secure_link`, and is `unevaluated` until then or when the link has no expiry time.
+
 ## Stream and mail connections
 
 `twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]` says which server of the `stream` or `mail` block takes a TCP connection to `HOST:PORT`, with the code the engine's WASM `explain` uses. The address is chosen as for a request. `-s NAME`, for `stream` only, is the server name the client sends in its TLS ClientHello: it chooses the server on an address with `listen ... ssl`, or where the default server of the address has `ssl_preread on`. For this `stream.conf`:

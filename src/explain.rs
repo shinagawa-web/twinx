@@ -500,6 +500,8 @@ struct Explained<'l, 'a, 'b>(crate::http::Scope<'l, 'a, 'b, Plain>, Option<IpAdd
 impl<'l> At<'l, Plain> for Explained<'l, '_, '_> {
     fn enter(&mut self, level: &'l ReadLevel) {
         if std::ptr::eq(level, self.2) { *self.0.to.shared.files.borrow_mut() = Some(crate::vars::Files::of(level, "")) }
+        self.0.to.shared.referers.set(level.referers.as_ref());
+        self.0.to.shared.secure_link.set(level.secure_link.as_ref());
         self.0.enter(level)
     }
 }
@@ -697,6 +699,12 @@ fn header_lines(level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
 
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
     if let Var::User(name) = v { return r.shared.vars.borrow().get(name).is_none() }
+    if let Var::SecureLink | Var::SecureLinkExpires = v {
+        let Some(link) = r.shared.secure_link.get().filter(|l| l.secret.is_none()) else { return false };
+        if *v == Var::SecureLinkExpires { return r.shared.secure_link_expires.borrow().is_none() }
+        return [&link.variable, &link.md5].into_iter().flatten().flat_map(|t| &t.0)
+            .any(|p| matches!(p, Part::Var(v) if !matches!(v, Var::SecureLink | Var::SecureLinkExpires) && later(v, r)))
+    }
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
         Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
@@ -1491,6 +1499,37 @@ mod tests {
     fn leaves_a_condition_on_files_unevaluated_and_runs_set() {
         let conf = "location / {\nif (!-f $request_filename) {\nadd_header X-F f;\n}\nif ($uri) { }\nset $a 1;\nif ($a) { }\n}";
         assert_eq!(ifs_of(conf, "http://a:8080/", &[]), ["if t:5 unevaluated (!-f $request_filename)", "if t:8 ($uri)", "if t:10 ($a)"]);
+    }
+
+    #[test]
+    fn evaluates_invalid_referer_with_the_referer_given() {
+        let conf = "location / {\nvalid_referers a.example;\nif ($invalid_referer) {\nreturn 403;\n}\n}\nlocation /none {\nvalid_referers none a.example;\nif ($invalid_referer) { }\n}\nlocation /no {\nif ($invalid_referer) { }\n}";
+        let refused = ["if t:6 ($invalid_referer)"];
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), refused);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &["Referer: http://b.example/"]), refused);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &["Referer: http://a.example/x"]), Vec::<String>::new());
+        assert_eq!(ifs_of(conf, "http://a:8080/none", &[]), Vec::<String>::new());
+        assert_eq!(ifs_of(conf, "http://a:8080/none", &["Referer: http://b.example/"]), ["if t:12 ($invalid_referer)"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/no", &["Referer: http://b.example/"]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn evaluates_secure_link_with_the_arguments_given() {
+        let conf = "secure_link $arg_h,$arg_e;\nsecure_link_md5 $secure_link_expires$uri;\nlocation / {\nif ($secure_link = \"\") { }\nif ($secure_link = 0) { }\nif ($secure_link = 1) { }\nadd_header X-E $secure_link_expires;\n}\nlocation /plain {\nsecure_link $arg_h;\nif ($secure_link) { }\n}\nlocation /p/ {\nsecure_link_secret s;\nif ($secure_link = f) { }\n}";
+        let header = |e: &str| format!("header t:10 {ADDED_FOR} X-E: {e}");
+        assert_eq!(ifs_of(conf, "http://a:8080/s?h=FwdS0zTgMi_TMug79DkVQw&e=4102444800", &[]), ["if t:9 ($secure_link = 1)".to_string(), header("4102444800")]);
+        assert_eq!(ifs_of(conf, "http://a:8080/s?h=YQq7jP8xWwYXipLKVtNf_Q&e=1", &[]), ["if t:8 ($secure_link = 0)".to_string(), header("1")]);
+        assert_eq!(ifs_of(conf, "http://a:8080/s?h=YQq7jP8xWwYXipLKVtNf_Q&e=2", &[]), ["if t:7 ($secure_link =  )".to_string(), header("2")]);
+        assert_eq!(ifs_of(conf, "http://a:8080/plain?h=TwLZ7zzJ00uu4jsbjzK9lg", &[]), ["if t:14 ($secure_link)"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/plain?h=x", &[]), Vec::<String>::new());
+        assert_eq!(ifs_of(conf, "http://a:8080/p/bc7b36fe4d2924e49800d9b3dc4a325c/f", &[]), ["if t:18 ($secure_link = f)"]);
+    }
+
+    #[test]
+    fn leaves_a_secure_link_of_an_unknown_value_unevaluated() {
+        let conf = "location / {\nsecure_link $arg_h;\nsecure_link_md5 $uri$status;\nif ($secure_link = \"\") {\nreturn 403;\n}\nadd_header X-E $secure_link_expires;\n}\nlocation /none {\nif ($secure_link = \"\") { }\n}";
+        assert_eq!(ifs_of(conf, "http://a:8080/s?h=x", &[]), ["if t:7 unevaluated ($secure_link =  )".to_string(), format!("header t:10 {ADDED_FOR} unevaluated X-E: $secure_link_expires")]);
+        assert_eq!(ifs_of(conf, "http://a:8080/none", &[]), ["if t:13 ($secure_link =  )"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
