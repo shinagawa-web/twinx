@@ -16,7 +16,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http fastcgi cache/)->plan(7)
+my $t = Test::Nginx->new()->has(qw/http fastcgi cache/)->plan(8)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -82,6 +82,8 @@ is(states('/ignore', 'ignored'), 'MISS REVALIDATED HIT',
 	'fastcgi_cache_valid last');
 is(states('/background', 'window'), 'MISS REVALIDATED STALE',
 	'stale-while-revalidate of the 304');
+is(states('/', 'failing'), 'MISS STALE STALE',
+	'stale-if-error of the stored answer');
 
 sub states {
 	my ($uri, $kind) = @_;
@@ -114,12 +116,15 @@ sub fastcgi_daemon {
 			last if $type == 5 && $len == 0;
 		}
 
-		my ($kind) = $params =~ /KIND(control|expires|accel|past|bare|ignored|window)/;
+		my ($kind) = $params =~ /KIND(control|expires|accel|past|bare|ignored|window|failing)/;
 		next unless $kind;
 
-		my $out = $params =~ /HTTP_IF_NONE_MATCH/
+		my $renewal = $params =~ /HTTP_IF_NONE_MATCH/;
+		next if $renewal && $kind eq 'failing';
+
+		my $out = $renewal
 			? "Status: 304 Not Modified\r\n" . renewal($kind) . "\r\n"
-			: "Status: 200 OK\r\nX-Accel-Expires: \@1\r\n"
+			: "Status: 200 OK\r\n" . stored($kind)
 				. "ETag: \"x\"\r\nContent-Length: 2\r\n\r\nok";
 
 		print $client pack('CCnnCx', 1, 6, $id, length $out, 0) . $out
@@ -128,6 +133,13 @@ sub fastcgi_daemon {
 
 		close $client;
 	}
+}
+
+sub stored {
+	my ($kind) = @_;
+	return "X-Accel-Expires: \@1\r\n" if $kind ne 'failing';
+	return 'X-Accel-Expires: @' . (time() - 1) . "\r\n"
+		. "Cache-Control: stale-if-error=60\r\n";
 }
 
 sub renewal {
