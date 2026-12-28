@@ -90,7 +90,7 @@ impl Builder<'_> {
             "secure_link_secret" => secure_link[2] = Some(d),
             "auth_basic" => (level.auth_basic, level.auth_basic_at) = (Some(self.template(&d.args[0]).map_err(at)?), d.at.clone()),
             "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
-            "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
+            "auth_request" => (level.auth_request, level.auth_request_at) = (Some(d.args[0].clone()).filter(|u| u != "off"), d.at.clone()),
             "auth_request_set" => auth_sets.get_or_insert_default().push(set(self, &d.args, &d.at).map_err(at)?),
             "limit_req" => {
                 limit_args.push(d.args.clone());
@@ -134,6 +134,7 @@ macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,
     pub auth_request: Option<String>,
+    pub auth_request_at: String,
     pub auth_request_set: Vec<OpOf<K>>,
     pub limit_req: K::LimitReq,
     pub limit_req_id: Option<usize>,
