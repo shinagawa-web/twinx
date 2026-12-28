@@ -54,7 +54,7 @@ impl Kind {
 
     fn ca_read(self, shown: &str, bytes: &[u8]) -> Option<String> {
         if !since("1.27") { return cert_crl_file(bytes).map(|e| format!("{}{e}", self.lookup(shown))) }
-        if self != Kind::Crl { return pem(Kind::Certificate, bytes).map(|e| format!("PEM_read_bio_X509_AUX() failed (SSL: {e})")).or_else(|| bad_end(self, bytes)).map(|e| format!("cannot load certificate \"{shown}\": {e}")) }
+        if self != Kind::Crl { return pem(Kind::Certificate, bytes).or_else(|| chain(bytes, true)).map(|e| format!("cannot load certificate \"{shown}\": PEM_read_bio_X509_AUX() failed{}", queued(&e))) }
         let bad = bad_end(self, bytes).map(|e| format!("cannot load CRL \"{shown}\": {e}"));
         let e = match blocks(ended(bytes)).into_iter().find(|(name, _)| name == "X509 CRL") {
             None if bad.is_some() => return bad,
@@ -148,7 +148,7 @@ impl Load {
         let bytes = unmarked(&bytes);
         if let Some(e) = pem(kind, &bytes) { return Err(format!("cannot load {} \"{shown}\": {} failed (SSL: {e})", kind.what(), kind.reader())) }
         if kind == Kind::Certificate {
-            if let Some(e) = chain(&bytes) { return Err(format!("cannot load {} \"{shown}\": PEM_read_bio_X509() failed (SSL: {e})", kind.what())) }
+            if let Some(e) = chain(&bytes, false) { return Err(format!("cannot load {} \"{shown}\": PEM_read_bio_X509() failed{}", kind.what(), queued(&e))) }
             if let Some(e) = crate::tls_keys::unknown_certificate(&bytes) { return Err(format!("SSL_CTX_use_certificate(\"{shown}\") failed (SSL: {e})")) }
             if let Some((call, e)) = crate::tls_keys::weak_certificate(&bytes) { return Err(format!("{call}(\"{shown}\") failed (SSL: {e})")) }
             *cert = Some(bytes.into_owned());
@@ -511,9 +511,12 @@ fn too_long_head(kind: &str) -> String {
     }
 }
 
+fn x509_lib() -> &'static str {
+    if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0906700D:PEM routines:PEM_ASN1_read_bio:ASN1 lib" }
+}
+
 fn too_long() -> String {
-    let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0906700D:PEM routines:PEM_ASN1_read_bio:ASN1 lib" };
-    format!("{} {tail}", too_long_head("X509"))
+    format!("{} {}", too_long_head("X509"), x509_lib())
 }
 
 fn lookup_lib() -> &'static str {
@@ -528,19 +531,21 @@ fn cert_crl_file(bytes: &[u8]) -> Option<String> {
     let mut found = false;
     let lib = lookup_lib();
     for (name, body) in blocks(ended(bytes)) {
-        let kind = match name.as_str() {
-            "X509 CRL" => "X509_CRL",
-            n if Kind::Certificate.named(n) => "X509",
-            _ => continue,
+        let certificate = Kind::Certificate.named(&name);
+        let known = certificate || name == "X509 CRL";
+        if !known && !found { continue }
+        let der = match if found { decoded(&body) } else { base64(&body).ok_or_else(bad_base64) } {
+            Ok(der) => der,
+            Err(e) if e.is_empty() => return Some(queued(lib)),
+            Err(e) => return Some(queued(&format!("{e} {lib}"))),
         };
-        match base64(&body) {
-            None => return Some(format!(" (SSL: {} {lib})", bad_base64())),
-            Some(der) if der_too_long(&der) => {
-                let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib error:05880009:x509 certificate routines::PEM lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" };
-                return Some(format!(" (SSL: {} {tail})", too_long_head(kind)));
-            }
-            Some(_) => found = true,
+        if !known { continue }
+        let bad = if certificate && found { x509_error(&der, name == "TRUSTED CERTIFICATE") } else { der_too_long(&der).then(|| too_long_head(if certificate { "X509" } else { "X509_CRL" })) };
+        if let Some(e) = bad {
+            let tail = if since("1.25") { "error:0488000D:PEM routines::ASN1 lib" } else { "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib" };
+            return Some(queued(&format!("{e} {tail} {lib}")));
         }
+        found = true;
     }
     if let Some(u) = unended(bytes) { return Some(lookup_bad_end(u.cut)) }
     if found { return None }
@@ -610,13 +615,64 @@ fn pem(kind: Kind, bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn chain(bytes: &[u8]) -> Option<String> {
-    for (name, body) in blocks(ended(bytes)).into_iter().filter(|(name, _)| Kind::Certificate.named(name)).skip(1) {
-        if name == "TRUSTED CERTIFICATE" { continue }
-        let Some(der) = base64(&body) else { return Some(bad_base64()) };
-        if der_too_long(&der) { return Some(too_long()) }
+fn chain(bytes: &[u8], aux: bool) -> Option<String> {
+    let certificate = |name: &str| Kind::Certificate.named(name);
+    for (name, body) in blocks(ended(bytes)).into_iter().skip_while(|(name, _)| !certificate(name)).skip(1) {
+        let der = match decoded(&body) {
+            Ok(der) => der,
+            Err(e) => return Some(e),
+        };
+        if !certificate(&name) || name == "TRUSTED CERTIFICATE" && !aux { continue }
+        if let Some(e) = x509_error(&der, aux) { return Some(format!("{e} {}", x509_lib())) }
     }
     unended(bytes).map(|u| bad_end_line(u.cut))
+}
+
+fn queued(e: &str) -> String {
+    if e.is_empty() { String::new() } else { format!(" (SSL: {e})") }
+}
+
+fn decoded(body: &[u8]) -> Result<Vec<u8>, String> {
+    if body.is_empty() { return Err(String::new()) }
+    base64(body).filter(|_| body.len().is_multiple_of(4)).ok_or_else(bad_base64)
+}
+
+fn sequence<'a>(der: &'a [u8], kind: &str) -> Result<(&'a [u8], &'a [u8]), String> {
+    let short = || too_long_head(kind).replacen("9B:", "7B:", 1).replacen(":too long", ":header too long", 1);
+    let (&tag, &first) = der.first().zip(der.get(1)).ok_or_else(short)?;
+    let n = if first & 0x80 == 0 { 0 } else { usize::from(first & 0x7f) };
+    let header = 2 + n;
+    let bytes = der.get(2..header).ok_or_else(short)?;
+    let left = &der[header..];
+    let len = match first {
+        0..=0x7f => usize::from(first),
+        0x80 => left.len(),
+        _ => bytes.iter().fold(0usize, |a, &b| a.saturating_mul(256).saturating_add(usize::from(b))),
+    };
+    if len > left.len() { return Err(too_long_head(kind)) }
+    if tag != 0x30 {
+        let wrong = if since("1.25") { "error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error" } else { "error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error" };
+        return Err(format!("{wrong}:Type={kind}"));
+    }
+    let (inner, rest) = left.split_at(len);
+    Ok((if first == 0x80 && inner.starts_with(&[0, 0]) { &[] } else { inner }, rest))
+}
+
+fn x509_error(der: &[u8], aux: bool) -> Option<String> {
+    let missing = |field: &str| format!("{}:Field={field}", if since("1.25") { "error:06800079:asn1 encoding routines::field missing" } else { "error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing" });
+    let nested = if since("1.25") { "error:0688010A:asn1 encoding routines::nested asn1 error" } else { "error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error" };
+    let (inner, rest) = match sequence(der, "X509") {
+        Ok(read) => read,
+        Err(e) => return Some(e),
+    };
+    if inner.is_empty() { return Some(format!("{}, Type=X509", missing("cert_info"))) }
+    let info = match sequence(inner, "X509_CINF") {
+        Ok(([], _)) => Some(format!("{}, Type=X509_CINF", missing("serialNumber"))),
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    if let Some(e) = info { return Some(format!("{e} {nested}:Field=cert_info, Type=X509")) }
+    if aux && !rest.is_empty() { sequence(rest, "X509_CERT_AUX").err() } else { None }
 }
 
 pub(crate) fn base64(body: &[u8]) -> Option<Vec<u8>> {
@@ -670,7 +726,7 @@ mod tests {
     }
 
     const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIOmISslSmDgyD0kbQPv/fvEM/0TDsalj7YHlTgstZ97S\n-----END PRIVATE KEY-----\n";
-    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n";
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n";
 
     #[test]
     fn certificates_read_as_openssl_words_them_per_minor() {
@@ -697,11 +753,11 @@ mod tests {
             }
             let later = format!("{CERT}{joined}");
             assert_eq!(said(minor, Kind::Certificate, &later), None);
-            assert_eq!(at_nginx(minor, || chain(later.as_bytes())), Some(e.into()));
+            assert_eq!(at_nginx(minor, || chain(later.as_bytes(), false)), Some(e.into()));
             assert_eq!(at_nginx(minor, || bad_end(Kind::Certificate, later.as_bytes())), Some(format!("PEM_read_bio_X509() failed (SSL: {e})")));
             for text in [format!("{} \t\r\n{CERT}", CERT.trim_end()), format!("{KEY}{CERT}"), CERT.trim_end().to_string()] {
                 assert_eq!(said(minor, Kind::Certificate, &text), None);
-                assert_eq!(at_nginx(minor, || chain(text.as_bytes()).or_else(|| bad_end(Kind::Certificate, text.as_bytes()))), None);
+                assert_eq!(at_nginx(minor, || chain(text.as_bytes(), false).or_else(|| bad_end(Kind::Certificate, text.as_bytes()))), None);
             }
             let dh = CERT.replace("CERTIFICATE", "DH PARAMETERS");
             assert_eq!(read_at(minor, Kind::Dhparam, Some(join(&[&dh, CERT]).as_bytes())), Err(format!("PEM_read_bio_DHparams(\"/c/f\") failed (SSL: {e})")));
@@ -806,9 +862,9 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
     #[test]
     fn chains_and_dhparams_refuse_broken_der() {
         let broken = "-----BEGIN CERTIFICATE-----\nMIIBszCBnAIBATANBgkqhkiG9w0BAQsFADA=\n-----END CERTIFICATE-----\n";
-        assert_eq!(chain(format!("{CERT}{CERT}").as_bytes()), None);
-        assert_eq!(at_nginx("1.25", || chain(format!("{CERT}{broken}").as_bytes())), Some(at_nginx("1.25", too_long)));
-        assert_eq!(at_nginx("1.24", || chain(format!("{CERT}junk\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n").as_bytes())), Some(at_nginx("1.24", bad_base64)));
+        assert_eq!(chain(format!("{CERT}{CERT}").as_bytes(), false), None);
+        assert_eq!(at_nginx("1.25", || chain(format!("{CERT}{broken}").as_bytes(), false)), Some(at_nginx("1.25", too_long)));
+        assert_eq!(at_nginx("1.24", || chain(format!("{CERT}junk\n-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n").as_bytes(), false)), Some(at_nginx("1.24", bad_base64)));
         assert_eq!(at_nginx("1.25", || dh_der(broken.replace("CERTIFICATE", "DH PARAMETERS").as_bytes())), Some(at_nginx("1.25", || format!("{} error:0488000D:PEM routines::ASN1 lib", too_long_head("DHparams")))));
     }
 
@@ -1088,6 +1144,89 @@ pAQeBBx1uRWWZdmD43mWIEL2M00IGEuEUJUGoPzsSAsE
         }
         for minor in ["1.25", "1.26", "1.27", "1.28", "1.29", "1.30", "1.31"] {
             assert_eq!(read_at(minor, Kind::Dhparam, Some(b"")).unwrap_err(), "PEM_read_bio_DHparams(\"/c/f\") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS)");
+        }
+    }
+
+    const LATER: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+        ("CERTIFICATE", "MIIC!!!!not*base64", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("CERTIFICATE", "MAMCAQE", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("CERTIFICATE", "MIIDCTCCAfGgAwIBAgIUZZ0DpG0iuYysS+aQI4xcLNXgZ8kwDQYJKoZIhvcNAQELAA==BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODAxNTI1MFoXDTM1MDMxNjAxNTI1MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv2HqdF4TiYJSpW778pIS6gr/EkvYjy8aUTPJUwSyUciPD4rSDiRV8D82xd+xukYrDXjMrlXs3b8hbfLYXOZXNk9GHZTYbNoWub3BLKei6weIkqvnI/kLMPDSPO4nZscysxRX33mHSMrOkgh9WYolq2+Q8TT3x9BI82mDXj+sylDbigHKLHBcnUvQuX4BWJZec8sDOQQ+P9VzkBrjRIISzAz/QZL55/Gz/YG8dF1eEF7OtB3xVT335EOQafI5P3UIePqrC3N6fP+ULZpOMYzKtkJBtYyT5+wxeW5XvZ9gyat4neLQblXU1FpfICk4+vWiaBfzqQe62HZyTW3VjFw6LQIDAQABo1MwUTAdBgNVHQ4EFgQU1oimO4RCO3/LK95lE0IA/KZ0fGswHwYDVR0jBBgwFoAU1oimO4RCO3/LK95lE0IA/KZ0fGswDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAKHykhKGsBCzWE/0Tp2HBYOii0RNWCOAo9nrrJasJozXqzTVtbyMywkZuoPAisnIEZooqXYFzK1SgvPrKesJym0fQBS04n2nYFMCptijqawC1RRk3l0eeoS55u3AJCV6VNLcituvP1NCkNJHpq7jFhMP6MfVuSpF+snlZx1WPl2fyB85qC/08D74RHHkh/dT2WGjUrtK4z9rKS59lmQOO2itfPtuGoUNb/U1OcUQSfTGis4j7EmT8HrjZPGNmZp5lFplV5uJB7NpxQCXeqfC506mrylCIeijttEmZa0F1uslnkGn27aubjOSafdXt2FkzHhNDazB0qvMr+hqgeuWoww==", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("CERTIFICATE", "MAMCAQE==", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("CERTIFICATE", "", Some(""), Some("")),
+        ("CERTIFICATE", "dGhpcyBpcyBub3QgYSBjZXJ0aWZpY2F0ZSBhdCBhbGw=", Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("CERTIFICATE", "MA==", Some("error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:0680007B:asn1 encoding routines::header too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("CERTIFICATE", "MIIB", Some("error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:0680007B:asn1 encoding routines::header too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("CERTIFICATE", "AgEB", Some("error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("CERTIFICATE", "MAA=", Some("error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing:Field=cert_info, Type=X509"), Some("error:06800079:asn1 encoding routines::field missing:Field=cert_info, Type=X509")),
+        ("CERTIFICATE", "MIAAAA==", Some("error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing:Field=cert_info, Type=X509"), Some("error:06800079:asn1 encoding routines::field missing:Field=cert_info, Type=X509")),
+        ("CERTIFICATE", "MAMCAQE=", Some("error:0D0680A8:asn1 encoding routines:asn1_check_tlen:wrong tag error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CINF error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=cert_info, Type=X509"), Some("error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CINF error:0688010A:asn1 encoding routines::nested asn1 error:Field=cert_info, Type=X509")),
+        ("CERTIFICATE", "MAEw", Some("error:0D07207B:asn1 encoding routines:ASN1_get_object:header too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CINF error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=cert_info, Type=X509"), Some("error:0680007B:asn1 encoding routines::header too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CINF error:0688010A:asn1 encoding routines::nested asn1 error:Field=cert_info, Type=X509")),
+        ("CERTIFICATE", "MAIwBQ==", Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509_CINF error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=cert_info, Type=X509"), Some("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CINF error:0688010A:asn1 encoding routines::nested asn1 error:Field=cert_info, Type=X509")),
+        ("CERTIFICATE", "MAIwAA==", Some("error:0D078079:asn1 encoding routines:asn1_item_embed_d2i:field missing:Field=serialNumber, Type=X509_CINF error:0D08303A:asn1 encoding routines:asn1_template_noexp_d2i:nested asn1 error:Field=cert_info, Type=X509"), Some("error:06800079:asn1 encoding routines::field missing:Field=serialNumber, Type=X509_CINF error:0688010A:asn1 encoding routines::nested asn1 error:Field=cert_info, Type=X509")),
+        ("X509 CERTIFICATE", "aGVsbG8gd29ybGQ=", Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("TRUSTED CERTIFICATE", "MIIC!!!!", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("TRUSTED CERTIFICATE", "aGVsbG8gd29ybGQ=", Some("error:0D07209B:asn1 encoding routines:ASN1_get_object:too long error:0D068066:asn1 encoding routines:asn1_check_tlen:bad object header error:0D07803A:asn1 encoding routines:asn1_item_embed_d2i:nested asn1 error:Type=X509"), Some("error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509")),
+        ("PRIVATE KEY", "MIIC!!!!", Some("error:09091064:PEM routines:PEM_read_bio_ex:bad base64 decode"), Some("error:04800064:PEM routines::bad base64 decode")),
+        ("PRIVATE KEY", "", Some(""), Some("")),
+        ("OTHER", "aGVsbG8gd29ybGQ=", None, None),
+    ];
+
+    fn loaded(minor: &str, kind: Kind, text: &str) -> Result<(), String> {
+        let files = Given(HashMap::from([(PathBuf::from("/c/f"), text.as_bytes().to_vec())]));
+        let load = Load { prefix: "/p".into(), module: "", files: vec![(kind, "/c/f".into(), "t.conf:3".into())], passwords: None, stapling: None };
+        at_nginx(minor, || load.check(&files, &Literals, &mut Vec::new())).map(|_| ())
+    }
+
+    fn refusal(minor: &str, kind: Kind, queue: &str) -> String {
+        let der = queue.contains("asn1 encoding");
+        let new = !matches!(minor, "1.18" | "1.24");
+        let lookup = kind != Kind::Certificate && matches!(minor, "1.18" | "1.24" | "1.25" | "1.26");
+        let tail = match (new, lookup) {
+            (true, _) => "error:0488000D:PEM routines::ASN1 lib",
+            (false, true) => "error:0907400D:PEM routines:PEM_X509_INFO_read_bio:ASN1 lib",
+            (false, false) => "error:0906700D:PEM routines:PEM_ASN1_read_bio:ASN1 lib",
+        };
+        let lib = if new { "error:05880009:x509 certificate routines::PEM lib" } else { "error:0B084009:x509 certificate routines:X509_load_cert_crl_file:PEM lib" };
+        let said: Vec<&str> = [(queue, !queue.is_empty()), (tail, der), (lib, lookup)].into_iter().filter(|(_, given)| *given).map(|(e, _)| e).collect();
+        let said = if said.is_empty() { String::new() } else { format!(" (SSL: {})", said.join(" ")) };
+        match kind {
+            _ if lookup => format!("SSL_CTX_load_verify_locations(\"/c/f\") failed{said}"),
+            Kind::Certificate => format!("cannot load certificate \"/c/f\": PEM_read_bio_X509() failed{said}"),
+            _ => format!("cannot load certificate \"/c/f\": PEM_read_bio_X509_AUX() failed{said}"),
+        }
+    }
+
+    #[test]
+    fn a_broken_later_certificate_is_refused_as_by_each_nginx() {
+        for (name, body, old, new) in LATER {
+            let block = format!("-----BEGIN {name}-----\n{body}\n-----END {name}-----\n");
+            for minor in ["1.18", "1.24", "1.25", "1.26", "1.27", "1.30", "1.31"] {
+                for kind in [Kind::Certificate, Kind::Client, Kind::Trusted] {
+                    let queue = if matches!(minor, "1.18" | "1.24") { old } else { new };
+                    let passed = kind == Kind::Certificate && *name == "TRUSTED CERTIFICATE" && body.ends_with('=');
+                    let expected = queue.filter(|_| !passed).map_or(Ok(()), |e| Err(refusal(minor, kind, e)));
+                    for text in [format!("{CERT}{block}"), format!("{CERT}{CERT}{block}"), format!("{CERT}{block}{CERT}")] {
+                        assert_eq!(loaded(minor, kind, &text), expected, "{minor} {kind:?} {name} {body}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_after_a_later_certificate_are_read_as_trust_settings_where_nginx_does() {
+        let too_long = "error:0680009B:asn1 encoding routines::too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CERT_AUX";
+        let header = "error:0680007B:asn1 encoding routines::header too long error:06800066:asn1 encoding routines::bad object header error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CERT_AUX";
+        let tag = "error:068000A8:asn1 encoding routines::wrong tag error:0688010A:asn1 encoding routines::nested asn1 error:Type=X509_CERT_AUX";
+        for (body, e) in [("MAUwAwIBAXh4", Some(too_long)), ("MAUwAwIBAQo=", Some(header)), ("MAUwAwIBAQIBAQ==", Some(tag)), ("MAUwAwIBATAA", None)] {
+            let text = format!("{CERT}-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n");
+            for minor in ["1.18", "1.24", "1.25", "1.26", "1.27", "1.30", "1.31"] {
+                assert_eq!(loaded(minor, Kind::Certificate, &text), Ok(()), "{minor} {body}");
+                let read = matches!(minor, "1.27" | "1.30" | "1.31");
+                for kind in [Kind::Client, Kind::Trusted] {
+                    assert_eq!(loaded(minor, kind, &text), e.filter(|_| read).map_or(Ok(()), |e| Err(refusal(minor, kind, e))), "{minor} {body}");
+                }
+            }
         }
     }
 }
