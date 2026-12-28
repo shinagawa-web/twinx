@@ -94,28 +94,19 @@ pub enum Stop<'a> {
     Fail,
 }
 
-pub fn unknown(cond: &Condition, env: &impl Env) -> bool {
-    let vars = match cond {
-        Condition::Var(t) | Condition::Match(t, ..) => vec![t],
-        Condition::Equal(t, to, _) => vec![t, to],
-        Condition::File(path, test, _) => return env.file(&render(path, env).text, *test).is_none(),
-    };
-    vars.iter().any(|t| !render(t, env).unknown.is_empty())
-}
-
 pub fn run<'l, K: Scripted, E: At<'l, K>>(env: &mut E, ops: &'l [OpOf<K>], s: &mut Script<'l, K>, steps: &Steps) -> Stop<'l> {
     for op in ops {
         let rw = match op {
             OpOf::Set(name, value) if s.is_args && crate::nginx_version::before("1.30") => { let v = stale_args(value, &*env); store(env, name, v); continue }
             OpOf::Set(name, value) => { assign(env, name, value); continue }
             OpOf::If(cond, body, level, written) => {
-                if unknown(cond, env) {
-                    if let Some(said) = &mut s.said { said.push(format!("if {} unevaluated {}", written.at, written.value)) }
-                    continue
-                }
                 match holds(env, cond, steps) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+                    Ok(Some(true)) => {}
+                    Ok(Some(false)) => continue,
+                    Ok(None) => {
+                        if let Some(said) = &mut s.said { said.push(format!("if {} unevaluated {}", written.at, written.value)) }
+                        continue
+                    }
                     Err(failed) => { env.log("alert", &failed.0); return Stop::Fail }
                 }
                 if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
@@ -358,21 +349,25 @@ pub fn store(env: &mut impl Env, name: &str, value: Rendered) {
     }
 }
 
-pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool, Failed> {
+pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<Option<bool>, Failed> {
     Ok(match cond {
-        Condition::Var(var) => !matches!(render(var, &*env).text.as_str(), "" | "0"),
-        Condition::Equal(var, to, not) => (render(var, &*env).text == render(to, &*env).text) != *not,
+        Condition::Var(var) => render(var, &*env).known().map(|value| !matches!(value, "" | "0")),
+        Condition::Equal(var, to, not) => {
+            let (value, to) = (render(var, &*env), render(to, &*env));
+            value.known().zip(to.known()).map(|(value, to)| (value == to) != *not)
+        }
         Condition::Match(var, re, not) => {
-            let value = render(var, &*env).text;
-            match re.captures(&value, steps)? {
+            let value = render(var, &*env);
+            let Some(value) = value.known() else { return Ok(None) };
+            match re.captures(value, steps)? {
                 Some(c) => {
                     env.matched(re, &c);
-                    !*not
+                    Some(!*not)
                 }
-                None => { env.clear_captures(); *not }
+                None => { env.clear_captures(); Some(*not) }
             }
         }
-        Condition::File(path, test, not) => env.file(&render(path, &*env).text, *test).unwrap_or_default() != *not,
+        Condition::File(path, test, not) => env.file(&render(path, &*env).text, *test).map(|found| found != *not),
     })
 }
 
@@ -956,5 +951,65 @@ mod tests {
         assert_eq!(value("1.29", "/ab"), (known("/ab"), known("x/aby")));
         let plain = crate::nginx_version::with(Some(crate::nginx_version::NginxVersion::find("1.29").unwrap()), || ran("rewrite ^(.*) /new; set $v $1;", "/a+b", "/a+b").1.set("v"));
         assert_eq!(plain, known("/a+b"));
+    }
+
+    struct Counted {
+        asked: Asked,
+        files: Cell<usize>,
+        values: Cell<usize>,
+    }
+
+    impl Values for Counted {
+        fn value(&self, var: &Var) -> Value {
+            self.values.set(self.values.get() + 1);
+            self.asked.value(var)
+        }
+    }
+
+    impl Env for Counted {
+        fn set_var(&mut self, name: &str, value: Value) { self.asked.set_var(name, value) }
+        fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>) { self.asked.set_captures(captures) }
+        fn clear_captures(&mut self) { self.asked.clear_captures() }
+        fn redirect(&mut self, uri: String, target: String) { self.asked.redirect(uri, target) }
+        fn set_method(&mut self, method: &str) { self.asked.set_method(method) }
+        fn set_internal(&mut self) { self.asked.set_internal() }
+        fn internal(&self) -> bool { self.asked.internal() }
+        fn file(&self, path: &str, op: char) -> Option<bool> {
+            self.files.set(self.files.get() + 1);
+            self.asked.file(path, op)
+        }
+        fn log(&mut self, severity: &str, message: &str) { self.asked.log(severity, message) }
+        fn uri(&self) -> Cow<'_, str> { Env::uri(&self.asked) }
+        fn request_uri(&self) -> Cow<'_, str> { Env::request_uri(&self.asked) }
+        fn args(&self) -> Cow<'_, str> { Env::args(&self.asked) }
+    }
+
+    impl<'l, K: Kind> At<'l, K> for Counted {
+        fn enter(&mut self, level: &'l LevelOf<K>) { self.asked.enter(level) }
+    }
+
+    #[test]
+    fn an_if_asks_once_for_the_file_and_for_each_variable() {
+        for (cond, files, values, said) in [
+            ("$arg_a", 0, 1, Some("if t:3 ($arg_a)")),
+            ("$arg_a = $arg_b", 0, 2, None),
+            ("$arg_a != $arg_b", 0, 2, Some("if t:3 ($arg_a != $arg_b)")),
+            ("$arg_a ~ ^1", 0, 1, Some("if t:3 ($arg_a ~ ^1)")),
+            ("$arg_a !~ ^1", 0, 1, None),
+            ("-f /srv$arg_c", 1, 1, Some("if t:3 (-f /srv$arg_c)")),
+            ("!-e /srv$arg_c", 1, 1, None),
+            ("-x /srv$arg_c", 1, 1, Some("if t:3 unevaluated (-x /srv$arg_c)")),
+            ("$status", 0, 1, Some("if t:3 unevaluated ($status)")),
+            ("$status !~ ^1", 0, 1, Some("if t:3 unevaluated ($status !~ ^1)")),
+        ] {
+            let config = server(&format!("if ({cond}) {{ }}"));
+            let level = &config.servers[0].level;
+            let asked = Asked { target: "/?a=1&b=2&c=/f".into(), files: Some(vec![("/srv/f".into(), false)]), ..asked() };
+            let mut env = Counted { asked, files: Cell::new(0), values: Cell::new(0) };
+            let mut s = Script::new(level, true);
+            assert_eq!(run(&mut env, &level.script, &mut s, &Steps::default()), Stop::No);
+            assert_eq!((env.files.get(), env.values.get()), (files, values), "{cond}");
+            assert_eq!(s.said.unwrap(), said.into_iter().collect::<Vec<_>>(), "{cond}");
+        }
     }
 }
