@@ -240,11 +240,11 @@ fn sticky_learn_is_read_into_plain_parameters_and_its_memory_is_filled_after_the
         let Ok(config) = super::super::build_read(read, &Default::default()) else { panic!("the group is refused") };
         let learn = config.upstreams[0].sticky_learn.clone().unwrap();
         assert_eq!(learn.plain, expected);
-        learn.memory.get().copied()
+        learn.memory.get().cloned()
     };
     let (first, second, analyzed) = (read(None), read(None), read(Some(&mut Vec::new())));
     for r in [&first, &second, &analyzed] { assert_eq!(r.upstreams["u"].sticky_learn.as_ref(), Some(&expected)) }
-    assert!(std::ptr::eq(memory(first).unwrap(), memory(second).unwrap()));
+    assert!(Arc::ptr_eq(&memory(first).unwrap(), &memory(second).unwrap()));
     assert!(memory(analyzed).is_none());
 }
 

@@ -1,4 +1,5 @@
-use std::sync::OnceLock;
+use std::any::Any;
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 struct Counters {
@@ -23,7 +24,24 @@ pub fn zeroed(size: usize) -> Result<*mut libc::c_void, String> {
     Ok(p)
 }
 
-static LOCKS: std::sync::Mutex<Vec<(String, &'static Lock)>> = std::sync::Mutex::new(Vec::new());
+type Held = Vec<Arc<dyn Any + Send + Sync>>;
+
+static HELD: std::sync::Mutex<(Held, Held)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+pub fn hold(zone: Arc<dyn Any + Send + Sync>) {
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.push(zone);
+}
+
+pub fn taken() {
+    let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    held.0 = std::mem::take(&mut held.1);
+}
+
+pub fn refused() {
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1.clear();
+}
+
+static LOCKS: std::sync::Mutex<Vec<(String, bool, &'static Lock)>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Debug, Default)]
 pub struct Lock {
@@ -33,11 +51,31 @@ pub struct Lock {
 
 pub struct Locked<'a>(&'a Lock);
 
+#[derive(Debug)]
+pub struct Owned(&'static Lock);
+
+impl std::ops::Deref for Owned {
+    type Target = Lock;
+    fn deref(&self) -> &Lock { self.0 }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(l) = locks.iter_mut().find(|l| std::ptr::eq(l.2, self.0)) { l.1 = false }
+    }
+}
+
 impl Lock {
-    pub fn shared(name: &str) -> Result<&'static Lock, String> {
+    pub fn shared(name: &str) -> Result<Owned, String> {
+        let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = locks.iter().position(|l| !l.1 && l.0 == name).or_else(|| locks.iter().position(|l| !l.1)) {
+            locks[i] = (name.to_string(), true, locks[i].2);
+            return Ok(Owned(locks[i].2))
+        }
         let lock = shared(Lock::default())?;
-        LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_string(), lock));
-        Ok(lock)
+        locks.push((name.to_string(), true, lock));
+        Ok(Owned(lock))
     }
 
     #[inline]
@@ -81,12 +119,12 @@ fn ended(pid: u32) -> bool {
 
 pub fn release_locks(pid: u32) -> Vec<String> {
     let locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    locks.iter().filter(|(_, lock)| lock.release(pid)).map(|(name, _)| name.clone()).collect()
+    locks.iter().filter(|(_, used, lock)| lock.release(pid) && *used).map(|(name, ..)| name.clone()).collect()
 }
 
 #[cfg(test)]
 pub fn hold_locks(pid: u32) {
-    for (_, lock) in LOCKS.lock().unwrap().iter() { lock.owner.store(pid, Ordering::Relaxed) }
+    for (_, _, lock) in LOCKS.lock().unwrap().iter() { lock.owner.store(pid, Ordering::Relaxed) }
 }
 
 #[derive(Debug)]
@@ -203,8 +241,10 @@ struct State {
 }
 
 pub struct Zone {
-    lock: &'static Lock,
+    lock: Owned,
     base: *mut u8,
+    #[expect(dead_code)]
+    memory: Trial,
     slot: usize,
     slots: usize,
     seed: std::hash::RandomState,
@@ -236,26 +276,30 @@ const REST: u32 = u32::MAX;
 const EVICTED: usize = 5;
 const FORCED: usize = 2;
 
-static ZONES: std::sync::Mutex<Vec<(String, u64, &'static Zone)>> = std::sync::Mutex::new(Vec::new());
+static ZONES: std::sync::Mutex<Vec<(String, u64, usize, Weak<Zone>)>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub fn holding() -> impl Sized {
     ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn zone(name: &str, size: u64) -> Result<&'static Zone, String> {
+pub fn zone(name: &str, size: u64) -> Result<Arc<Zone>, String> {
     zone_of(name, size, SLOT)
 }
 
-pub fn zone_of(name: &str, size: u64, slot: usize) -> Result<&'static Zone, String> {
+pub fn zone_of(name: &str, size: u64, slot: usize) -> Result<Arc<Zone>, String> {
     let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(z) = zones.iter().find(|z| z.0 == name && z.1 == size && z.2.slot == slot) { return Ok(z.2) }
+    if let Some(z) = zones.iter().filter(|z| z.0 == name && z.1 == size && z.2 == slot).find_map(|z| z.3.upgrade()) {
+        hold(z.clone());
+        return Ok(z)
+    }
     let len = size as usize;
     let slots = len.saturating_sub(HEAD + size_of::<State>()) / (slot + 8);
-    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_SHARED, -1, 0) };
-    if p == libc::MAP_FAILED { return Err(format!("mmap(MAP_ANON|MAP_SHARED, {len}) failed ({})", std::io::Error::last_os_error())) }
-    let z: &'static Zone = Box::leak(Box::new(Zone { lock: Lock::shared(name.rsplit(' ').next().unwrap_or(name))?, base: p.cast(), slot, slots, seed: std::hash::RandomState::new() }));
-    zones.push((name.to_string(), size, z));
+    let memory = Trial::new(len)?;
+    let z = Arc::new(Zone { lock: Lock::shared(name.rsplit(' ').next().unwrap_or(name))?, base: memory.start().cast(), memory, slot, slots, seed: std::hash::RandomState::new() });
+    zones.retain(|z| z.3.strong_count() > 0);
+    zones.push((name.to_string(), size, slot, Arc::downgrade(&z)));
+    hold(z.clone());
     Ok(z)
 }
 
@@ -563,7 +607,7 @@ mod tests {
         assert_eq!((words[0], words[2], words[4], words[6]), ("Reading:", "Writing:", "Waiting:", "\n"));
     }
 
-    fn made(name: &str, slots: usize) -> &'static Zone {
+    fn made(name: &str, slots: usize) -> Arc<Zone> {
         let z = zone(name, (HEAD + size_of::<State>() + slots * (SLOT + 8)) as u64).unwrap();
         assert_eq!(z.slots, slots);
         z
@@ -597,17 +641,17 @@ mod tests {
         for i in 0..8u8 { assert!(z.put(&[i], &[i], 9)) }
         assert!((0..8u8).all(|i| z.get(&[i], 9) == Some(vec![i])));
         assert!(z.put(b"new", b"n", 9));
-        check(z);
+        check(&z);
         assert_eq!((z.get(&[0], 9), z.get(&[1], 9), z.get(b"new", 9), z.get(b"new", 10)), (None, Some(vec![1]), Some(b"n".to_vec()), None));
         assert!(z.put(b"wide", &[7; 3 * SLOT], 9));
-        check(z);
+        check(&z);
         assert_eq!([1, 2, 3, 4, 5].map(|i| z.get(&[i], 9).is_some()), [false, false, false, false, true]);
         assert!(z.put(b"end", &[8; 3 * SLOT], 9));
-        check(z);
-        assert_eq!((next(z), z.get(b"wide", 9), z.get(b"end", 9).map(|v| v.len()), z.get(&[5], 9)), (4, None, Some(3 * SLOT), None));
+        check(&z);
+        assert_eq!((next(&z), z.get(b"wide", 9), z.get(b"end", 9).map(|v| v.len()), z.get(&[5], 9)), (4, None, Some(3 * SLOT), None));
         assert!(!z.put(b"big", &[0; 8 * SLOT], 9));
         assert!(z.put(b"all", &[1; 8 * SLOT - 15], 9));
-        check(z);
+        check(&z);
         assert_eq!((z.get(b"all", 9).map(|v| v.len()), z.get(b"end", 9)), (Some(8 * SLOT - 15), None));
     }
 
@@ -615,16 +659,16 @@ mod tests {
     fn an_entry_is_updated_in_place_while_it_is_recent() {
         let z = made("zone place", 64);
         for i in 0..200u32 { assert!(z.put(b"k", &i.to_le_bytes(), 9)) }
-        assert_eq!(next(z), 1);
+        assert_eq!(next(&z), 1);
         assert!(z.put(b"w", &[1; 600], 9) && z.put(b"w", &[2; 10], 9));
-        assert_eq!((next(z), z.get(b"w", 9)), (4, Some(vec![2; 10])));
+        assert_eq!((next(&z), z.get(b"w", 9)), (4, Some(vec![2; 10])));
         assert!(z.put(b"w", &[3; 600], 9));
-        assert_eq!((next(z), z.get(b"w", 9)), (7, Some(vec![3; 600])));
+        assert_eq!((next(&z), z.get(b"w", 9)), (7, Some(vec![3; 600])));
         assert!(z.put(b"k", b"moved", 9));
-        assert_eq!((next(z), z.get(b"k", 9)), (8, Some(b"moved".to_vec())));
+        assert_eq!((next(&z), z.get(b"k", 9)), (8, Some(b"moved".to_vec())));
         for i in 0..1000u32 { assert!(z.put(&i.to_le_bytes(), b"x", 9) && z.put(b"k", b"moved", 9)) }
         assert_eq!(z.get(b"k", 9), Some(b"moved".to_vec()));
-        check(z);
+        check(&z);
     }
 
     #[test]
@@ -635,13 +679,13 @@ mod tests {
         assert!(z.put(b"other", b"", 9));
         for gone in [2, 0, 5] {
             z.locked(|p| { let i = p.find(5, &keys[gone]).unwrap(); p.unlink(i) });
-            check(z);
+            check(&z);
             assert_eq!(z.get(&keys[gone], 9), None);
         }
         assert_eq!([1, 3, 4].map(|i| z.get(&keys[i], 9)), [1, 3, 4].map(|i| Some(keys[i].to_vec())));
     }
 
-    fn limits(name: &str, slot: usize, slots: usize) -> &'static Zone {
+    fn limits(name: &str, slot: usize, slots: usize) -> Arc<Zone> {
         let z = zone_of(name, (HEAD + size_of::<State>() + slots * (slot + 8)) as u64, slot).unwrap();
         assert_eq!(z.slots, slots);
         z
@@ -683,13 +727,13 @@ mod tests {
         for i in 0..200u32 {
             assert!(z.count(&i.to_le_bytes(), true, 1) && !z.count(&i.to_le_bytes(), true, 1));
             assert!(i == 0 || z.count(&(i - 1).to_le_bytes(), false, 0));
-            check_limits(z, false);
+            check_limits(&z, false);
         }
         assert!(!z.count(b"a", true, 2) && z.count(&199u32.to_le_bytes(), false, 0));
         assert!((0..7u8).all(|i| z.count(&[i], true, 1)) && !z.count(b"new", true, 1));
         assert!(z.count(&[3], false, 0) && z.count(&[5], false, 0) && !z.count(&[9; 60], true, 1) && z.count(b"new", true, 1));
         assert!(z.count(&[4], false, 0) && z.count(&[9; 60], true, 1) && !z.count(b"a", true, 2));
-        check_limits(z, false);
+        check_limits(&z, false);
         assert!(z.count(b"a", false, 0) && z.count(b"a", false, 0) && z.count(b"a", false, 0));
         assert_eq!(z.get(b"a", 0), None);
         let none = zone("zone of no slots", 300).unwrap();
@@ -705,7 +749,7 @@ mod tests {
         for i in 8..200u8 {
             z.update::<16>(&[0], |v| { assert_eq!(v, Some([1; 16])); None }, |_| false);
             assert!(set(&[i]));
-            check_limits(z, true);
+            check_limits(&z, true);
             assert!(z.get(&[i - 6], 0).is_some() && z.get(&[i - 7], 0).is_none());
         }
     }
@@ -719,16 +763,16 @@ mod tests {
         for i in 0..32u8 { assert!(set(&[i], false)) }
         for &i in &used { assert!(set(&[i], false)) }
         assert!(!set(&[7; 1000], false) && z.get(&[7; 1000], 0).is_none());
-        check_limits(z, true);
+        check_limits(&z, true);
         assert_eq!(used.iter().map(|&i| held(i)).collect::<Vec<_>>(), (0..32).map(|n| n >= 1).collect::<Vec<_>>());
         assert!(set(b"short", false) && used[1..].iter().all(|&i| held(i)));
         assert!(set(b"other", false) && !held(used[1]) && used[2..].iter().all(|&i| held(i)));
-        check_limits(z, true);
+        check_limits(&z, true);
         assert!(!set(&[7; 1000], true));
-        check_limits(z, true);
+        check_limits(&z, true);
         assert_eq!(used.iter().map(|&i| held(i)).collect::<Vec<_>>(), (0..32).map(|n| n >= 2 + EVICTED).collect::<Vec<_>>());
         assert!(!set(&[7; 32 * REQ_SLOT], false) && !held(used[7]) && used[8..].iter().all(|&i| held(i)));
-        check_limits(z, true);
+        check_limits(&z, true);
     }
 
     #[test]
@@ -736,7 +780,7 @@ mod tests {
         let z = limits("zone long", REQ_SLOT, 32);
         for i in 0..100u8 {
             assert!(z.update::<16>(&[i; 300], |_| Some([1; 16]), |_| false));
-            check_limits(z, true);
+            check_limits(&z, true);
         }
         assert!((92..100u8).all(|i| z.get(&[i; 300], 0).is_some()));
     }
@@ -758,8 +802,8 @@ mod tests {
             assert!(rates.update::<16>(&key, |_| Some([step as u8; 16]), |_| false));
             assert_eq!(rates.get(&key, 0), Some(vec![step as u8; 16]));
             if step % 16 == 0 {
-                check_limits(counts, false);
-                check_limits(rates, true);
+                check_limits(&counts, false);
+                check_limits(&rates, true);
                 assert!(model.iter().all(|(k, n)| counts.get(k, 0) == Some(n.to_le_bytes().to_vec()) && rates.get(k, 0).is_some()));
             }
         }
@@ -788,9 +832,9 @@ mod tests {
                 assert!(z.put(&key, &value, 1));
                 stored += needed(SLOT, &key, &value);
                 model.insert(key, (value, stored));
-                if step % 16 == 0 { check(z) }
+                if step % 16 == 0 { check(&z) }
             }
-            check(z);
+            check(&z);
             assert_eq!(forgotten > 0, slots == 64, "{name}");
         }
     }
@@ -844,6 +888,6 @@ mod tests {
             assert_eq!((unsafe { libc::waitpid(pid, &mut status, 0) }, status), (pid, 0));
         }
         assert_eq!(z.get(b"all", 0), Some(6000u32.to_le_bytes().to_vec()));
-        check_limits(z, false);
+        check_limits(&z, false);
     }
 }

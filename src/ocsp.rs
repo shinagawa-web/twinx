@@ -1,7 +1,6 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use twinx_engine::tls_keys::{responder_addrs, responder_literal};
 use x509_parser::prelude::*;
@@ -26,17 +25,13 @@ struct Entry {
 
 const _: () = assert!(size_of::<Entry>() == twinx_engine::ocsp::ENTRY);
 
-#[derive(Clone, Copy)]
 struct Zone {
-    lock: &'static crate::shm::Lock,
-    stored: &'static AtomicU64,
-    entries: *mut Entry,
+    lock: crate::shm::Owned,
+    memory: crate::shm::Trial,
     n: usize,
 }
 
-unsafe impl Send for Zone {}
-
-static ZONES: Mutex<Vec<(String, u64, Zone)>> = Mutex::new(Vec::new());
+static ZONES: Mutex<Vec<(String, u64, Weak<Zone>)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub fn holding() -> impl Sized {
@@ -45,23 +40,26 @@ pub fn holding() -> impl Sized {
 
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
-    let (lock, stored) = (crate::shm::Lock::shared(name)?, crate::shm::shared(AtomicU64::new(0))?);
-    let entries = crate::shm::zeroed(memory(size) as usize)?.cast::<Entry>();
-    let n = memory(size) as usize / size_of::<Entry>();
-    zones.retain(|z| z.0 != name);
-    zones.push((name.to_string(), size, Zone { lock, stored, entries, n }));
+    let known = zones.iter().filter(|z| z.0 == name && z.1 == size).find_map(|z| z.2.upgrade());
+    let zone = match known {
+        Some(zone) => zone,
+        None => Arc::new(Zone { lock: crate::shm::Lock::shared(name)?, memory: crate::shm::Trial::new(memory(size) as usize)?, n: memory(size) as usize / size_of::<Entry>() }),
+    };
+    zones.retain(|z| z.2.strong_count() > 0 && !z.2.ptr_eq(&Arc::downgrade(&zone)));
+    zones.push((name.to_string(), size, Arc::downgrade(&zone)));
+    crate::shm::hold(zone);
     Ok(())
 }
 
 impl Zone {
-    fn find(name: &str) -> Option<Zone> {
-        ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|z| z.0 == name).map(|z| z.2)
+    fn find(name: &str) -> Option<Arc<Zone>> {
+        ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().rev().filter(|z| z.0 == name).find_map(|z| z.2.upgrade())
     }
 
     fn locked<R>(&self, f: impl FnOnce(&mut [Entry]) -> R) -> R {
         let _locked = self.lock.lock();
-        f(unsafe { std::slice::from_raw_parts_mut(self.entries, self.n) })
+        let entries = self.memory.start().cast::<Entry>();
+        f(unsafe { std::slice::from_raw_parts_mut(entries, self.n) })
     }
 
     fn lookup(&self, key: &[u8], now: i64) -> Option<Status> {
@@ -75,8 +73,8 @@ impl Zone {
 
     fn store(&self, key: &[u8], status: Status, valid: i64, now: i64) {
         if valid < now || key.len() > 128 { return }
-        let stored = self.stored.fetch_add(1, Ordering::Relaxed) + 1;
         self.locked(|entries| {
+            let stored = entries.iter().map(|e| e.stored).max().unwrap_or(0) + 1;
             let same = entries.iter().position(|e| e.len > 0 && &e.key[..e.len] == key);
             let Some(at) = same.or_else(|| entries.iter().position(|e| e.len == 0)).or_else(|| (0..entries.len()).min_by_key(|&i| entries[i].stored)) else { return };
             let mut e = Entry { len: key.len(), key: [0; 128], status: status as u8, valid, stored };
@@ -112,7 +110,7 @@ pub fn check(ocsp: &Ocsp, chain: &[X509Certificate], names: Names, lines: &mut V
 fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate, names: Names, lines: &mut Vec<Line>) -> Option<Status> {
     let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
     let zone = ocsp.cache.as_deref().and_then(Zone::find);
-    if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
+    if let Some(status) = zone.as_ref().and_then(|z| z.lookup(&id, now)) { return Some(status) }
     let (url, addrs) = match ocsp.responder.clone().filter(|u| !u.is_empty()) {
         Some(url) => (url, ocsp.addrs.clone()),
         None => { let url = responder(cert)?; let addrs = located(&url, names, lines)?; (url, addrs) }

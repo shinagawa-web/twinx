@@ -48,7 +48,7 @@ pub fn cookie_header(c: &StickyCookie, value: &str, render: impl Fn(&Template) -
 #[derive(Debug, Clone)]
 pub struct Learn {
     pub plain: LearnPlain,
-    pub memory: OnceLock<&'static crate::shm::Zone>,
+    pub memory: OnceLock<Arc<crate::shm::Zone>>,
 }
 
 impl Learn {
@@ -216,7 +216,7 @@ pub struct Upstream {
     pub balance: Balance,
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
-    pub memory: OnceLock<&'static crate::shm::Zone>,
+    pub memory: OnceLock<Arc<crate::shm::Zone>>,
     addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Arc<Shared>,
@@ -237,15 +237,16 @@ fn same(a: &[Found], b: &[Found]) -> bool {
 }
 
 #[derive(Debug)]
-struct Zone(&'static crate::shm::Lock, *mut State, #[expect(dead_code)] crate::shm::Trial);
+struct Zone(Arc<crate::shm::Owned>, *mut State, #[expect(dead_code)] crate::shm::Trial);
 
-static LOCKS: Mutex<Vec<(String, &'static crate::shm::Lock)>> = Mutex::new(Vec::new());
+static LOCKS: Mutex<Vec<(String, Weak<crate::shm::Owned>)>> = Mutex::new(Vec::new());
 
-fn lock_of(name: &str) -> Result<&'static crate::shm::Lock, String> {
+fn lock_of(name: &str) -> Result<Arc<crate::shm::Owned>, String> {
     let mut locks = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(known) = locks.iter().find(|l| l.0 == name) { return Ok(known.1) }
-    let lock = crate::shm::Lock::shared(name)?;
-    locks.push((name.to_string(), lock));
+    if let Some(known) = locks.iter().filter(|l| l.0 == name).find_map(|l| l.1.upgrade()) { return Ok(known) }
+    let lock = Arc::new(crate::shm::Lock::shared(name)?);
+    locks.retain(|l| l.1.strong_count() > 0);
+    locks.push((name.to_string(), Arc::downgrade(&lock)));
     Ok(lock)
 }
 

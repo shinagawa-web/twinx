@@ -67,7 +67,7 @@ pub struct Group {
     pub balance: Balance,
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
-    pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
+    pub memory: std::sync::OnceLock<Arc<crate::shm::Zone>>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
     state: Shared,
@@ -2471,7 +2471,7 @@ mod tests {
         let named = |port: u16, service: Option<&str>| Resolving { peer: template(1), host: "example.net".into(), port, service: service.map(Into::into) };
         let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap());
         let g = Group::new("u".into(), Vec::new());
-        let _ = g.memory.set(zone);
+        let _ = g.memory.set(zone.clone());
         assert_eq!(g.remembered(&named(80, None)), None);
         g.remember(&named(80, None), &[(a, 1, false), (b, 1, false)]);
         let again = Group::new("u".into(), Vec::new());

@@ -386,8 +386,8 @@ fn an_http_upstream_defined_after_its_use_is_shared_and_keeps_its_zones_on_a_rel
     }
     let (a, b) = (&first.upstreams[0], &second.upstreams[0]);
     assert!(!Arc::ptr_eq(a, b));
-    assert!(std::ptr::eq(*a.memory.get().unwrap(), *b.memory.get().unwrap()));
-    assert!(std::ptr::eq(*a.sticky_learn.as_ref().unwrap().memory.get().unwrap(), *b.sticky_learn.as_ref().unwrap().memory.get().unwrap()));
+    assert!(Arc::ptr_eq(a.memory.get().unwrap(), b.memory.get().unwrap()));
+    assert!(Arc::ptr_eq(a.sticky_learn.as_ref().unwrap().memory.get().unwrap(), b.sticky_learn.as_ref().unwrap().memory.get().unwrap()));
 }
 
 fn plain_loads<T>(text: &str, notes: Option<&mut Vec<crate::config::Note>>, pick: fn(Load) -> Option<T>) -> Vec<T> {
@@ -555,7 +555,7 @@ fn stream_servers_variable_passes_and_loads_share_one_group_and_a_second_build_k
     }
     let (a, b) = (first.stream[0].group.as_ref().unwrap(), second.stream[0].group.as_ref().unwrap());
     assert!(!Arc::ptr_eq(a, b));
-    assert!(std::ptr::eq(*a.memory.get().unwrap(), *b.memory.get().unwrap()));
+    assert!(Arc::ptr_eq(a.memory.get().unwrap(), b.memory.get().unwrap()));
 }
 
 #[test]

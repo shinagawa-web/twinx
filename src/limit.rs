@@ -53,7 +53,7 @@ impl<K> Clone for ConnLimit<K> {
 
 #[derive(Debug)]
 pub struct Held {
-    shm: &'static crate::shm::Zone,
+    shm: Arc<crate::shm::Zone>,
     key: Vec<u8>,
 }
 
@@ -63,7 +63,7 @@ impl Drop for Held {
     }
 }
 
-type Shm = OnceLock<&'static crate::shm::Zone>;
+type Shm = OnceLock<Arc<crate::shm::Zone>>;
 
 #[derive(Debug, Default)]
 pub struct Zones {
@@ -72,7 +72,7 @@ pub struct Zones {
     pub stream_conn: Vec<Arc<ConnZone<Vec<crate::stream_proxy::Piece>>>>,
 }
 
-fn memory(load: &ZoneLoad) -> Result<&'static crate::shm::Zone, String> {
+fn memory(load: &ZoneLoad) -> Result<Arc<crate::shm::Zone>, String> {
     let slot = match load.kind { Kind::Req => crate::shm::REQ_SLOT, Kind::Conn | Kind::StreamConn => crate::shm::CONN_SLOT };
     crate::shm::zone_of(&load.name(), load.size, slot).map_err(|e| format!("{e} in {}", load.at))
 }
@@ -102,7 +102,7 @@ pub fn build_conn_zones<K>(plain: Vec<ConnZonePlain<K>>) -> Vec<Arc<ConnZone<K>>
     plain.into_iter().map(|ConnZonePlain { name, key }| Arc::new(ConnZone { name, key, shm: Shm::new() })).collect()
 }
 
-fn shm(slot: &Shm) -> &'static crate::shm::Zone {
+fn shm(slot: &Shm) -> &Arc<crate::shm::Zone> {
     slot.get().expect("a shared memory zone is used before it is created")
 }
 
@@ -133,7 +133,7 @@ pub fn hold_with<'a, K>(limits: &'a [ConnLimit<K>], key: impl Fn(&K) -> Vec<u8>)
         if key.is_empty() || key.len() > 255 { continue }
         any = true;
         if !shm(&limit.zone.shm).count(&key, true, limit.max) { return Some(Err(&limit.zone.name)) }
-        held.push(Held { shm: shm(&limit.zone.shm), key });
+        held.push(Held { shm: Arc::clone(shm(&limit.zone.shm)), key });
     }
     any.then_some(Ok(held))
 }
