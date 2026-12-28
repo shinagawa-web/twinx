@@ -1,5 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 use crate::nginx_version::{before, since};
+use crate::tls_files::{begin_line, end_line};
 
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
@@ -40,7 +41,7 @@ pub fn no_password(key: &[u8]) -> Option<&'static str> {
 fn legacy_encrypted(key: &[u8]) -> bool {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    lines.find(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).is_some_and(|n| n.ends_with(" PRIVATE KEY"))).is_some() && lines.next() == Some("Proc-Type: 4,ENCRYPTED")
+    lines.find(|l| begin_line(l).is_some_and(|n| n.ends_with(" PRIVATE KEY"))).is_some() && lines.next() == Some("Proc-Type: 4,ENCRYPTED")
 }
 
 pub fn password_lines(bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -147,7 +148,7 @@ fn key_exchange_only(alg: &[u8]) -> bool {
 fn legacy_cipher(key: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    lines.find(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).is_some_and(|n| n.ends_with(" PRIVATE KEY")))?;
+    lines.find(|l| begin_line(l).is_some_and(|n| n.ends_with(" PRIVATE KEY")))?;
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     Some(lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?.0.to_string())
 }
@@ -173,7 +174,7 @@ fn cipher(name: &str) -> Option<Cipher> {
 fn legacy(key: &[u8]) -> Option<(String, Cipher, Vec<u8>, Vec<u8>)> {
     let text = String::from_utf8_lossy(key);
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
-    let name = lines.find_map(|l| l.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
+    let name = lines.find_map(|l| begin_line(l).filter(|n| n.ends_with(" PRIVATE KEY")))?.to_string();
     if lines.next()? != "Proc-Type: 4,ENCRYPTED" { return None }
     let (name_of_cipher, iv) = lines.next()?.strip_prefix("DEK-Info: ")?.split_once(',')?;
     let cipher = cipher(name_of_cipher)?;
@@ -181,7 +182,7 @@ fn legacy(key: &[u8]) -> Option<(String, Cipher, Vec<u8>, Vec<u8>)> {
     let iv = (0..iv.len()).step_by(2).map(|i| iv.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect::<Option<Vec<u8>>>()?;
     if iv.len() != block { return None }
     let end = format!("-----END {name}-----");
-    let body: Vec<u8> = lines.take_while(|l| *l != end).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
+    let body: Vec<u8> = lines.take_while(|l| end_line(l) != Some(&end)).flat_map(|l| l.bytes().filter(|b| !b.is_ascii_whitespace())).collect();
     let body = crate::tls_files::base64(&body)?;
     (!body.is_empty() && body.len() % block == 0).then_some((name, cipher, iv, body))
 }
@@ -274,13 +275,13 @@ fn block(bytes: &[u8], wanted: impl Fn(&str) -> bool) -> Option<(String, Vec<u8>
     let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
     let name = loop {
         let line = lines.next()?;
-        let Some(name) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) else { continue };
+        let Some(name) = begin_line(line) else { continue };
         if wanted(name) { break name.to_string() }
     };
     let end = format!("-----END {name}-----");
     let mut body = Vec::new();
     for line in lines {
-        if line == end { break }
+        if end_line(line) == Some(&end) { break }
         if line.contains(':') { return None }
         body.extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
     }
@@ -1040,10 +1041,14 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
     }
 
     fn loaded(pairs: &[(&str, &str)], passwords: bool) -> Result<(), String> {
+        loaded_at("1.28", pairs, passwords)
+    }
+
+    fn loaded_at(minor: &str, pairs: &[(&str, &str)], passwords: bool) -> Result<(), String> {
         use crate::tls_files::{Kind, Load};
         let files = Given(vec![("/c/rsa.crt", RSA_2048), ("/c/rsa.key", RSA_2048_KEY), ("/c/ec.crt", EC_CERT), ("/c/ec.key", EC_KEY), ("/c/other.key", RSA_2048_OTHER), ("/c/enc.key", "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMAA=\n-----END ENCRYPTED PRIVATE KEY-----\n")]);
         let files_given = pairs.iter().flat_map(|(c, k)| [(Kind::Certificate, c.into(), "t.conf:3".to_string()), (Kind::Key, k.into(), "t.conf:4".to_string())]).collect();
-        at_nginx("1.28", || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()), stapling: None }.check(&files, &crate::conf::tests::Literals, &mut Vec::new()).map(|_| ()))
+        at_nginx(minor, || Load { prefix: "/p".into(), module: "", files: files_given, passwords: passwords.then(|| "/c/passwords".into()), stapling: None }.check(&files, &crate::conf::tests::Literals, &mut Vec::new()).map(|_| ()))
     }
 
     #[test]
@@ -1058,6 +1063,69 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         assert_eq!(loaded(&[(&cert, &key)], false), Ok(()));
         assert_eq!(loaded(&[(&cert, &other)], false), Err("SSL_CTX_use_PrivateKey(\"data:\") failed (SSL: error:05800074:x509 certificate routines::key values mismatch)".into()));
         assert_eq!(loaded(&[(&cert, "data:broken")], false).unwrap_err().split(" failed").next(), Some("cannot load certificate key \"data:\": PEM_read_bio_PrivateKey()"));
+    }
+
+    fn spaced(pem: &str) -> Vec<String> {
+        let end = pem.rfind("-----END ").unwrap();
+        let (head, tail) = pem.split_at(end);
+        [" ", "\t", " \t \r"].iter().flat_map(|space| {
+            let ends = format!("-----{space}\n");
+            [head.replacen("-----\n", &ends, 1) + tail, head.to_string() + &tail.replace("-----\n", &ends), pem.replace("-----\n", &ends)]
+        }).collect()
+    }
+
+    #[test]
+    fn a_space_after_a_begin_or_end_line_is_taken_in_certificates_and_plain_keys() {
+        let mismatch = |minor| loaded_at(minor, &[(&format!("data:{RSA_2048}"), &format!("data:{RSA_2048_OTHER}"))], false);
+        for minor in ["1.24", "1.25", "1.30"] {
+            for cert in spaced(RSA_2048) {
+                assert_eq!(loaded_at(minor, &[(&format!("data:{cert}"), "/c/rsa.key")], false), Ok(()), "{minor} {cert:?}");
+                assert_eq!(loaded_at(minor, &[(&format!("data:{cert}"), &format!("data:{RSA_2048_OTHER}"))], false), mismatch(minor), "{minor} {cert:?}");
+            }
+            for key in spaced(RSA_2048_KEY) {
+                assert_eq!(loaded_at(minor, &[("/c/rsa.crt", &format!("data:{key}"))], false), Ok(()), "{minor} {key:?}");
+            }
+            for key in spaced(RSA_2048_OTHER) {
+                assert_eq!(loaded_at(minor, &[(&format!("data:{RSA_2048}"), &format!("data:{key}"))], false), mismatch(minor), "{minor} {key:?}");
+            }
+        }
+        assert!(mismatch("1.30").unwrap_err().contains("key values mismatch"));
+    }
+
+    #[test]
+    fn a_space_elsewhere_in_a_begin_line_is_refused() {
+        for minor in ["1.24", "1.25", "1.30"] {
+            for (from, to) in [("-----BEGIN", " -----BEGIN"), ("-----\n", " -----\n"), ("-----\n", "----- x\n"), ("-----\n", "---- -\n")] {
+                let (cert, key) = (RSA_2048.replacen(from, to, 1), RSA_2048_KEY.replacen(from, to, 1));
+                assert!(loaded_at(minor, &[(&format!("data:{cert}"), "/c/rsa.key")], false).is_err(), "{minor} {to:?}");
+                assert!(loaded_at(minor, &[("/c/rsa.crt", &format!("data:{key}"))], false).is_err(), "{minor} {to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_space_after_a_begin_or_end_line_is_taken_in_encrypted_keys() {
+        for minor in ["1.24", "1.25", "1.30"] {
+            for secret in [PKCS8_SECRET, LEGACY_SECRET] {
+                let read = |key: &str, password: &str| at_nginx(minor, || decrypted(key.as_bytes(), &password_lines(password.as_bytes())));
+                let plain = read(secret, "secret\n");
+                assert!(matches!(plain, Ok(Some(_))));
+                for key in spaced(secret) {
+                    assert_eq!(read(&key, "secret\n"), plain, "{minor} {key:?}");
+                    assert_eq!(read(&key, "wrong\n"), read(secret, "wrong\n"), "{minor} {key:?}");
+                    assert_eq!(at_nginx(minor, || no_password(key.as_bytes())), at_nginx(minor, || no_password(secret.as_bytes())), "{minor} {key:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_a_certificate_or_key_is_taken_from_nginx_1_25() {
+        let (cert, key) = (format!("data:\u{feff}{RSA_2048}"), format!("data:\u{feff}{RSA_2048_KEY}"));
+        for (minor, taken) in [("1.24", false), ("1.25", true), ("1.30", true)] {
+            assert_eq!(loaded_at(minor, &[(&cert, "/c/rsa.key")], false).is_ok(), taken, "{minor}");
+            assert_eq!(loaded_at(minor, &[("/c/rsa.crt", &key)], false).is_ok(), taken, "{minor}");
+        }
     }
 
     #[test]
