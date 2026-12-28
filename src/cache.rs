@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 pub use twinx_engine::cache::*;
@@ -228,7 +228,7 @@ pub struct Zone {
     pub tag: &'static str,
     entries: Mutex<Recent>,
     shared: OnceLock<(String, u64)>,
-    keys: OnceLock<Keys>,
+    keys: OnceLock<Arc<Keys>>,
     bsize: OnceLock<u64>,
 }
 
@@ -266,9 +266,11 @@ struct Head {
 
 const _: () = assert!(size_of::<Head>() == HEAD && size_of::<Slot>() == SLOT);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Keys {
-    lock: &'static crate::shm::Lock,
+    lock: crate::shm::Owned,
+    #[expect(dead_code)]
+    memory: crate::shm::Trial,
     head: *mut Head,
     slots: *mut Slot,
     n: usize,
@@ -278,7 +280,7 @@ struct Keys {
 unsafe impl Send for Keys {}
 unsafe impl Sync for Keys {}
 
-static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
+static TABLES: Mutex<Vec<(String, Weak<Keys>)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub fn holding() -> impl Sized {
@@ -328,29 +330,35 @@ pub fn digest(key: &str) -> [u8; 16] {
 }
 
 impl Keys {
-    fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Keys, String> {
+    fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Arc<Keys>, String> {
         let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        if let Some(t) = tables.iter().find(|t| t.0 == id) { return Ok(t.1) }
-        let keys = Keys::new(name, size)?;
-        tables.push((id, keys));
+        if let Some(keys) = tables.iter().filter(|t| t.0 == id).find_map(|t| t.1.upgrade()) {
+            crate::shm::hold(keys.clone());
+            return Ok(keys)
+        }
+        let keys = Arc::new(Keys::new(name, size)?);
+        tables.retain(|t| t.1.strong_count() > 0);
+        tables.push((id, Arc::downgrade(&keys)));
+        crate::shm::hold(keys.clone());
         Ok(keys)
     }
 
     fn new(name: &str, size: u64) -> Result<Keys, String> {
         let page = crate::conf::page_size();
         let (capacity, n) = (capacity(size, page), slots(size, page));
-        let memory = crate::shm::zeroed(memory(size, page) as usize)?;
+        let map = crate::shm::Trial::new(memory(size, page) as usize)?;
+        let memory = map.start();
         let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
-        Ok(Keys { lock: crate::shm::Lock::shared(name)?, head: memory.cast(), slots, n, capacity })
+        Ok(Keys { lock: crate::shm::Lock::shared(name)?, memory: map, head: memory.cast(), slots, n, capacity })
     }
 
-    fn locked<R>(self, f: impl FnOnce(&mut Table) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(&mut Table) -> R) -> R {
         let _locked = self.lock.lock();
         let mut table = unsafe { Table { head: &mut *self.head, slots: std::slice::from_raw_parts_mut(self.slots, self.n), capacity: self.capacity } };
         f(&mut table)
     }
 
-    fn existing(self, key: &str, f: impl FnOnce(&mut Slot)) {
+    fn existing(&self, key: &str, f: impl FnOnce(&mut Slot)) {
         let md5 = digest(key);
         self.locked(|t| if let Some(i) = t.find(&md5) { f(&mut t.slots[i]) });
     }
@@ -412,7 +420,7 @@ impl Table<'_> {
 }
 
 #[derive(Debug)]
-pub struct Held(Keys, String, i64);
+pub struct Held(Arc<Keys>, String, i64);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -434,14 +442,14 @@ impl Refresh<'_> {
     }
 
     pub fn keep(mut self) -> Refreshed {
-        let kept = Refreshed(self.0.keys(), std::mem::take(&mut self.1));
+        let kept = Refreshed(self.0.keys().clone(), std::mem::take(&mut self.1));
         self.hand_over();
         kept
     }
 }
 
 #[derive(Debug)]
-pub struct Refreshed(Keys, String);
+pub struct Refreshed(Arc<Keys>, String);
 
 impl Drop for Refreshed {
     fn drop(&mut self) {
@@ -482,8 +490,8 @@ impl Zone {
         (self.levels != old.levels).then(|| format!("cache \"{name}\" had previously different levels"))
     }
 
-    fn keys(&self) -> Keys {
-        *self.keys.get().expect("a cache zone is used before it is shared")
+    fn keys(&self) -> &Arc<Keys> {
+        self.keys.get().expect("a cache zone is used before it is shared")
     }
 
     fn block_size(&self) -> Option<u64> {
@@ -850,7 +858,7 @@ impl Zone {
                 if took { (s.held, s.since) = (true, now) }
                 (took, s.since)
             });
-            if took { return Some(Held(self.keys(), key.to_string(), since)) }
+            if took { return Some(Held(self.keys().clone(), key.to_string(), since)) }
             if Instant::now() >= deadline { return None }
             let aged = Duration::from_millis(u64::try_from(since.saturating_add(age) - now).unwrap_or(0));
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
@@ -1041,7 +1049,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), shared: OnceLock::new(), keys: OnceLock::from(Keys::new("test", 1 << 20).unwrap()), bsize: OnceLock::new() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), shared: OnceLock::new(), keys: OnceLock::from(Arc::new(Keys::new("test", 1 << 20).unwrap())), bsize: OnceLock::new() }
         }
     }
 

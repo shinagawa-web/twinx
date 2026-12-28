@@ -237,7 +237,8 @@ fn guarded<T>(doing: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, S
 }
 
 fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
-    guarded("loading the configuration", || load_unguarded(a))
+    shm::refused();
+    guarded("loading the configuration", || load_unguarded(a)).inspect_err(|_| shm::refused())
 }
 
 fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
@@ -393,6 +394,7 @@ fn loader_start(config: &conf::Config) -> Option<Instant> {
 
 fn run(a: &Args) -> Result<(), String> {
     let mut config = Arc::new(load(a)?);
+    shm::taken();
     shm::share_counters()?;
     let mut notices = Vec::new();
     let inherited = upgrade::inherit(&config, &mut notices);
@@ -503,7 +505,10 @@ fn run(a: &Args) -> Result<(), String> {
             same_zones((&config.caches, &config.limit_zones), &c)?;
             let open = bind(&c, &listeners, false).map_err(|e| emerg(&e, Some(&a.log())))?;
             Ok((c, open))
-        }) else { continue };
+        }) else {
+            shm::refused();
+            continue
+        };
         up.pid.clone_from(&new.pid);
         open_files(&new, false);
         log(&new.notice_logs, "notice", EVENT_METHOD);
@@ -515,12 +520,14 @@ fn run(a: &Args) -> Result<(), String> {
             if let Some(kept) = before.config.take() {
                 go_back(&listeners, &mut before);
                 (config, listeners) = (kept, before.listeners);
+                shm::refused();
                 group_quic(&config);
             }
             continue
         }
         delete_unix_sockets(&config, before.listeners.iter().map(|l| l.1).chain(before.udp.iter().map(|s| s.1)), &listeners);
         drop(before);
+        shm::taken();
         up.lost.clear();
         let replaced = std::mem::replace(&mut workers, started);
         (managing, loading) = (manager_start(&config), loader_start(&config));
@@ -633,7 +640,11 @@ fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &
     let mut gate = [-1; 2];
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     let child = unsafe { libc::fork() };
-    if child == 0 { wait_for_master(gate); drop(std::mem::take(before)) }
+    if child == 0 {
+        wait_for_master(gate);
+        if before.config.is_some() { shm::taken() }
+        drop(std::mem::take(before))
+    }
     let w = forked(child, config, listeners, set, n);
     if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
@@ -824,9 +835,13 @@ fn reconfigure(a: &Args, config: &conf::Config, (pid, zones): (&mut PathBuf, &mu
     log(&config.notice_logs, "notice", "reconfiguring");
     let new = match load(a).and_then(|new| move_pid(config, pid, &new.pid).map(|()| new)) {
         Ok(new) => new,
-        Err(e) => return log(&config.emerg_logs, "emerg", &e),
+        Err(e) => {
+            shm::refused();
+            return log(&config.emerg_logs, "emerg", &e)
+        }
     };
-    if same_zones((&zones.0, &zones.1), &new).is_err() { return }
+    if same_zones((&zones.0, &zones.1), &new).is_err() { return shm::refused() }
+    shm::taken();
     pid.clone_from(&new.pid);
     *zones = (new.caches.clone(), new.limit_zones.clone());
     open_files(&new, false);

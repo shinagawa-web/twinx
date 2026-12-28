@@ -598,7 +598,7 @@ type MainLogs = Arc<std::sync::OnceLock<Vec<(Arc<crate::log::Log>, usize)>>>;
 
 pub use crate::conf::{BUILTIN, Stapling};
 
-pub type SessionZone = Arc<std::sync::OnceLock<&'static crate::shm::Zone>>;
+pub type SessionZone = Arc<std::sync::OnceLock<Arc<crate::shm::Zone>>>;
 
 #[derive(Debug, Clone)]
 pub struct Sessions {
@@ -2896,7 +2896,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn shared_ticket_keys_rotate_after_the_timeout() {
         let zone = crate::shm::zone("rotate", 32768).unwrap();
-        let slot: SessionZone = Arc::new(std::sync::OnceLock::from(zone));
+        let slot: SessionZone = Arc::new(std::sync::OnceLock::from(zone.clone()));
         let keys = Rotated::new(Some((slot.clone(), 10)), Vec::new()).unwrap();
         let first = keys.encrypt(b"a").unwrap();
         assert_eq!(&keys.encrypt(b"b").unwrap()[..16], &first[..16]);
