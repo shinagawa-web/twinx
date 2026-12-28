@@ -32,8 +32,7 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    proxy_cache_path   %%TESTDIR%%/c  keys_zone=c:1m levels=1:2
-                       loader_files=1 loader_sleep=10ms loader_threshold=10ms;
+    proxy_cache_path   %%TESTDIR%%/c  keys_zone=c:1m levels=1:2;
 
     proxy_cache_key    $uri;
     proxy_cache_valid  200 1h;

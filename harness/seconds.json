@@ -1428,9 +1428,6 @@
     "twinx_cache_key_missing.t": {
       "seconds": 2.0
     },
-    "twinx_cache_loader.t": {
-      "seconds": 1.9
-    },
     "twinx_cache_lock_owner.t": {
       "seconds": 6.0
     },
@@ -1445,6 +1442,9 @@
     },
     "twinx_cache_renew_in_place.t": {
       "seconds": 4.1
+    },
+    "twinx_cache_restart.t": {
+      "seconds": 1.9
     },
     "twinx_cache_shared.t": {
       "seconds": 4.0
