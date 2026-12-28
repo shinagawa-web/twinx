@@ -83,7 +83,7 @@ ok($elapsed >= 2.4, 'held: waits 500ms between tries');
 unlink "$d/retry.log";
 $holder = hold();
 $pid = server($d);
-sleep(1);
+logged($pid, "$d/retry.log", qr/try again to bind\(\)/, 10);
 undef $holder;
 my $up = answers($pid, 10);
 kill 'TERM', $pid;
@@ -151,6 +151,17 @@ sub finish {
 	kill 'KILL', $p;
 	waitpid($p, 0);
 	return undef;
+}
+
+sub logged {
+	my ($p, $file, $re, $limit) = @_;
+	my $until = time() + $limit;
+	while (time() < $until) {
+		return 1 if slurp($file) =~ $re;
+		return 0 if waitpid($p, WNOHANG) == $p;
+		sleep(0.05);
+	}
+	return 0;
 }
 
 sub answers {
