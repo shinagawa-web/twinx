@@ -98,7 +98,7 @@ start($t, <<'END' . $backends);
 END
 
 @n = map { connection('/') } 1 .. 2;
-ok($n[0], 'ip_hash after keepalive');
+is(substr($n[1] || '', 0, 4), substr($n[0] || 'none', 0, 4), 'ip_hash after keepalive, same server');
 
 start($t, <<'END' . $backends);
 
