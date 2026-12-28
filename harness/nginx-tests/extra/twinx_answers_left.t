@@ -214,7 +214,7 @@ like($r, qr/^Content-Length: 100\x0d?$/m, 'fifty ranges, length');
 
 like(range('0-9,20-29'), qr/ 206 /, 'two ranges');
 
-unlike(http_get('/gunzip/empty') || '', qr/ 200 /, 'empty body, gunzip');
+is(http_get('/gunzip/empty'), '', 'empty body, gunzip');
 like(http_get('/gunzip/ok'), qr/ 200 .*SEE-THIS/s, 'plain body, gunzip');
 
 like(get('good', 8443), qr/verify:SUCCESS:/, 'certificate');
