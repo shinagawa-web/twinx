@@ -1361,7 +1361,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let mirrors = std::mem::take(&mut *r.shared.mirrors.borrow_mut());
         for m in mirrors { let _ = m.await; }
         if let Some((file, rest)) = r.shared.finished.take() { (r.body_file, buf) = (file, rest); }
-        let unread = r.shared.unread.borrow_mut().take();
+        let unread = still_unread(&r, &mut stream);
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
         let reset = r.shared.reset_timedout.get() && idle.is_none() && r.shared.timedout.get() && stream.tcp().is_some();
@@ -1566,6 +1566,12 @@ async fn discard(u: &mut Unread, stream: &mut Stream, max: u64, (timeout, time):
         u.rest = buf[used as usize..].to_vec();
     }
     true
+}
+
+fn still_unread(r: &Request, stream: &mut Stream) -> Option<Unread> {
+    let mut unread = r.shared.unread.borrow_mut().take();
+    if let Some(rest) = stream.unshare() && let Some(u) = &mut unread { (u.left, u.cut, u.rest) = (0, false, rest); }
+    unread
 }
 
 pub(crate) async fn close(stream: &mut Stream, lingers: Option<(Duration, Duration)>) {
@@ -7731,7 +7737,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
                 let (sent, answered) = send_until_headed(s, (req, file), send, headed, unread.is_none() && file.is_none()).await?;
                 let cut = match unread {
                     Some(u) if answered => { u.cut |= u.left > 0 || u.chunked.is_some(); true }
-                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), watch).await?,
+                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), ended, conn.slot.as_ref(), (watch, level.grpc)).await?,
                     None => answered,
                 };
                 Ok((sent, cut))
@@ -8236,9 +8242,9 @@ async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, 
     pass_body_while(u, client, max, to, ended, None, async |_: &C| std::future::pending().await).await
 }
 
-async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
-    if let Some(parts) = client.take_parts() {
-        return pass_beside(u, (parts, client), max, (s, send), ended, slot, watch).await
+async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, (watch, both): (bool, bool)) -> Result<bool, NoAnswer> {
+    if let Some(body) = if both { client.share() } else { client.take_parts().map(crate::stream::Body::Parts) } {
+        return pass_beside(u, (body, client), max, (s, send), ended, slot, watch).await
     }
     pass_body_while(u, client, max, (s, send), ended, slot, async |c: &Stream| {
         let stuck = slot.map(|slot| slot.lock().unwrap().stuck.clone()).unwrap_or_default();
@@ -8247,12 +8253,12 @@ async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, max: u64, (s, se
     Ok(u.cut)
 }
 
-async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Parts, &mut Stream), max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
+async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Body, &mut Stream), max: u64, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
     let (Some(slot), Some((mut to, asking))) = (slot.cloned(), s.split_off()) else { return Err(NoAnswer::Other(String::new())) };
     let (headed, failing) = (slot.lock().unwrap().headed.clone(), slot.clone());
-    let mut own = std::mem::replace(u, Unread { left: 0, chunked: None, rest: Vec::new(), cut: true, wait: None, expired: None });
+    let mut own = std::mem::replace(u, Unread { left: u64::from(matches!(client, Stream::Shared(..))), chunked: None, rest: Vec::new(), cut: true, wait: None, expired: None });
     let mut pump = Box::pin(async move {
-        let sent = pass_body_while(&mut own, &mut parts, max, (&mut to, send), ended, Some(&slot), async |_: &crate::stream::Parts| std::future::pending().await).await;
+        let sent = pass_body_while(&mut own, &mut parts, max, (&mut to, send), ended, Some(&slot), async |_: &crate::stream::Body| std::future::pending().await).await;
         (sent, own, parts, to, asking)
     });
     let done = tokio::select! {
@@ -8263,13 +8269,16 @@ async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Parts,
     };
     if let Some((sent, own, parts, to, asking)) = done {
         *u = own;
-        client.put_parts(parts);
+        client.take_back(parts);
         s.pumped(crate::clock::spawn_local(async move { let _held = (to, asking); std::future::pending().await }));
         return sent.map(|_| u.cut)
     }
     s.pumped(crate::clock::spawn_local(async move {
-        let (sent, _own, _parts, mut to, asking) = pump.await;
-        let Err(e) = sent else { return std::future::pending().await };
+        let (sent, own, parts, mut to, asking) = pump.await;
+        let Err(e) = sent else {
+            if !own.cut { parts.passed(own.rest); }
+            return std::future::pending().await
+        };
         let why = match e {
             NoAnswer::TimedOut(_) => TIMED_OUT,
             NoAnswer::Client(408) => "client timed out",
