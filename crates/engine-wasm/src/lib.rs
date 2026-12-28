@@ -81,7 +81,7 @@ export interface HttpRequest {
   method: string;
   path: string;
   headers?: Record<string, string | null> | null;
-  version?: "HTTP/1.0" | "HTTP/1.1";
+  version?: "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0" | "HTTP/3" | "HTTP/3.0";
   host_header?: boolean;
   authority?: string;
   files?: string[] | null;
@@ -1556,6 +1556,20 @@ mod tests {
         }
         let written = include_str!("lib.rs").split_once("interface ExplainLocation extends Place {\n  reason: ").unwrap().1.split_once(';').unwrap().0;
         assert_eq!(written, reasons.map(|(_, r)| format!("\"{r}\"")).join(" | "));
+    }
+
+    #[test]
+    fn the_type_of_a_request_has_every_version_that_explain_takes() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nhttp2 on;\n}\nserver {\nlisten 80 quic;\n}\n}\n"));
+        let versions = (0..=4).flat_map(|major| std::iter::once(format!("HTTP/{major}")).chain((0..=9).map(move |minor| format!("HTTP/{major}.{minor}"))));
+        let taken: Vec<String> = versions.filter(|version| {
+            let said = at_nginx(Some("1.31"), explain_failed, || explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/","version":"{version}"}}"#)));
+            let refused = said.contains(&quote(&format!("invalid version \"{version}\" in the request")));
+            assert!(refused || said.starts_with(r#"{"error":null,"#), "{version}: {said}");
+            !refused
+        }).map(|version| format!("\"{version}\"")).collect();
+        let written = include_str!("lib.rs").split_once("interface HttpRequest {\n").unwrap().1.split_once("\n  version?: ").unwrap().1.split_once(';').unwrap().0;
+        assert_eq!(written, taken.join(" | "));
     }
 
     #[test]
