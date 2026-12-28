@@ -116,7 +116,8 @@ is($h->{'connection'}, 'close, TE', 'set connection variable');
 
 is(get('/', 'Proxy-Connection: foo')->{'proxy-connection'}, 'foo',
 	'proxy-connection of client');
-is(get('/', 'TE: trailers')->{'te'}, undef, 'te of client');
+$h = get('/', 'TE: trailers');
+is_deeply([ @$h{'te', 'end'} ], [ undef, 1 ], 'te of client');
 
 is(get('/transfer')->{'transfer-encoding'}, 'chunked',
 	'set transfer-encoding');
