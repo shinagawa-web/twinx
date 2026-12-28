@@ -83,7 +83,19 @@ print $f $moov;
 close $f or die "Can't write v.mp4: $!";
 my $mtime = (stat($path))[9];
 
-$t->try_run('no mp4')->plan(61);
+my $cmov = atom('cmov', atom('dcom', 'zlib'),
+	atom('cmvd', pack('N', 1000), "\0" x 100));
+my $alone = $ftyp . atom('moov', $cmov) . atom('mdat', 'x' x 1000);
+$t->write_file('cmov_alone.mp4', $alone);
+open $f, '>', $t->testdir() . '/cmov_last.mp4'
+	or die "Can't create cmov_last.mp4: $!";
+binmode $f;
+print $f $ftyp, pack('N', 8 + $samples * $mb), 'mdat';
+seek($f, $first + $samples * $mb, 0);
+print $f moov($cmov);
+close $f or die "Can't write cmov_last.mp4: $!";
+
+$t->try_run('no mp4')->plan(66);
 
 for my $dir ('off', 'on') {
 	for (['start=298', 298, 2], ['end=2', 0, 2], ['start=3&end=5', 3, 2]) {
@@ -149,6 +161,16 @@ my @large = grep { /moov atom is too large/ }
 like(join("\n", @large), qr/^[^\n]* \[error\] [^\n]*"\Q$path\E" mp4 moov atom is too large:2229, you may want to increase mp4_max_buffer_size, client: [^\n]* "GET \/below\/[^\n]*$/,
 	'only the refused moov logged as too large');
 
+is(http_content(request('GET', '/off/cmov_alone.mp4')), $alone,
+	'compressed moov without arguments, whole file');
+for my $name ('cmov_alone.mp4', 'cmov_last.mp4') {
+	my $uri = "/off/$name?start=298";
+	like(request('GET', $uri), qr/^HTTP\/1.1 500 /, "$uri refused");
+	my $file = $t->testdir() . "/$name";
+	like($t->read_file('error.log'), qr/ \[error\] [^\n]*: \*\d+ "\Q$file\E" mp4 compressed moov atom \(cmov\) is not supported, client: [^\n]* "GET \Q$uri\E HTTP/,
+		"$uri logged");
+}
+
 sub request {
 	my ($method, $uri, @fields) = @_;
 	return http(join("\n", "$method $uri HTTP/1.0", 'Host: localhost',
@@ -184,6 +206,7 @@ sub atom {
 }
 
 sub moov {
+	my (@tail) = @_;
 	my $time = $samples * 1000;
 	my $stbl = atom('stbl',
 		atom('stsd', pack('N4', 0, 1, 8, 0)),
@@ -197,5 +220,5 @@ sub moov {
 		atom('minf', atom('vmhd', "\0" x 12), $stbl));
 	my $tkhd = atom('tkhd', pack('N21', (0) x 5, $time, (0) x 15));
 	my $mvhd = atom('mvhd', pack('N25', 0, 0, 0, 1000, $time, (0) x 20));
-	return atom('moov', $mvhd, atom('trak', $tkhd, $mdia));
+	return atom('moov', $mvhd, atom('trak', $tkhd, $mdia), @tail);
 }
