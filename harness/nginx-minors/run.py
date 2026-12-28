@@ -847,6 +847,11 @@ def connect_label(name, i, c):
     return f"{name} connect {i + 1} ({c['scheme']} {c['address']}:{c['port']}{secured})"
 
 
+def check(binary, host, minor, paths):
+    out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases", *map(str, paths)], check=True, capture_output=True, text=True).stdout
+    return {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
+
+
 def main():
     args = sys.argv[1:]
     strict = "--strict" in args
@@ -854,6 +859,7 @@ def main():
     binary = args[0]
     only = set(args[1:])
     versions = [line.split() for line in subprocess.run([binary, "versions"], check=True, capture_output=True, text=True).stdout.splitlines()]
+    others = [v[0] for v in versions if only and v[0] not in only]
     if only:
         versions = [v for v in versions if v[0] in only]
     cases = {path.stem: load(path) for path in sorted(CASES.glob("*.toml"))}
@@ -911,6 +917,7 @@ def main():
     failures = []
     beyond = []
     start_diffs = {}
+    skipped = collections.Counter()
     started = time.monotonic()
     subprocess.run(["docker", "network", "rm", NETWORK], capture_output=True)
     subprocess.run(["docker", "network", "create", "--subnet", SUBNET, "--gateway", CLIENT, NETWORK], check=True, capture_output=True)
@@ -966,8 +973,7 @@ def main():
             for name, data in cases.items():
                 if "load_module" in data["conf"]:
                     (work / f"{name}.json").write_text(json.dumps({**modules, **case_files(name, data, certs)}))
-            out = subprocess.run([binary, "check", f"--host={host}", minor, "/cases"] + [str(work / f"{n}.json") for n in cases], check=True, capture_output=True, text=True).stdout
-            twinx = {pathlib.Path(line.split("\t", 1)[0]).stem: json.loads(line.split("\t", 1)[1]) for line in out.splitlines()}
+            twinx = check(binary, host, minor, [work / f"{n}.json" for n in cases])
             start_diffs[minor] = []
             for name, lines in starts.items():
                 nginx_only, twinx_only = start_diff(lines, twinx[name], name)
@@ -1009,6 +1015,7 @@ def main():
                     continue
                 if not nginx_ok and not twinx_ok and not why:
                     print(f"skipped  {minor}  {name} {'requests' if requests else 'connects'}  nginx and twinx both refuse")
+                    skipped[name] += 1
                     continue
                 if not nginx_ok:
                     failures.append(f"{name} at {minor} ({image}): nginx -t refuses, {'requests' if requests else 'connects'} not sent")
@@ -1041,6 +1048,13 @@ def main():
                 wait_port(ip, False, port)
         finally:
             subprocess.run(["docker", "rm", "-f", cid, *helpers, *(c for c, _ in named.values())], capture_output=True)
+    never = [name for name in cases if name in skipped and skipped[name] == len(versions)]
+    for minor in others:
+        if never:
+            answers = check(binary, host, minor, [work / f"{n}.json" for n in never])
+            never = [name for name in never if answers[name]["refused"]]
+    for name in never:
+        failures.append(f"{name}: {'requests' if cases[name].get('request') else 'connects'} sent at no minor, the configuration is refused at every one")
     if beyond:
         print("\nDifferences beyond accept, refuse and the first message" + ("" if strict else " (reported, not failing; --strict fails on them)"))
         for kind in ("line", "message", "warnings"):
