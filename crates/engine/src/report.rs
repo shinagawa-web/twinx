@@ -244,7 +244,7 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
     let parsed = match parsed {
         Ok(p) => p,
         Err(e) => {
-            let (read, _) = crate::config::read_up_to_error(text, file, dir, files);
+            let (read, _) = crate::config::read_up_to_error_by_first_word(text, file, dir, files);
             let mut warnings = Vec::new();
             let e = wrapping(&read.directives).map_or_else(|| crate::check::refusal_noting(&after_globals(read.directives.clone()), Context::Main, Some((host, dir)), &mut warnings), |_| None).unwrap_or(e);
             let main = after_globals(read.directives);
@@ -468,6 +468,37 @@ pub(crate) mod tests {
             let report = checked(&format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\n{line}\n}}\n}}\n"), Vec::new());
             assert_eq!((report.refused, report.error), (true, Some(said(&format!("unknown directive \"{name}\""), "/c/t.conf", 5))), "{line}");
             assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:5: unknown directive \"{name}\", perhaps from a third-party module")], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_directive_over_several_lines_is_at_its_first_word_with_and_without_a_later_syntax_error() {
+        let error = |text: &str, files| checked(text, files).error.unwrap().to_string();
+        let errors = ["", "}\n", "root \"/a;\n", "root /a\n", "http {\n"];
+        for (wrong, message) in [
+            ("nosuch\n1\n;\n", "unknown directive \"nosuch\""),
+            ("nosuch\n1\n{ }\n", "unknown directive \"nosuch\""),
+            ("proxy_pass\nhttp://127.0.0.1:1\n;\n", "\"proxy_pass\" directive is not allowed here"),
+            ("sendfile\non\noff;\n", "invalid number of arguments in \"sendfile\" directive"),
+            ("sendfile\nmaybe\n;\n", "invalid value \"maybe\" in \"sendfile\" directive, it must be \"on\" or \"off\""),
+            ("access_log\n/a.log\nnosuch;\n", "unknown log format \"nosuch\""),
+        ] {
+            for later in errors {
+                let inside = format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\n{wrong}}}\n}}\n{later}");
+                assert_eq!(error(&inside, Vec::new()), format!("{message} in /c/t.conf:5"), "{inside}");
+                let text: &'static str = format!("\n{wrong}").leak();
+                let including = format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\ninclude a.conf;\n}}\n}}\n{later}");
+                let line = if message.starts_with("invalid number") { 4 } else { 2 };
+                assert_eq!(error(&including, vec![("/c/a.conf", text)]), format!("{message} in /c/a.conf:{line}"), "{wrong} {including}");
+            }
+            for open in ["", "root \"/a;\n", "root }\n"] {
+                let text = format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\n{wrong}{open}");
+                assert_eq!(error(&text, Vec::new()), format!("{message} in /c/t.conf:5"), "{text}");
+            }
+        }
+        for later in errors {
+            let main = format!("events {{ }}\nnosuch\n1\n;\n{later}");
+            assert_eq!(error(&main, Vec::new()), "unknown directive \"nosuch\" in /c/t.conf:2", "{main}");
         }
     }
 
