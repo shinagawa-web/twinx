@@ -1070,9 +1070,16 @@ fn explain(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { to_stdout(&format!("{}\n", explain::USAGE)); return 0 }
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     match explained(list) {
-        Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
+        Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{}\n", one_line(l)))); 0 }
         Err((status, e)) => { to_stderr(&format!("twinx: {e}\n")); status }
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        if c.is_ascii_control() { out.push_str(&format!("\\x{:02X}", u32::from(c))) } else { out.push(c) }
+        out
+    })
 }
 
 fn explained(list: &[String]) -> Result<Vec<String>, (i32, String)> {
@@ -1553,6 +1560,30 @@ mod tests {
         assert_eq!(explain(&[]), 2);
         assert_eq!(explain(&strings(&["t.conf"])), 2);
         assert_eq!(explain(&strings(&["t.conf", "GET"])), 2);
+    }
+
+    #[test]
+    fn a_line_of_explain_has_its_control_bytes_escaped() {
+        for c in (0..0x20u8).chain([0x7f]) {
+            assert_eq!(one_line(&format!("a{}b", char::from(c))), format!("a\\x{c:02X}b"));
+        }
+        let usual: String = (' '..='~').chain("\u{80}\u{e9}\u{65e5}\u{1f600}".chars()).collect();
+        assert_eq!(one_line(&usual), usual);
+        assert_eq!(one_line("a\\x0Ab\\"), "a\\x0Ab\\");
+    }
+
+    #[test]
+    fn explain_keeps_a_uri_with_control_bytes_on_one_line() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-control-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("nginx.conf");
+        std::fs::write(&file, "events { }\nhttp {\nserver {\nlisten 8080;\nroot /r;\nadd_header X-U $uri;\nlocation / { }\n}\n}\n").unwrap();
+        let lines = explained(&strings(&[file.to_str().unwrap(), "GET", "http://a:8080/a%0Afile%0D%1B%5B31m%7F%E6%97%A5"])).unwrap();
+        let said: Vec<String> = lines.iter().map(|l| one_line(l)).collect();
+        let path = "/a\\x0Afile\\x0D\\x1B[31m\\x7F\u{65e5}";
+        assert!(said.contains(&format!("file /r{path}")), "{said:?}");
+        assert!(said.iter().any(|l| l.starts_with("header ") && l.ends_with(&format!(" X-U: {path}"))), "{said:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

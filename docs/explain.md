@@ -21,7 +21,7 @@ The server is chosen by the port of `<URL>` and by its host, or by a `Host` head
 
 ## Output format
 
-It prints one line for each of these, in this order, with `FILE:LINE` the directive the line comes from:
+It prints one line for each of these, in this order, with `FILE:LINE` the directive the line comes from. A control byte (below 0x20, or 0x7f) is written as `\xNN`, such as `\x0A` for a line break, so that each line stays one line:
 
 - `server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...`: the server, each address it listens on (a unix socket as `unix:PATH`, with `default_server` where it is the default server) and each of its names (`""` is the empty name).
 - `default_server FILE:LINE ADDR: no server_name matched "HOST"`, or `default_server implicit ADDR (the first server there): no server_name matched "HOST"`, only when none of the server names on ADDR, the address the request comes in on, matches the host: the server takes the request as the default server for ADDR, by the `listen ... default_server` directive at FILE:LINE, or as the first server listening on ADDR when none has `default_server`. A request that goes to the wrong site often goes there this way.
