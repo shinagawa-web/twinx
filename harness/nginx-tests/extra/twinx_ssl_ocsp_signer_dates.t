@@ -90,6 +90,14 @@ http {
 
         ssl_ocsp_responder http://127.0.0.1:8081/answer_near_future;
     }
+
+    server {
+        listen       127.0.0.1:8452 ssl;
+        server_name  localhost;
+
+        ssl_ocsp_responder http://127.0.0.1:8081/answer_cached;
+        ssl_ocsp_cache shared:OCSP:1m;
+    }
 }
 
 END
@@ -174,7 +182,7 @@ answer($t, 'answer_just_ended', $now - 3600, $now - 200);
 answer($t, 'answer_near_future', $now + 200, $now + 3600);
 
 $t->run_daemon(\&http_daemon, $d, port(8081));
-$t->run()->plan(7);
+$t->run()->plan(9);
 
 $t->waitforsocket("127.0.0.1:" . port(8081));
 
@@ -188,6 +196,26 @@ is(get($d, 8446), $failed, 'answer has expired');
 is(get($d, 8447), $failed, 'answer is not yet valid');
 is(get($d, 8448), '200 SUCCESS', 'answer expired less than 5 minutes ago');
 is(get($d, 8449), '200 SUCCESS', 'answer valid in less than 5 minutes');
+
+my ($end, $before, $again);
+
+for (1 .. 5) {
+	$end = time() + 2;
+	answer($t, 'answer_cached', $now - 3600, $end);
+	get($d, 8452);
+	$before = asked($d, 'answer_cached');
+	$again = get($d, 8452) . ' ' . (asked($d, 'answer_cached') - $before);
+	last if time() < $end;
+	select undef, undef, undef, 0.05 while time() < $end;
+}
+
+is($again, '200 SUCCESS 0', 'cached answer used until it expires');
+
+select undef, undef, undef, 0.05 while time() < $end;
+
+$before = asked($d, 'answer_cached');
+$again = get($d, 8452) . ' ' . (asked($d, 'answer_cached') - $before);
+is($again, '200 SUCCESS 1', 'cached answer expired, responder asked again');
 
 sub answer {
 	my ($t, $name, @dates) = @_;
@@ -247,6 +275,11 @@ sub get {
 	return join ' ', $status // '', $verify // '';
 }
 
+sub asked {
+	my ($d, $name) = @_;
+	return -s "$d/asked.$name" || 0;
+}
+
 sub http_daemon {
 	my ($d, $port) = @_;
 	my $server = IO::Socket::INET->new(
@@ -273,6 +306,10 @@ sub http_daemon {
 		next unless $headers =~ /^GET\s+\/(\w+)\/[^ ]+\s+HTTP/i;
 
 		my $name = $1;
+
+		open my $asked, '>>', "$d/asked.$name" or die "Can't open: $!";
+		print $asked '.';
+		close $asked;
 
 		local $/;
 		open my $fh, '<', "$d/$name.der" or die "Can't open $name.der: $!";
