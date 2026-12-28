@@ -356,18 +356,20 @@ fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool
 enum Role {
     Worker(usize),
     CacheManager,
+    CacheLoader,
 }
 
 impl Role {
     fn name(self) -> &'static str {
-        match self { Role::Worker(_) => "worker process", Role::CacheManager => "cache manager process" }
+        match self { Role::Worker(_) => "worker process", Role::CacheManager => "cache manager process", Role::CacheLoader => "cache loader process" }
     }
 }
 
 type Child = (pid_t, Role);
 
 fn roles(config: &conf::Config) -> impl Iterator<Item = Role> + use<> {
-    (0..config.workers).map(Role::Worker).chain((!config.caches.is_empty()).then_some(Role::CacheManager))
+    let cache = (!config.caches.is_empty()).then_some([Role::CacheManager, Role::CacheLoader]);
+    (0..config.workers).map(Role::Worker).chain(cache.into_iter().flatten())
 }
 
 fn has_worker(started: &[Child]) -> bool {
@@ -414,10 +416,6 @@ fn manage(config: &conf::Config) -> Duration {
 
 fn load_caches(config: &conf::Config) -> Option<Duration> {
     config.caches.iter().filter_map(|z| z.load()).min().map(|d| d.clamp(Duration::from_millis(1), Duration::from_secs(3600)))
-}
-
-fn loader_start(config: &conf::Config) -> Option<Instant> {
-    (!config.caches.is_empty()).then(|| Instant::now() + Duration::from_secs(60))
 }
 
 fn run(a: &Args) -> Result<(), String> {
@@ -468,19 +466,13 @@ fn run(a: &Args) -> Result<(), String> {
     let mut children = spawn_first(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade { pid: config.pid.clone(), ..Upgrade::default() };
-    let mut loading = loader_start(&config);
     let sig = loop {
-        let Some(got) = wait_signal_until(&master, loading) else {
-            loading = load_caches(&config).map(|d| Instant::now() + d);
-            continue
-        };
+        let got = wait_signal(&master);
         let sig = got.0;
         let ignored = sig == SIGUSR2 && (unsafe { libc::getppid() } == parent || up.new_binary > 0);
         received(&config, got, daemonized, ignored);
         if sig == SIGCHLD {
-            let noaccepting = up.noaccepting;
             reap(&config, &mut listeners, &set, &mut children, &mut old, &mut up);
-            if noaccepting && !up.noaccepting { loading = loader_start(&config) }
             continue
         }
         if sig == SIGUSR1 {
@@ -502,7 +494,6 @@ fn run(a: &Args) -> Result<(), String> {
             if daemonized {
                 up.noaccepting = true;
                 up.lost.clear();
-                loading = None;
                 children.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
                 old.append(&mut children);
             }
@@ -517,7 +508,6 @@ fn run(a: &Args) -> Result<(), String> {
             }
             children.extend(started);
             up.noaccepting = false;
-            loading = loader_start(&config);
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
@@ -559,7 +549,6 @@ fn run(a: &Args) -> Result<(), String> {
         shm::taken();
         up.lost.clear();
         let replaced = std::mem::replace(&mut children, started);
-        loading = loader_start(&config);
         std::thread::sleep(Duration::from_millis(100));
         dismiss(replaced, &mut old);
     };
@@ -707,7 +696,8 @@ fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &s
             children.remove(slot);
             continue
         }
-        up.lost.push(children.remove(slot).1);
+        let role = children.remove(slot).1;
+        if !matches!(role, Role::CacheLoader) { up.lost.push(role) }
     }
     for role in std::mem::take(&mut up.lost) {
         match start(config, listeners, set, role, &mut Replaced::default()) {
@@ -783,7 +773,8 @@ fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Li
     if child == 0 {
         match role {
             Role::Worker(n) => worker(config, std::mem::take(listeners), set, n),
-            Role::CacheManager => cache_manager(config, std::mem::take(listeners), set),
+            Role::CacheManager => cache_process(config, std::mem::take(listeners), set, Duration::ZERO, |c| Some(manage(c))),
+            Role::CacheLoader => cache_process(config, std::mem::take(listeners), set, Duration::from_secs(60), load_caches),
         }
     }
     (child > 0).then_some(child).ok_or_else(std::io::Error::last_os_error)
@@ -808,13 +799,14 @@ fn worker(config: &Arc<conf::Config>, listeners: Vec<http::Listener>, set: &sigs
     std::process::exit(0)
 }
 
-fn cache_manager(config: &conf::Config, listeners: Vec<http::Listener>, set: &sigset_t) -> ! {
+fn cache_process(config: &conf::Config, listeners: Vec<http::Listener>, set: &sigset_t, delay: Duration, step: fn(&conf::Config) -> Option<Duration>) -> ! {
     drop((listeners, h3::swap(Vec::new()), stream_udp::swap(Vec::new())));
     prepare(config, None);
-    let mut due = Instant::now();
+    let mut due = Instant::now() + delay;
     loop {
         let Some(got) = wait_signal_until(set, Some(due)) else {
-            due = Instant::now() + manage(config);
+            let Some(next) = step(config) else { std::process::exit(0) };
+            due = Instant::now() + next;
             continue
         };
         heard_by_child(config, got);
