@@ -48,7 +48,7 @@ my @rows = (
 	[ 'ssi_ignore_recycled_buffers', 'ssi_ignore_recycled_buffers on;',
 		'large.html' => $expanded ],
 	[ 'ssi_ignore_recycled_buffers', "ssi_ignore_recycled_buffers on; $proxy",
-		'large.html' => 'stops' ],
+		'large.html' => undef ],
 	[ 'ssi_ignore_recycled_buffers', "ssi_ignore_recycled_buffers off; $proxy",
 		'large.html' => $expanded ],
 );
@@ -108,17 +108,19 @@ $t->plan($cases)->run();
 for my $n (0 .. $#rows) {
 	my ($name, $conf, @files) = @{$rows[$n]};
 	while (my ($file, $body) = splice(@files, 0, 2)) {
-		my $r = $body eq 'stops' ? get_for("/$n/$file", 3) : http_get("/$n/$file");
+		my $what = "$name, $conf $file";
+		$what = substr($what, 0, 72) . '...' if length $what > 72;
+		if (!defined $body) {
+			is(get_for("/$n/$file", 3), 'open, 0 bytes', $what);
+			next;
+		}
+		my $r = http_get("/$n/$file");
 		$r = '' unless defined $r;
 		my ($status) = $r =~ /^HTTP\/1\.\d (\d+)/;
 		my ($got) = $r =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
 		$status = '' unless defined $status;
 		$got = '' unless defined $got;
-		my $what = "$name, $conf $file";
-		$what = substr($what, 0, 72) . '...' if length $what > 72;
-		my $ok = $body eq "stops"
-			? $got ne $expanded : $status eq "200" && $got eq $body;
-		ok($ok, $what)
+		ok($status eq '200' && $got eq $body, $what)
 			or diag("status $status, body "
 				. (length $got > 200 ? length($got) . ' bytes' : $got));
 	}
@@ -126,13 +128,18 @@ for my $n (0 .. $#rows) {
 
 sub get_for {
 	my ($uri, $seconds) = @_;
-	my $s = http("GET $uri HTTP/1.0" . CRLF . CRLF, start => 1) or return '';
-	my ($r, $end) = ('', time() + $seconds);
+	my $s = http("GET $uri HTTP/1.0" . CRLF . CRLF, start => 1)
+		or return 'no connection';
+	my ($state, $bytes, $end) = ('open', 0, time() + $seconds);
 	my $sel = IO::Select->new($s);
 	while ((my $left = $end - time()) > 0) {
 		last unless $sel->can_read($left);
-		last unless $s->sysread(my $buf, 65536);
-		$r .= $buf;
+		my $n = $s->sysread(my $buf, 65536);
+		if (!$n) {
+			$state = defined $n ? 'closed' : 'reset';
+			last;
+		}
+		$bytes += $n;
 	}
-	return $r;
+	return "$state, $bytes bytes";
 }
