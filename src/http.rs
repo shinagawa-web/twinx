@@ -36,7 +36,7 @@ use crate::vars::{Evaluate, Part, Render, Template, Var};
 use crate::expires;
 use crate::resolved::Resolved;
 use crate::shm::{Counted, Phase, Stat};
-use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
+use crate::upstream::{Addr, Conn, Hashed, Held, Peer, Upstream};
 use crate::vars::{Field, ProxyHost, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
 use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
@@ -4155,6 +4155,10 @@ impl Seen {
         }
     }
 
+    fn none_left(&mut self, name: &str) {
+        if !name.is_empty() { self.begin(name); self.end(Some(502)); }
+    }
+
     fn count(&mut self, bytes: [u64; 3]) {
         if let Some(b) = self.bytes.last_mut() { *b = bytes; }
     }
@@ -4187,6 +4191,15 @@ impl Cause {
 fn next_server(cause: Cause, (listed, timeout, spent): (&[String], Duration, Duration), sent: bool, (method, streams): (&str, bool)) -> bool {
     let resend = || !streams && (!matches!(method, "POST" | "LOCK" | "PATCH") || Cause::Named("non_idempotent").among(listed));
     cause.among(listed) && (timeout.is_zero() || spent < timeout) && (!sent || resend())
+}
+
+fn choose_server(up: &Upstream, (tried, hashed): (&mut [bool], &mut Hashed), (left, timed): (bool, bool), (level, r): (&Level, &Request), url: impl FnOnce() -> String, list: impl FnOnce()) -> Result<usize, u16> {
+    if let Some(i) = up.choose(tried, hashed).filter(|_| left) { return Ok(i) }
+    if left || !tried.contains(&true) {
+        log_at(level, r, "error", "no live upstreams while connecting to upstream", &url());
+        list();
+    }
+    Err(if timed && !left { 504 } else { 502 })
 }
 
 fn fastcgi_fields(lines: &crate::vars::Lines) -> Vec<Field> {
@@ -4272,14 +4285,10 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let mut refused;
     let url_of = |i: usize| format!("fastcgi://{}", up.peers[i].addr.with_uri(""));
     let (mut out, headers, (at, status), i, streamed, invalid) = loop {
-        let Some(i) = up.choose(tried, &mut hashed).filter(|_| tries > 0) else {
-            if tries > 0 || !tried.contains(&true) {
-                log_at(level, r, "error", "no live upstreams while connecting to upstream", &format!("fastcgi://{}", if up.name.is_empty() { host.as_ref() } else { &up.name }));
-                if !up.name.is_empty() { seen.begin(&up.name); seen.end(Some(502)); }
-            }
-            let late = timed && tries == 0;
-            if late { fail("timeout") }
-            return gave(if late { 504 } else { 502 }, &mut seen)
+        let none = || format!("fastcgi://{}", if up.name.is_empty() { host.as_ref() } else { &up.name });
+        let i = match choose_server(up, (&mut *tried, &mut hashed), (tries > 0, timed), (level, r), none, || seen.none_left(&up.name)) {
+            Ok(i) => i,
+            Err(status) => { if status == 504 { fail("timeout") } return gave(status, &mut seen) }
         };
         let (url, _held) = (|| url_of(i), up.held(i));
         seen.begin(up.addr_text(i));
@@ -4601,12 +4610,10 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let next = |cause: &'static str, sent: bool| next_server(Cause::Named(cause), (&level.memcached_next_upstream, level.memcached_next_upstream_timeout, first.elapsed()), sent, ("GET", false));
     loop {
-        let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
-            if tries > 0 || !tried.contains(&true) {
-                log_at(level, r, "error", "no live upstreams while connecting to upstream", &format!("memcached://{}", if up.name.is_empty() { &m.host } else { &up.name }));
-                if !up.name.is_empty() { seen.begin(&up.name); seen.end(Some(502)); }
-            }
-            return seen.on(special(if timed && tries == 0 { 504 } else { 502 }))
+        let none = || format!("memcached://{}", if up.name.is_empty() { &m.host } else { &up.name });
+        let i = match choose_server(&up, (&mut tried, &mut hashed), (tries > 0, timed), (level, r), none, || seen.none_left(&up.name)) {
+            Ok(i) => i,
+            Err(status) => return seen.on(special(status)),
         };
         seen.begin(&up.peers[i].addr.to_string());
         let (addr, held) = (up.peers[i].addr.clone(), up.held(i));
@@ -7148,12 +7155,11 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let url = |peer: &Addr, uri: &str| format!("{scheme}://{}", peer.with_uri(if named { uri } else { "" }));
     let unmarked = |peer: &dyn std::fmt::Display, uri: &str| format!("{scheme}://{peer}{}", if named { uri } else { "" });
     let got = loop {
-        let Some(i) = up.choose(tried, &mut hashed) else {
-            log_at(level, r, "error", "no live upstreams while connecting to upstream", &unmarked(&host, &uri));
+        let list = || {
             listed(&mut addrs, if up.name.is_empty() { host } else { &up.name });
             (listed(&mut statuses, "502"), times.push([None, None, Some(0)]), bytes.push([0; 3]));
-            break None
         };
+        let Ok(i) = choose_server(up, (&mut *tried, &mut hashed), (true, false), (level, r), || unmarked(&host, &uri), list) else { break None };
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
