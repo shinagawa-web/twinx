@@ -41,7 +41,7 @@ fn memcached_directives() {
     let e = build_text("http { server { location / { memcached_next_upstream http_404; } } }").unwrap_err();
     assert!(e.contains("invalid value \"http_404\""), "{e}");
     let e = build_text("http { memcached_gzip_flag x; }").unwrap_err();
-    assert!(e.contains("\"memcached_gzip_flag\" directive invalid value"), "{e}");
+    assert!(e.contains("\"memcached_gzip_flag\" directive invalid number"), "{e}");
 }
 
 #[test]

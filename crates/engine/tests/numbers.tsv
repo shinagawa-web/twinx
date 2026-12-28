@@ -109,29 +109,29 @@ events { } http { ssl_verify_depth 2147483648; server { listen 127.0.0.1:8080; }
 events { } http { ssl_verify_depth 3000000000; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_verify_depth 4294967295; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_verify_depth 4294967296; server { listen 127.0.0.1:8080; } }	
-events { } http { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	
-events { } http { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid value "18446744073709551616" in "ssl_verify_depth" directive
+events { } http { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	"ssl_verify_depth" directive invalid number
+events { } http { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	"ssl_verify_depth" directive invalid number
 events { } stream { ssl_verify_depth 2147483647; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { ssl_verify_depth 2147483648; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { ssl_verify_depth 3000000000; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { ssl_verify_depth 4294967295; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { ssl_verify_depth 4294967296; server { listen 127.0.0.1:9000; return x; } }	
-events { } stream { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
-events { } stream { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid value "18446744073709551616" in "ssl_verify_depth" directive
+events { } stream { ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	"ssl_verify_depth" directive invalid number
+events { } stream { ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"ssl_verify_depth" directive invalid number
 events { } http { proxy_ssl_verify_depth 2147483647; server { listen 127.0.0.1:8080; } }	
 events { } http { proxy_ssl_verify_depth 2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { proxy_ssl_verify_depth 3000000000; server { listen 127.0.0.1:8080; } }	
 events { } http { proxy_ssl_verify_depth 4294967295; server { listen 127.0.0.1:8080; } }	
 events { } http { proxy_ssl_verify_depth 4294967296; server { listen 127.0.0.1:8080; } }	
-events { } http { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	
-events { } http { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	invalid value "18446744073709551616" in "proxy_ssl_verify_depth" directive
+events { } http { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	"proxy_ssl_verify_depth" directive invalid number
+events { } http { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	"proxy_ssl_verify_depth" directive invalid number
 events { } stream { proxy_ssl_verify_depth 2147483647; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { proxy_ssl_verify_depth 2147483648; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { proxy_ssl_verify_depth 3000000000; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { proxy_ssl_verify_depth 4294967295; server { listen 127.0.0.1:9000; return x; } }	
 events { } stream { proxy_ssl_verify_depth 4294967296; server { listen 127.0.0.1:9000; return x; } }	
-events { } stream { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	
-events { } stream { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	invalid value "18446744073709551616" in "proxy_ssl_verify_depth" directive
+events { } stream { proxy_ssl_verify_depth 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	"proxy_ssl_verify_depth" directive invalid number
+events { } stream { proxy_ssl_verify_depth 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"proxy_ssl_verify_depth" directive invalid number
 events { } http { ssl_session_cache builtin:2147483647; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_session_cache builtin:2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_session_cache builtin:3000000000; server { listen 127.0.0.1:8080; } }	
@@ -192,7 +192,7 @@ events { } http { upstream u { server 127.0.0.1:8081; keepalive 2147483648; } se
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 3000000000; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 4294967295; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 4294967296; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
-events { } http { upstream u { server 127.0.0.1:8081; keepalive 18446744073709551615; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
+events { } http { upstream u { server 127.0.0.1:8081; keepalive 18446744073709551615; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	invalid value "18446744073709551615" in "keepalive" directive
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 18446744073709551616; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	invalid value "18446744073709551616" in "keepalive" directive
 events { } http { proxy_temp_file_write_size 2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { proxy_temp_file_write_size 4294967295; server { listen 127.0.0.1:8080; } }	

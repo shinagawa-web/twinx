@@ -200,7 +200,7 @@ impl Builder<'_> {
             }
             "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
             "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
-            "uwsgi_modifier1" | "uwsgi_modifier2" => level.uwsgi_modifier[usize::from(d.name == "uwsgi_modifier2")] = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+            "uwsgi_modifier1" | "uwsgi_modifier2" => level.uwsgi_modifier[usize::from(d.name == "uwsgi_modifier2")] = u8::try_from(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?).map_err(|_| at("value must be between 0 and 255".into()))?,
             "uwsgi_buffering" => level.uwsgi_buffering = flag(d).map_err(at)?,
             "uwsgi_request_buffering" => level.uwsgi_request_buffering = flag(d).map_err(at)?,
             "fastcgi_ignore_client_abort" => level.fastcgi_ignore_client_abort = flag(d).map_err(at)?,
@@ -291,7 +291,7 @@ impl Builder<'_> {
             "memcached_read_timeout" => level.memcached_timeouts[2] = millis(&d.args[0]).map_err(at)?,
             "memcached_next_upstream_tries" => level.memcached_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "memcached_next_upstream_timeout" => level.memcached_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
-            "memcached_gzip_flag" => level.memcached_gzip_flag = d.args[0].parse().map_err(|_| invalid())?,
+            "memcached_gzip_flag" => level.memcached_gzip_flag = u32::try_from(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?).map_err(|_| invalid())?,
             "memcached_next_upstream" => {
                 level.memcached_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }

@@ -250,7 +250,7 @@ fn stream_next_upstream_is_on_by_default_and_set_per_server() {
     assert_eq!(build_text("stream { proxy_ssl on; proxy_ssl_verify on; server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap_err(), "no proxy_ssl_trusted_certificate for proxy_ssl_verify");
     let c = build_text("stream { proxy_ssl_verify on; server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
     assert!(c.stream[0].proxy_ssl.is_none() && c.stream[0].proxy_ssl_verify.0);
-    assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_verify_depth x; } }").unwrap_err().starts_with("invalid value \"x\""));
+    assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_verify_depth x; } }").unwrap_err().starts_with("\"proxy_ssl_verify_depth\" directive invalid number"));
     let c = build_text("stream { server_names_hash_bucket_size 64; server { listen 9000; server_name .a.example.com b; server_name ~^(?<x>c)$; return $x$server_name; } server { listen 9000; server_name ~^C$; return $server_name; } }").unwrap();
     assert!(c.stream[0].server_name == "a.example.com" && c.stream[0].names.len() == 2 && c.stream[0].name_regexes.len() == 1 && c.stream[1].server_name == "~^C$");
     assert!(build_text("stream { server { listen 9000; server_name ~; return x; } }").unwrap_err().starts_with("empty regex in server name"));

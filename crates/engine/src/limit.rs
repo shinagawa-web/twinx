@@ -79,7 +79,7 @@ pub fn declare_plain(block: &[Directive], names: &Names, min_size: u64, record: 
                 zone = Some(sized(a, value, min_size).map_err(at)?);
             } else {
                 let (n, scale) = value.strip_suffix("r/s").map(|n| (n, 1)).or_else(|| value.strip_suffix("r/m").map(|n| (n, 60))).unwrap_or((value, 1));
-                rate = Some(n.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
+                rate = Some(crate::units::num(n).ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
             }
         }
         let (name, size) = zone.filter(|(name, _)| !name.is_empty()).ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
@@ -184,7 +184,7 @@ pub fn conn_plain(args: &[String], limits: &[ConnPlain]) -> Result<ConnPlain, St
 
 pub fn req_plain(args: &[String], limits: &[ReqPlain]) -> Result<ReqPlain, String> {
     let (mut zone, mut burst, mut delay) = (None, 0, 0);
-    let number = |a: &str, v: &str, what: &str| v.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| format!("invalid {what} \"{a}\""));
+    let number = |a: &str, v: &str, what: &str| crate::units::num(v).ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| format!("invalid {what} \"{a}\""));
     for a in args {
         let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "burst", "delay"].contains(k)).or((a == "nodelay").then_some(("nodelay", ""))) else { return Err(format!("invalid parameter \"{a}\"")) };
         match key {

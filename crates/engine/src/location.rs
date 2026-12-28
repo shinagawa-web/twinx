@@ -39,7 +39,7 @@ pub fn try_files(names: &Names, args: &[String]) -> Result<TryFiles, String> {
         Template::parse_in(names, &f[..f.len() - dir as usize]).map(|t| (t, dir))
     });
     let fallback = match last.strip_prefix('=') {
-        Some(code) => Fallback::Status(code.parse().ok().filter(|c| *c <= 999).ok_or_else(|| format!("invalid code \"{last}\""))?),
+        Some(code) => Fallback::Status(crate::units::num(code).ok().and_then(|n| u16::try_from(n).ok()).filter(|c| *c <= 999).ok_or_else(|| format!("invalid code \"{last}\""))?),
         None => Fallback::Uri(Template::parse_in(names, last)?),
     };
     Ok(TryFiles { files: files.collect::<Result<_, _>>()?, fallback, at: String::new(), written: String::new() })
@@ -69,7 +69,7 @@ pub fn error_page(names: &Names, args: &[String]) -> Result<ErrorPage, String> {
     let (status, codes) = match rest.split_last() {
         Some((last, codes)) if last.starts_with('=') => {
             if codes.is_empty() { return Err(format!("invalid value \"{last}\"")); }
-            let status = if last.len() == 1 { 0 } else { last[1..].parse::<u16>().map_err(|_| format!("invalid value \"{last}\""))? };
+            let status = if last.len() == 1 { 0 } else { crate::units::num(&last[1..]).ok().and_then(|n| u16::try_from(n).ok()).ok_or_else(|| format!("invalid value \"{last}\""))? };
             (Some(status), codes)
         }
         _ => (None, rest),

@@ -93,7 +93,7 @@ fn grpc_ssl_settings_are_apart_from_proxy_ssl() {
     assert!(e.contains("no grpc_ssl_trusted_certificate for grpc_ssl_verify"), "{e}");
     assert!(build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; grpc_ssl_verify on; } } }").is_ok());
     let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_verify_depth x; } } }").unwrap_err();
-    assert!(e.contains("invalid value \"x\" in \"grpc_ssl_verify_depth\" directive"), "{e}");
+    assert!(e.contains("\"grpc_ssl_verify_depth\" directive invalid number"), "{e}");
     let c = build_text("http { grpc_ssl_name $host; grpc_ssl_server_name on; server { listen 127.0.0.1:8080; grpc_ssl_certificate $arg_c.crt; grpc_ssl_certificate_key k.key; location / { } } }").unwrap();
     let l = &c.servers[0].level;
     assert!(l.grpc_ssl.name.is_some() && l.grpc_ssl.server_name && l.grpc_ssl.certificate_vars.is_some());
@@ -137,7 +137,7 @@ fn proxy_ssl_verify() {
     let e = build_text("http { proxy_ssl_verify on; server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; } } }").unwrap_err();
     assert!(e.contains("no proxy_ssl_trusted_certificate for proxy_ssl_verify"), "{e}");
     let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth x; } } }").unwrap_err();
-    assert!(e.contains("invalid value \"x\" in \"proxy_ssl_verify_depth\" directive"), "{e}");
+    assert!(e.contains("\"proxy_ssl_verify_depth\" directive invalid number"), "{e}");
     let c = build_text("http { proxy_ssl_verify on; proxy_ssl_name $host; server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth 2; } } }").unwrap();
     assert!(c.servers[0].level.proxy_ssl.verify && c.servers[0].level.proxy_ssl.name.is_some());
 }
@@ -517,7 +517,7 @@ fn ssl_to_is_built_from_its_plain_value() {
     let plain = |s: &SslTo| format!("{:?}", SslTo { tls: None, tls_id: None, ..s.clone() });
     assert_eq!(plain(&a.proxy_ssl), plain(&SslTo { session_reuse: false, verify_depth: 3, server_name: true, ciphers: Some("HIGH".into()), ..b.proxy_ssl.clone() }));
     assert_eq!(plain(&a.grpc_ssl), plain(&SslTo { conf_commands: vec![("Options".into(), "-SessionTicket".into())], file_at: [const { String::new() }; 4].into_iter().chain(["t.conf:1".to_string()]).collect::<Vec<_>>().try_into().unwrap(), ..b.grpc_ssl.clone() }));
-    assert_eq!(build_text("http { proxy_ssl_verify_depth x; }").unwrap_err(), "invalid value \"x\" in \"proxy_ssl_verify_depth\" directive in t.conf:1");
+    assert_eq!(build_text("http { proxy_ssl_verify_depth x; }").unwrap_err(), "\"proxy_ssl_verify_depth\" directive invalid number in t.conf:1");
     assert_eq!(build_text("http { uwsgi_ssl_verify maybe; }").unwrap_err(), "invalid value \"maybe\" in \"uwsgi_ssl_verify\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }
 
@@ -561,7 +561,7 @@ fn client_certificate_cache_errors_keep_their_text_and_place() {
     for module in ["proxy", "grpc", "uwsgi"] {
         let text = |args: &str| format!("http {{\n{module}_ssl_certificate_cache {args};\n{module}_ssl_verify_depth x;\n}}");
         let missing = format!("\"{module}_ssl_certificate_cache\" must have the \"max\" parameter in t.conf:2");
-        let next = format!("invalid value \"x\" in \"{module}_ssl_verify_depth\" directive in t.conf:3");
+        let next = format!("\"{module}_ssl_verify_depth\" directive invalid number in t.conf:3");
         for (args, error) in [("valid=1s", missing.as_str()), ("max=0", "invalid parameter \"max=0\" in t.conf:2"), ("max=1", next.as_str()), ("off", next.as_str())] {
             assert_eq!(build_text(&text(args)).unwrap_err(), error);
             assert_eq!(analyzed_text(&text(args)).0.unwrap_err(), error);
