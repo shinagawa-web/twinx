@@ -4619,15 +4619,10 @@ async fn follow_error_pages<'a>(server: &'a Server, r: &Request, (mut resp, mut 
     while !spent {
         let from = redirected.as_deref().unwrap_or(r);
         let Some(ep) = intercepted_page(level, &resp) else { break };
-        let peer = from.peer.get();
         if let Some(known) = from.shared.realip.get() { from.peer.set(known.1); }
         let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
         let target = error_page_target(ep, &url, named.is_some());
-        if r.shared.subrequest && target != ErrorPageTarget::Uri {
-            from.peer.set(peer);
-            break;
-        }
         closes |= matches!(resp.status, 400 | 413 | 414 | 494..=497 | 500 | 501);
         let recursive = level.recursive_error_pages;
         let auth = |h: &&Field| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
