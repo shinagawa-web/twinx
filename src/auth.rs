@@ -5,6 +5,8 @@ use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use crate::tls::base64;
 use crate::vars::decode_base64;
 
+const ITOA64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
 pub fn password<'a>(file: &'a [u8], user: &[u8]) -> Option<&'a [u8]> {
     let mut lines = file.split(|&c| c == b'\n').filter(|l| !l.starts_with(b"#") && !l.starts_with(b"\r"));
     let rest = lines.find_map(|l| l.strip_prefix(user)?.strip_prefix(b":"))?;
@@ -40,17 +42,21 @@ fn crypt(key: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
     if let Some(setting) = salt.strip_prefix(b"$y$") {
         return yescrypt(key, std::str::from_utf8(setting).ok()?);
     }
+    if let Some(setting) = salt.strip_prefix(b"$7$") {
+        return scrypt(key, setting);
+    }
     pwhash::unix::crypt(key, std::str::from_utf8(salt).ok()?).ok().map(String::into_bytes)
 }
 
 fn yescrypt(key: &[u8], setting: &str) -> Option<Vec<u8>> {
     const MAX_SALT: usize = 64;
+    const SBOXES: u64 = 12 * 1024 + 64;
     let (params, rest) = setting.split_once('$')?;
     let (salt, _) = rest.rsplit_once('$')?;
     let params: yescrypt::Params = params.parse().ok()?;
     let mut buf = [0; MAX_SALT];
     let salt = Base64ShaCrypt::decode(salt, &mut buf).ok()?;
-    if !allocatable(&params) {
+    if !allocatable(&params, SBOXES) {
         return None;
     }
     let mut hash = [0; 32];
@@ -58,11 +64,42 @@ fn yescrypt(key: &[u8], setting: &str) -> Option<Vec<u8>> {
     Some(format!("$y${params}${}${}", Base64ShaCrypt::encode_string(salt), Base64ShaCrypt::encode_string(&hash)).into_bytes())
 }
 
-fn allocatable(params: &yescrypt::Params) -> bool {
-    const SBOXES: u64 = 12 * 1024 + 64;
+fn scrypt(key: &[u8], setting: &[u8]) -> Option<Vec<u8>> {
+    const MAX_KEY: usize = 511;
+    const MAX_SETTING: usize = 336;
+    const PARAMS: usize = 11;
+    if key.len() > MAX_KEY || setting.len() > MAX_SETTING || !scrypt_salt(setting.get(PARAMS..)?) {
+        return None;
+    }
+    let end = setting.iter().rposition(|&c| c == b'$').filter(|&end| end >= PARAMS)?;
+    let log_n = decode64(&setting[..1])?;
+    let (r, p) = (decode64(&setting[1..6])?, decode64(&setting[6..PARAMS])?);
+    if !(2..32).contains(&log_n) || r == 0 || p == 0 || u64::from(r) * u64::from(p) >= 1 << 30 {
+        return None;
+    }
+    let params = yescrypt::Params::new(yescrypt::Mode::Classic, 1 << log_n, r, p).ok()?;
+    if !allocatable(&params, 0) {
+        return None;
+    }
+    let mut hash = [0; 32];
+    yescrypt::yescrypt(key, &setting[PARAMS..end], &params, &mut hash).ok()?;
+    Some([b"$7$", &setting[..end], b"$", Base64ShaCrypt::encode_string(&hash).as_bytes()].concat())
+}
+
+fn scrypt_salt(salt: &[u8]) -> bool {
+    let bad = salt.iter().position(|c| *c != b'$' && !ITOA64.contains(c));
+    let printable = salt.iter().all(|c| c.is_ascii_graphic() && !b"!*:;\\".contains(c));
+    printable && bad.is_none_or(|at| at > 0 && salt[at - 1] == b'$')
+}
+
+fn decode64(digits: &[u8]) -> Option<u32> {
+    digits.iter().rev().try_fold(0, |n, c| Some(n << 6 | ITOA64.iter().position(|d| d == c)? as u32))
+}
+
+fn allocatable(params: &yescrypt::Params, sboxes: u64) -> bool {
     let (n, r, p) = (params.n(), u64::from(params.r()), u64::from(params.p()));
     let blocks = n.checked_add(p).and_then(|b| b.checked_add(2)).and_then(|b| b.checked_mul(128 * r));
-    let size = blocks.and_then(|b| b.checked_add(p * SBOXES)).and_then(|b| usize::try_from(b).ok());
+    let size = blocks.and_then(|b| b.checked_add(p * sboxes)).and_then(|b| usize::try_from(b).ok());
     let mut probe = Vec::<u8>::new();
     let fits = size.is_some_and(|s| probe.try_reserve_exact(s).is_ok());
     std::hint::black_box(&probe);
@@ -91,7 +128,6 @@ fn md5_crypt(key: &[u8], setting: &[u8], magic: &[u8]) -> Vec<u8> {
         if i & 1 == 1 { c.update(last) } else { c.update(key) }
         last = c.finalize();
     }
-    const ITOA64: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut out = [magic, salt, b"$"].concat();
     let groups = [(0, 6, 12), (1, 7, 13), (2, 8, 14), (3, 9, 15), (4, 10, 5)];
     let words = groups.iter().map(|&(a, b, c)| ((u32::from(last[a]) << 16 | u32::from(last[b]) << 8 | u32::from(last[c])), 4));
@@ -145,6 +181,43 @@ mod tests {
         for params in ["jg5", "jzzzzz", "jxzzzzz", "j7", "j751", "jv5", "zzzzzz"] {
             assert!(!verify(b"secret", stored.replace("j75", params).as_bytes()), "{params}");
         }
+    }
+
+    #[test]
+    fn verifies_scrypt() {
+        let long = format!("$7$2/..../....{}$9jOlmzdo4OvLShK0UKUUznfRdGbBE81n/WyqiDZxys5", "a".repeat(281));
+        for stored in [
+            "$7$2/..../....salt$c154XPiYo2Pup3EEQnqz/Azn6EGFwgemwSnyO/5I50B",
+            "$7$2/..../....$VXzTVliVayqczdTy7BL3OEuPHwTvaosBym5DTdZuy45",
+            "$7$260..../....abcdefgh$kUWLx9HCck6hA2iMW9ElPFugCgxCUBpLPVKEM6FEnTD",
+            "$7$46..../....SodiumChloride$nfLaW22izNxzxJQcf4WKNqBs/kek/ob.EmXOVoHAwgB",
+            "$7$C6..../....abcdefghijklmnopqrstu.$cNgEla5gJ5BnSdG66kqNs.LJX4TZlsVWaDXYyZ5WK01",
+            "$7$26....2....a$2AJzvlKvzZ5mZA8nPrk7GTSbl.f2lfFMmrVkPERZ2O4",
+            "$7$0/..../....a$n4T7BkH3Apmp9hoN9XWJ.8SE.JUyi00Mg8oi0PstfX3",
+            &long,
+        ] {
+            assert!(verify(b"secret", stored.as_bytes()), "{stored}");
+            assert!(!verify(b"wrong", stored.as_bytes()), "{stored}");
+        }
+        let longer = format!("$7$2/..../....{}$wY7e8cmGUjJiqn02DY7Th0YoDjECFdWJz.vx0OXjop5", "a".repeat(282));
+        assert!(!verify(b"secret", longer.as_bytes()));
+    }
+
+    #[test]
+    fn refuses_a_broken_scrypt() {
+        let stored = "$7$2/..../....salt$c154XPiYo2Pup3EEQnqz/Azn6EGFwgemwSnyO/5I50B";
+        for end in 0..stored.len() {
+            assert!(!verify(b"secret", &stored.as_bytes()[..end]), "{end}");
+        }
+        for params in ["./..../....", "//..../....", "U/..../....", "z/..../....", "2...../....", "2/.........", "2zzzzz/....", "2/....zzzzz", "Tzzzz//....", ",/..../....", "2/,.../....", "2/..../...,"] {
+            assert!(!verify(b"secret", stored.replace("2/..../....", params).as_bytes()), "{params}");
+        }
+        for salt in ["sa,t", "sa t", "sa!t", "$!alt", "s\u{e9}lt"] {
+            assert!(!verify(b"secret", stored.replace("salt", salt).as_bytes()), "{salt}");
+        }
+        let limit = "$7$2/..../....salt$zLC0bDhDipY7DpH39nh0aKpu.bmk6UWTbV6aLPMUF80";
+        assert!(verify(&[b'x'; 511], limit.as_bytes()));
+        assert!(crypt(&[b'x'; 512], limit.as_bytes()).is_none());
     }
 
     #[test]
