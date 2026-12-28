@@ -500,7 +500,7 @@ fn run(a: &Args) -> Result<(), String> {
             move_pid(&config, &up.pid, &c.pid)?;
             Ok(c)
         }).map_err(|e| emerg(&e, Some(&a.log()))).and_then(|c| {
-            same_caches(&config.caches, &c)?;
+            same_zones((&config.caches, &config.limit_zones), &c)?;
             let open = bind(&c, &listeners, false).map_err(|e| emerg(&e, Some(&a.log())))?;
             Ok((c, open))
         }) else { continue };
@@ -548,8 +548,8 @@ fn write_pid(pid: &Path) -> Result<(), String> {
     file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(|e| spool::failed("pwrite()", pid, &e))
 }
 
-fn same_caches(caches: &[Arc<cache::Zone>], new: &conf::Config) -> Result<(), ()> {
-    cache::moved(caches, &new.caches).map_or(Ok(()), |e| Err(log(&new.emerg_logs, "emerg", &e)))
+fn same_zones((caches, limits): (&[Arc<cache::Zone>], &[limit::ZoneLoad]), new: &conf::Config) -> Result<(), ()> {
+    cache::moved(caches, &new.caches).or_else(|| limit::rekeyed(limits, &new.limit_zones)).map_or(Ok(()), |e| Err(log(&new.emerg_logs, "emerg", &e)))
 }
 
 fn move_pid(config: &conf::Config, old: &Path, new: &Path) -> Result<(), String> {
@@ -802,12 +802,12 @@ fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>
         let addrs = http::addresses(&listeners);
         let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
-        let mut caches = config.caches.clone();
+        let mut zones = (config.caches.clone(), config.limit_zones.clone());
         let mut sig = SIGHUP;
         while sig == SIGHUP || sig == SIGUSR1 {
             sig = heard(config, &signals, single.is_some()).await;
             if sig == SIGUSR1 { reopen(config, None) }
-            if let (SIGHUP, Some((a, pid))) = (sig, &mut single) { reconfigure(a, config, (pid, &mut caches), &addrs, &mut kept) }
+            if let (SIGHUP, Some((a, pid))) = (sig, &mut single) { reconfigure(a, config, (pid, &mut zones), &addrs, &mut kept) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
@@ -818,15 +818,17 @@ fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>
     crate::log::flush_all();
 }
 
-fn reconfigure(a: &Args, config: &conf::Config, (pid, caches): (&mut PathBuf, &mut Vec<Arc<cache::Zone>>), addrs: &[SocketAddr], kept: &mut Vec<http::Listener>) {
+type Zones = (Vec<Arc<cache::Zone>>, Vec<limit::ZoneLoad>);
+
+fn reconfigure(a: &Args, config: &conf::Config, (pid, zones): (&mut PathBuf, &mut Zones), addrs: &[SocketAddr], kept: &mut Vec<http::Listener>) {
     log(&config.notice_logs, "notice", "reconfiguring");
     let new = match load(a).and_then(|new| move_pid(config, pid, &new.pid).map(|()| new)) {
         Ok(new) => new,
         Err(e) => return log(&config.emerg_logs, "emerg", &e),
     };
-    if same_caches(caches, &new).is_err() { return }
+    if same_zones((&zones.0, &zones.1), &new).is_err() { return }
     pid.clone_from(&new.pid);
-    caches.clone_from(&new.caches);
+    *zones = (new.caches.clone(), new.limit_zones.clone());
     open_files(&new, false);
     log(&new.notice_logs, "notice", EVENT_METHOD);
     http::retire(new.connections);

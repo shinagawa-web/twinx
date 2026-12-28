@@ -163,6 +163,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     let quic_keys: quic_build::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic_build::host_key(key))).collect();
     let zones = Arc::new(cache_build::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
+    config.limit_zones = journal.iter().filter_map(|e| if let journal::Event::Load(_, journal::Load::Limit(l)) = e { Some(l.clone()) } else { None }).collect();
     let logs = log_build::build_logs(list);
     logs.install_main(&mut config, paths, &main_logs);
     for zone in &limit_zones.req { let _ = zone.alerts.set(config.alert_logs.clone()); }

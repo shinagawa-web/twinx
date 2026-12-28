@@ -34,10 +34,11 @@ pub enum Kind {
     StreamConn,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneLoad {
     pub kind: Kind,
     pub zone: String,
+    pub key: String,
     pub size: u64,
     pub at: String,
 }
@@ -47,6 +48,16 @@ impl ZoneLoad {
         let tag = match self.kind { Kind::Req => "limit_req", Kind::Conn => "limit_conn", Kind::StreamConn => "stream limit_conn" };
         format!("{tag} {}", self.zone)
     }
+
+    fn rekeyed_from(&self, old: &ZoneLoad) -> Option<String> {
+        if (self.kind, &self.zone, self.size) != (old.kind, &old.zone, old.size) || self.key == old.key { return None }
+        let what = match self.kind { Kind::Req => "limit_req", Kind::Conn | Kind::StreamConn => "limit_conn_zone" };
+        Some(format!("{what} \"{}\" uses the \"{}\" key while previously it used the \"{}\" key", self.zone, self.key, old.key))
+    }
+}
+
+pub fn rekeyed(old: &[ZoneLoad], new: &[ZoneLoad]) -> Option<String> {
+    new.iter().find_map(|z| old.iter().find_map(|o| z.rekeyed_from(o)))
 }
 
 fn redeclared(declared: &mut Vec<(String, u64, String)>, d: &Directive, name: &str, size: u64) -> Result<(), String> {
@@ -73,7 +84,7 @@ pub fn declare_plain(block: &[Directive], names: &Names, min_size: u64, record: 
         }
         let (name, size) = zone.filter(|(name, _)| !name.is_empty()).ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
         redeclared(&mut declared, d, &name, size)?;
-        record(ZoneLoad { kind: Kind::Req, zone: name.clone(), size, at: d.at.clone() });
+        record(ZoneLoad { kind: Kind::Req, zone: name.clone(), key: d.args[0].clone(), size, at: d.at.clone() });
         zones.push(ReqZonePlain { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000) });
     }
     Ok(zones)
@@ -94,7 +105,7 @@ fn conn_zones<K>(block: &[Directive], min_size: u64, kind: Kind, key: impl Fn(&s
         let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
         if name.is_empty() { return Err(at("\"limit_conn_zone\" must have \"zone\" parameter".into())) }
         redeclared(&mut declared, d, &name, size)?;
-        record(ZoneLoad { kind, zone: name.clone(), size, at: d.at.clone() });
+        record(ZoneLoad { kind, zone: name.clone(), key: d.args[0].clone(), size, at: d.at.clone() });
         zones.push(ConnZonePlain { name, key: key(&d.args[0]).map_err(at)? });
     }
     Ok(zones)
