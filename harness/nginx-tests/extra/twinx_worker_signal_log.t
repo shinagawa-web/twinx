@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(8);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(9);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -80,20 +80,21 @@ my $master = $t->read_file('nginx.pid');
 chomp $master;
 
 my ($worker) = wait_capture($log, qr/\[notice\] $master#\d+: start worker process (\d+)$/m);
-$worker //= 0;
+ok($worker, 'worker start line');
 
-kill 'HUP', $worker;
-ok(wait_line($log, qr/\[notice\] $worker#\d+: signal 1 \(SIGHUP\) received from $me, ignoring$/m),
+ok($worker && kill('HUP', $worker)
+	&& wait_line($log, qr/\[notice\] $worker#\d+: signal 1 \(SIGHUP\) received from $me, ignoring$/m),
 	'worker HUP line');
 
-kill 'USR1', $worker;
-ok(wait_line($log, qr/\[notice\] $worker#\d+: signal 10 \(SIGUSR1\) received from $me, reopening logs$/m),
+ok($worker && kill('USR1', $worker)
+	&& wait_line($log, qr/\[notice\] $worker#\d+: signal 10 \(SIGUSR1\) received from $me, reopening logs$/m),
 	'worker USR1 line');
 
-kill 'QUIT', $worker;
-ok(wait_line($log, qr/\[notice\] $worker#\d+: signal 3 \(SIGQUIT\) received from $me, shutting down$/m),
+ok($worker && kill('QUIT', $worker)
+	&& wait_line($log, qr/\[notice\] $worker#\d+: signal 3 \(SIGQUIT\) received from $me, shutting down$/m),
 	'worker QUIT line');
-ok(wait_line($log, qr/\[notice\] $master#\d+: worker process $worker exited with code 0$/m),
+ok($worker
+	&& wait_line($log, qr/\[notice\] $master#\d+: worker process $worker exited with code 0$/m),
 	'worker exited');
 
 $t->stop();
