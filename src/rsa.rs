@@ -47,7 +47,7 @@ impl RsaKey {
         let number = |n: &UintRef| BoxedUint::from_be_slice(n.as_bytes(), PRECISION).ok();
         let n = number(modulus)?;
         let bits = n.bit_width_vartime() as usize;
-        if !(1963..2048).contains(&bits) {
+        if !(twinx_engine::tls_keys::OPENSSL_3_RSA_BITS..2048).contains(&bits) {
             return None;
         }
         let numbers = Numbers { modulus: BoxedMontyParams::new_vartime(Odd::new(n).into_option()?), bits, private: number(private)? };
