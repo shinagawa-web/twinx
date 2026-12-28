@@ -1274,7 +1274,7 @@ impl Turns {
             };
             self.started.set(true);
             let len = part.data.len();
-            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum();
+            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).map(framed).sum::<usize>() + if len > 0 { framed(len) - len } else { 0 };
             let mut out = Vec::with_capacity(room);
             let mut payload = len + part.hints.iter().map(Vec::len).sum::<usize>();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
@@ -1283,17 +1283,21 @@ impl Turns {
                 payload += block.len();
                 recycle_small(block);
             }
-            if len > 0 { frame(&mut out, DATA, &part.data); }
+            if len > 0 {
+                varint(&mut out, DATA);
+                varint(&mut out, len as u64);
+            }
+            let mut last = Vec::new();
             if let Some(Ended::Whole(trailers)) = part.ended.as_ref().filter(|e| matches!(e, Ended::Whole(t) if !t.is_empty())) {
                 let mut block = vec![0, 0];
                 trailers.iter().for_each(|(n, v)| literal(&mut block, n, v));
-                frame(&mut out, HEADERS, &block);
+                frame(&mut last, HEADERS, &block);
                 payload += block.len();
             }
-            count.add(out.len(), payload);
             let ended = part.ended;
-            drop(part.data);
-            let (mut left, mut untold, mut out) = (out.len(), len, [out.into()]);
+            let (mut left, mut untold) = (out.len() + len + last.len(), len);
+            count.add(left, payload);
+            let mut out = [out.into(), part.data.into(), last.into()];
             while left > 0 {
                 let wrote = match self.within(send.write_chunks(&mut out), left, buffer).await {
                     Some(Ok(wrote)) => wrote.bytes,
