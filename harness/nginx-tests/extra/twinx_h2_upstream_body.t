@@ -16,7 +16,7 @@ use Test::Nginx::HTTP2;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(19);
+my $t = Test::Nginx->new()->has(qw/http http_v2 proxy/)->plan(21);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -72,7 +72,8 @@ my %body = map { $_ => http_end($socket{$_}) } @names;
 like($body{$_}, qr/ 502 /, "body larger than window - $_") for @names;
 
 like(http_end(post("/open-$_")), qr/ 200 .*length:100000:/s,
-	"windows updated - $_") for qw/ none plain ping window0 window10 table /;
+	"windows updated - $_") for qw/ none plain ping window0 window10 table
+		streams list /;
 
 like(http_end(post('/open-frame')), qr/ 200 .*length:100000:/s,
 	'windows updated - large frames');
