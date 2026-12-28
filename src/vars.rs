@@ -912,7 +912,7 @@ impl Evaluate for Var {
             Var::SslCurves => r.ssl.as_ref()?.curves.clone(),
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
-            Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
+            Var::SslEarlyData => r.ssl.as_ref().filter(|s| s.early && (s.alpn != "h3" || r.requests == 1)).map(|_| "1".to_string())?,
             Var::DocumentRoot => r.shared.files.borrow().as_ref()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |script, index, _| [script, index].concat()),
             Var::FastcgiPathInfo => r.shared.files.borrow().as_ref()?.fastcgi_split(r, |_, _, info| info.to_string()),
