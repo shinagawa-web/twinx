@@ -229,24 +229,28 @@ fn text_of(rest: &[u8]) -> (usize, bool) {
     (text, found.is_some())
 }
 
-pub type Held = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
-
-#[derive(Debug)]
-pub struct Leading { begun: Vec<u8>, held: Held }
+#[derive(Debug, Default)]
+pub struct Leading { begun: Vec<u8>, out: Vec<u8>, held: Vec<u8> }
 
 impl Leading {
-    pub fn new(held: Held) -> Leading { Leading { begun: Vec::new(), held } }
+    pub fn held(&mut self) -> Vec<u8> { std::mem::take(&mut self.held) }
+}
 
-    pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
-        let mut held = self.held.borrow_mut();
-        if !held.is_empty() { return held.extend_from_slice(data) }
+impl crate::http::Through for Leading {
+    fn feed(&mut self, data: &[u8]) {
+        if !self.held.is_empty() { return self.held.extend_from_slice(data) }
         self.begun.extend_from_slice(data);
         let (text, found) = text_of(&self.begun);
-        out.extend(self.begun.drain(..text));
-        if found { *held = std::mem::take(&mut self.begun); }
+        self.out.extend(self.begun.drain(..text));
+        if found { self.held = std::mem::take(&mut self.begun); }
     }
 
-    pub fn end(&mut self, out: &mut Vec<u8>) { out.append(&mut self.begun) }
+    fn end(&mut self) { self.out.append(&mut self.begun) }
+
+    fn next(&mut self) -> crate::http::Next<'_> {
+        let out = std::mem::take(&mut self.out);
+        Box::pin(std::future::ready((!out.is_empty()).then_some(out)))
+    }
 }
 
 fn add_text(pieces: &mut Vec<Piece>, text: &[u8]) {
@@ -400,6 +404,7 @@ pub fn encode(value: &[u8], encoding: Encoding) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::Through;
 
     #[test]
     fn parses_commands_between_text() {
@@ -488,14 +493,22 @@ mod tests {
     fn the_text_before_the_first_command_goes_out_and_the_rest_is_held() {
         for page in ["a<b<!--c<!-", "a<!<!--#echo var=\"x\" -->b<!--#if", "<!--#x -->", ""] {
             for size in 1..=page.len().max(1) {
-                let (held, mut out) = (Held::default(), Vec::new());
-                let mut leading = Leading::new(held.clone());
-                page.as_bytes().chunks(size).for_each(|c| leading.push(c, &mut out));
-                leading.end(&mut out);
+                let (mut leading, mut out) = (Leading::default(), Vec::new());
+                for c in page.as_bytes().chunks(size) {
+                    leading.feed(c);
+                    sent(&mut leading, &mut out);
+                }
+                leading.end();
+                sent(&mut leading, &mut out);
                 let at = page.find("<!--#").unwrap_or(page.len());
-                assert_eq!((&out[..], &held.borrow()[..]), (&page.as_bytes()[..at], &page.as_bytes()[at..]), "{page} by {size}");
+                assert_eq!((&out[..], &leading.held()[..]), (&page.as_bytes()[..at], &page.as_bytes()[at..]), "{page} by {size}");
             }
         }
+    }
+
+    fn sent(through: &mut impl Through, out: &mut Vec<u8>) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        while let std::task::Poll::Ready(Some(piece)) = through.next().as_mut().poll(&mut cx) { out.extend(piece); }
     }
 
     #[test]
