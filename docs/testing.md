@@ -21,6 +21,8 @@ nginx-tests judges the twinx server against nginx 1.30.6 only. `.github/workflow
 - `twinx check`: whether the configuration is accepted, with which errors and warnings, and the warnings and errors nginx logs when it starts.
 - `twinx explain`: the status, redirect or text nginx answers the requests and connections of a case with. Other response headers are not compared.
 
+The same workflow compares the answers of the wasm32 build of the engine with those of the native one on these cases (`harness/nginx-minors/wasm.py`).
+
 twinx's side is the code behind these two commands. The twinx server is never started, so a green run says nothing about what it does with a request: a fault there needs a test in `harness/nginx-tests/extra/`.
 
 ## What CI checks
