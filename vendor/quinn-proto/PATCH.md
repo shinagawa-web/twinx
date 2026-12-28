@@ -229,6 +229,19 @@ before the RESET_STREAM in the next datagram and is logged with 400. quinn
 handles all waiting datagrams before a task can read the stream, and upstream
 then dropped the request, so twinx had nothing to log.
 
+## Change 12: a server's close without an error in the handshake says NO_ERROR (#2759)
+
+`src/connection/mod.rs`, `Connection::close`: when a server closes with code 0
+and no reason before the handshake is complete, the CONNECTION_CLOSE is the one
+of the transport (type 0x1c) with NO_ERROR, in every packet number space. No
+place carries a comment.
+
+### Why
+
+quinn closes a connection dropped in its handshake with the application code 0.
+Upstream sends that as APPLICATION_ERROR in Initial and Handshake packets, while
+nginx sends NO_ERROR when `client_header_timeout` ends a handshake.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`

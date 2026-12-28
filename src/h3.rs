@@ -822,11 +822,13 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         };
         Some((data, handshaking, conn))
     };
+    let limit = crate::http::default_of(&config, listen, true).level.client_header_timeout;
     let shaken = tokio::select! {
         biased;
         h = handshake => h,
         () = seat.reused() => None,
         () = crate::http::shut() => None,
+        () = tokio::time::sleep(limit) => None,
     };
     let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
