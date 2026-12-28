@@ -48,6 +48,7 @@ pub struct Shared {
     pub internal: Cell<bool>,
     pub body_read: Cell<bool>,
     pub preread: Cell<u64>,
+    pub heard: OnceCell<Rc<crate::http::Heard>>,
     pub timedout: Cell<bool>,
     pub reset_timedout: Cell<bool>,
     pub counted: Lent<Counted>,
@@ -134,7 +135,7 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, timedout, reset_timedout, counted, accessed, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
@@ -144,7 +145,7 @@ impl Shared {
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
-        (*config, *unparsed, *completion, *realip, *client) = Default::default();
+        (*config, *unparsed, *completion, *realip, *client, *heard) = Default::default();
         (id.0, held.0, counted.0) = Default::default();
         (referers.unset(), browser.unset(), secure_link.unset(), userid.unset(), uninitialized.unset(), errors.unset(), tables.unset());
     }
@@ -585,6 +586,8 @@ impl Request {
         past.iter_mut().zip(states).for_each(|(past, now)| *past = after(past.as_deref(), now));
     }
 
+    pub fn whole_length(&self) -> usize { self.length + self.shared.heard.get().map_or(0, |heard| heard.bytes.get()) }
+
     pub fn internal(&self) -> bool { self.shared.internal.get() }
 
     pub fn set_internal(&self) { self.shared.internal.set(true) }
@@ -843,7 +846,7 @@ impl Evaluate for Var {
             Var::Uri => r.uri.clone(),
             Var::RequestMethod => r.method.clone(),
             Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.get() } else { s.status }),
-            Var::RequestLength => r.length.to_string(),
+            Var::RequestLength => r.whole_length().to_string(),
             Var::RequestTime => seconds(crate::clock::tick_instant().saturating_duration_since(r.started.instant())),
             Var::BytesSent => s.bytes.to_string(),
             Var::BodyBytesSent => s.body.to_string(),
@@ -1112,7 +1115,7 @@ fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Ve
         Var::RequestUri if !r.request_uri().is_empty() => r.request_uri(),
         Var::Http(name) => match twinx_engine::script::joined_or_only(&r.headers, name, ", ") { Some(Cow::Borrowed(value)) => value, _ => return false },
         Var::Status => return write!(out, "{:03}", if s.status == 0 { r.shared.err_status.get() } else { s.status }).is_ok(),
-        Var::RequestLength => return write!(out, "{}", r.length).is_ok(),
+        Var::RequestLength => return write!(out, "{}", r.whole_length()).is_ok(),
         Var::BytesSent => return write!(out, "{}", s.bytes).is_ok(),
         Var::BodyBytesSent => return write!(out, "{}", s.body).is_ok(),
         Var::RemoteAddr if !crate::unix::is(&r.client(var)) => return write!(out, "{}", r.client(var).ip()).is_ok(),
