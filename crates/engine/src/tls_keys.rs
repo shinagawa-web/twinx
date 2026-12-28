@@ -54,17 +54,21 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
     if let Some((_, der)) = block(key, |name| name == "ENCRYPTED PRIVATE KEY") {
         if let Some(e) = illegal_scrypt(&der) { return Err(e.into()) }
         let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der.as_slice()) else { return Ok(None) };
-        let mut refused = true;
+        let mut last = Err(bad_decrypt(false).into());
         for password in passwords {
-            match info.encryption_algorithm.decrypt(password, info.encrypted_data.as_bytes()) {
-                Ok(plain) if crate::tls_files::der_too_long(&plain) => return Err(broken_pkcs8().into()),
-                Ok(plain) if pkcs8::SecretDocument::try_from(plain.as_slice()).is_ok() => return Ok(Some(("PRIVATE KEY".to_string(), plain))),
-                Ok(_) => refused = false,
-                Err(pkcs8::pkcs5::Error::DecryptFailed) => {}
-                Err(_) => refused = false,
-            }
+            last = match info.encryption_algorithm.decrypt(password, info.encrypted_data.as_bytes()) {
+                Ok(plain) if crate::tls_files::der_too_long(&plain) => Err(broken_pkcs8().into()),
+                Ok(plain) => {
+                    let found = key_content(&plain);
+                    let read = pkcs8::SecretDocument::try_from(plain.as_slice()).is_ok().then(|| ("PRIVATE KEY".to_string(), plain));
+                    if found { return Ok(read) }
+                    Ok(read)
+                }
+                Err(pkcs8::pkcs5::Error::DecryptFailed) => Err(bad_decrypt(password.is_empty()).into()),
+                Err(_) => Ok(None),
+            };
         }
-        return if refused { Err(bad_decrypt(passwords.last().is_some_and(Vec::is_empty)).into()) } else { Ok(None) }
+        return last;
     }
     match legacy_cipher(key).as_deref() {
         Some("IDEA-CBC") => return Err(unsupported_encryption().into()),
@@ -73,9 +77,18 @@ pub fn decrypted(key: &[u8], passwords: &[Vec<u8>]) -> Result<Option<(String, Ve
         _ => {}
     }
     let Some((name, cipher, iv, body)) = legacy(key) else { return Ok(None) };
-    let plain = passwords.iter().find_map(|password| unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body)).ok_or(legacy_bad_decrypt())?;
+    let mut last = None;
+    for password in passwords {
+        last = unpadded(cipher, &bytes_to_key(password, &iv[..8], cipher.size), &iv, &body);
+        if last.as_deref().is_some_and(key_content) { break }
+    }
+    let plain = last.ok_or(legacy_bad_decrypt())?;
     if let Some(e) = crate::tls_files::key_der_error(&name, &plain) { return Err(e.into()) }
     Ok(Some((name, plain)))
+}
+
+fn key_content(der: &[u8]) -> bool {
+    sequence(der).is_some_and(|fields| matches!(fields.first(), Some((0x02, _))))
 }
 
 pub fn illegal_scrypt(der: &[u8]) -> Option<&'static str> {
@@ -1380,6 +1393,30 @@ tLw4Ue1fmw==
         assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\nsecret\n"), None);
         assert_eq!(tried("1.31", LEGACY_SECRET, "wrong-secret\n"), Some("error:1C800064:Provider routines::bad decrypt error:04800065:PEM routines::bad decrypt"));
         assert!(tried("1.18", LEGACY_SECRET, "wrong-secret\n").unwrap().ends_with("PEM_do_header:bad decrypt"));
+    }
+
+    #[test]
+    fn a_wrong_password_with_a_valid_padding_does_not_end_the_search_in_a_pkcs8_key() {
+        for minor in ["1.18", "1.24", "1.25", "1.31"] {
+            for wrong in ["wrong-167", "wrong-222"] {
+                let found = at_nginx(minor, || decrypted(PKCS8_SECRET.as_bytes(), &password_lines(format!("{wrong}\nsecret\n").as_bytes())));
+                assert_eq!(found, decrypted(PKCS8_SECRET.as_bytes(), &[b"secret".to_vec()]), "{minor} {wrong}");
+                assert_eq!(tried(minor, PKCS8_SECRET, &format!("{wrong}\nanother\n")), tried(minor, PKCS8_SECRET, "another\n"), "{minor} {wrong}");
+            }
+            assert_eq!(tried(minor, PKCS8_SECRET, "another\nwrong-167\n"), Some(at_nginx(minor, broken_pkcs8)), "{minor}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_password_with_a_valid_padding_does_not_end_the_search_in_a_legacy_key() {
+        for minor in ["1.18", "1.24", "1.25", "1.31"] {
+            for wrong in ["wrong-24", "wrong-447"] {
+                let found = at_nginx(minor, || decrypted(LEGACY_SECRET.as_bytes(), &password_lines(format!("{wrong}\nsecret\n").as_bytes())));
+                assert_eq!(found, decrypted(LEGACY_SECRET.as_bytes(), &[b"secret".to_vec()]), "{minor} {wrong}");
+                assert_eq!(tried(minor, LEGACY_SECRET, &format!("{wrong}\nanother\n")), tried(minor, LEGACY_SECRET, "another\n"), "{minor} {wrong}");
+            }
+            assert_eq!(tried(minor, LEGACY_SECRET, "another\nwrong-447\n"), tried(minor, LEGACY_SECRET, "wrong-447\n"), "{minor}");
+        }
     }
 
     const RSA_OTHER_SECRET: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
