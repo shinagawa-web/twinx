@@ -1480,6 +1480,11 @@ pub fn hello_ciphers(msg: &[u8]) -> Option<Vec<u16>> {
     Some(msg.get(at + 2..at + 2 + n)?.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
 }
 
+pub fn hello_groups(msg: &[u8]) -> Option<Vec<u16>> {
+    let [hi, lo, groups @ ..] = hello_extension(msg, 10)?? else { return None };
+    Some(groups.get(..usize::from(u16::from_be_bytes([*hi, *lo])))?.chunks_exact(2).map(|g| u16::from_be_bytes([g[0], g[1]])).collect())
+}
+
 pub fn hello_name(msg: &[u8]) -> Option<String> {
     let take = |at: &mut usize, n: usize| { let part = msg.get(*at..*at + n); *at += n; part };
     let u16_at = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
@@ -2141,6 +2146,22 @@ pub(crate) mod tests {
         server.extend_from_slice(&[0, 0x13, 0x03, 0]);
         assert_eq!(hello_ciphers(&server), Some(vec![0x1303]));
         assert_eq!(hello_ciphers(&server[..39]), None);
+    }
+
+    #[test]
+    fn reads_the_groups_of_a_client_hello() {
+        let hello = |extensions: &[u8]| {
+            let mut msg = vec![1, 0, 0, 0, 3, 3];
+            msg.extend_from_slice(&[0; 32]);
+            msg.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0, 0, extensions.len() as u8]);
+            msg.extend_from_slice(extensions);
+            msg[3] = (msg.len() - 4) as u8;
+            msg
+        };
+        assert_eq!(hello_groups(&hello(&[0, 23, 0, 0, 0, 10, 0, 6, 0, 4, 0, 29, 0x1a, 0x1a])), Some(vec![0x001d, 0x1a1a]));
+        assert_eq!(hello_groups(&hello(&[0, 10, 0, 4, 0, 4, 0, 29])), None);
+        assert_eq!(hello_groups(&hello(&[0, 10, 0, 1, 0])), None);
+        assert_eq!(hello_groups(&hello(&[0, 23, 0, 0])), None);
     }
 
     #[test]
