@@ -103,9 +103,9 @@ unlike(http_get('/headers'), qr/SEE-THIS/, 'headers without stream');
 
 like(http_get('/push'), qr/ 502 /, 'push');
 like(http_get('/push0'), qr/ 502 /, 'push without stream');
-unlike(http_get('/push_late'), qr/SEE-THIS/, 'push after headers');
+is(http_get('/push_late'), '', 'push after headers');
 
-unlike(http_get('/zero'), qr/ 200 /, 'data with zero length');
+is(http_get('/zero'), '', 'data with zero length');
 
 is(get('/ok'), 'HEADERS 200 end', 'http2 - answer');
 is(get('/settings_late'), 'HEADERS 200 RST_STREAM 2',
