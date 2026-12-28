@@ -41,10 +41,10 @@ my $port = 8100;
 my $ssl = 'ssl_certificate localhost.crt; ssl_certificate_key localhost.key;';
 
 my @names = (
-	'www.*.com' => 'refused',
-	'www.example.*com' => 'refused',
-	'a.*.*' => 'refused',
-	'*.example.*' => 'refused',
+	'www.*.com' => 'invalid server name or wildcard "www.*.com" on 127.0.0.1:8080',
+	'www.example.*com' => 'invalid server name or wildcard "www.example.*com" on 127.0.0.1:8080',
+	'a.*.*' => 'invalid server name or wildcard "a.*.*" on 127.0.0.1:8080',
+	'*.example.*' => 'invalid server name or wildcard "*.example.*" on 127.0.0.1:8080',
 	'.example.*' => 'accepted',
 	'www.example.*' => 'accepted',
 	'*.example.com' => 'accepted',
@@ -71,14 +71,14 @@ while (my ($name, $conf) = splice @ssl, 0, 2) {
 	is(start($t, $port++, conf("$ssl $conf", ' ssl')), 'accepted', $name);
 }
 
-is(start($t, $port++, conf("$ssl ssl_protocols TLSv9;", ' ssl')), 'refused',
+is(start($t, $port++, conf("$ssl ssl_protocols TLSv9;", ' ssl')), 'invalid value "TLSv9"',
 	'ssl_protocols unknown');
 
 is(start($t, $port++, conf('if ($arg_v = "") { return 204; }')), 'accepted',
 	'if with an empty string');
 is(start($t, $port++, conf('if ($arg_v != "") { return 204; }')), 'accepted',
 	'if with an empty string, negative');
-is(start($t, $port++, conf('if ($arg_v =) { return 204; }')), 'refused',
+is(start($t, $port++, conf('if ($arg_v =) { return 204; }')), 'invalid condition "$arg_v"',
 	'if without a string');
 
 $t->write_file_expand('nginx.conf', <<'END');
@@ -139,6 +139,16 @@ sub conf {
 		. "server { $listen server_name localhost; $ssl } }";
 }
 
+sub refusal {
+	my ($t, $port) = @_;
+	my $d = $t->testdir();
+	my $err = $t->read_file('start.err');
+	my @lines = $err =~ /\[emerg\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/mg;
+
+	s/\Q$d\E/%%TESTDIR%%/g, s/127\.0\.0\.1:$port\b/127.0.0.1:8080/g for @lines;
+	return @lines ? join "\n", @lines : "no [emerg]: $err";
+}
+
 sub start {
 	my ($t, $port, $conf) = @_;
 	my $d = $t->testdir();
@@ -150,13 +160,13 @@ sub start {
 	die "Unable to fork(): $!\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDERR, '>', '/dev/null';
+		open STDERR, '>', "$d/start.err";
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log')
 			or POSIX::_exit(1);
 	}
 
 	for (1 .. 500) {
-		return 'refused' if waitpid($pid, WNOHANG) != 0;
+		return refusal($t, $port) if waitpid($pid, WNOHANG) != 0;
 		last if -s "$d/nginx.pid";
 		select undef, undef, undef, 0.01;
 	}
