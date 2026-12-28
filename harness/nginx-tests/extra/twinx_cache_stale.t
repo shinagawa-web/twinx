@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX ();
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(27);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(33);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -59,6 +59,21 @@ start($t, <<'END');
             proxy_cache_use_stale updating;
             proxy_cache_background_update on;
         }
+        location /timeout {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_read_timeout 1s;
+            proxy_cache_use_stale timeout;
+        }
+        location /invalid {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_read_timeout 1s;
+            proxy_cache_use_stale invalid_header;
+        }
+        location /other {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_read_timeout 1s;
+            proxy_cache_use_stale error;
+        }
         location /revalidate {
             proxy_pass http://127.0.0.1:8081;
             proxy_cache_background_update on;
@@ -71,6 +86,7 @@ my $keep = 'h=Cache-Control:+max-age=60';
 
 state($_) for qw!/plain /updating /failing /lock /both /background!;
 state('/background_connection');
+state($_) for map { ("/${_}_late", "/${_}_bad") } qw/timeout invalid other/;
 state("/error$_?h=Cache-Control:+max-age=1,+stale-if-error=60") for 1 .. 2;
 state('/error3?h=Cache-Control:+max-age=1,+stale-if-error=1');
 state('/revalidate?h=Cache-Control:+max-age=1,+stale-while-revalidate=60');
@@ -115,6 +131,19 @@ is(state("/revalidate?$keep"), 'STALE 1', 'stale-while-revalidate');
 select undef, undef, undef, 0.3;
 
 is(state('/revalidate'), 'HIT 2', 'stale-while-revalidate, updated');
+
+my @late = map { http_start("GET /${_}_late?c=hang HTTP/1.1\r\n"
+	. "Host: localhost\r\nConnection: close\r\n\r\n") } qw/timeout invalid other/;
+
+is(state('/timeout_bad?h=X%01:+a'), '502 EXPIRED', 'use_stale timeout, invalid header');
+is(state('/invalid_bad?h=X%01:+a'), 'STALE 1', 'use_stale invalid_header, invalid header');
+is(state('/other_bad?h=X%01:+a'), '502 EXPIRED', 'use_stale error, invalid header');
+
+@late = map { brief(($_ && http_end($_)) || '') } @late;
+
+is($late[0], 'STALE 1', 'use_stale timeout, timeout');
+is($late[1], '504 EXPIRED', 'use_stale invalid_header, timeout');
+is($late[2], '504 EXPIRED', 'use_stale error, timeout');
 
 is(state('/post', undef, 'POST'), '1', 'post');
 is(state('/post'), 'MISS 2', 'get after post');
@@ -273,6 +302,7 @@ sub answer {
 
 	select undef, undef, undef, $delay if $delay;
 	return if $end eq 'none';
+	return sysread($client, my $rest, 1) if $end eq 'hang';
 
 	my $version = $end eq 'old' ? '1.0' : '1.1';
 	$fields .= $end eq 'chunked' ? "Transfer-Encoding: chunked\x0d\x0a"
