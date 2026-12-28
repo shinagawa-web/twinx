@@ -4,7 +4,7 @@ import sys
 LEAST = 1000
 PATHS = {
     "HTTP/1.1 connections": "5twinx4http10connection",
-    "HTTP/1.1 answers": "5twinx4http8exchange",
+    "HTTP/1.1 answers": "5twinx4http4turn",
     "the proxy": "5twinx4http5proxy",
     "the proxy cache": "5twinx5cache",
     "gzip": "4Gzip4code",
