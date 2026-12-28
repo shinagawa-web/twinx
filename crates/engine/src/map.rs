@@ -94,14 +94,12 @@ fn hostname_or_wildcard(key: &str) -> bool {
 
 pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Result<T, String>) -> Result<Map<T>, String> {
     let source = template(source)?;
-    let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
-    let mut map = Map { source, volatile: false, hostnames, default: None, exact: Keys::default(), heads: Keys::default(), tails: Keys::default(), regexes: Vec::new() };
-    let mut checked = false;
+    let mut map = Map { source, volatile: false, hostnames: false, default: None, exact: Keys::default(), heads: Keys::default(), tails: Keys::default(), regexes: Vec::new() };
     let mut dotted = HashSet::new();
     for d in block {
         let at = &d.at;
         if d.block.is_some() { return Err(format!("unexpected \"{{\" in {at}")) }
-        checked |= d.args.is_empty() && d.name == "hostnames";
+        map.hostnames |= d.args.is_empty() && d.name == "hostnames";
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 { return Err(format!("invalid number of the map parameters in {at}")) }
         let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
@@ -117,12 +115,13 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
             continue
         }
         let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
-        if checked && !hostname_or_wildcard(key) { return Err(format!("invalid hostname or wildcard \"{key}\" in {at}")) }
+        if map.hostnames && !hostname_or_wildcard(key) { return Err(format!("invalid hostname or wildcard \"{key}\" in {at}")) }
         let key = key.to_ascii_lowercase();
-        let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
-        let tail = hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
-        let dot = star.filter(|s| checked && s.1 && !s.0.is_empty()).map(|s| s.0);
-        let same = map.exact.has(&key) || star.is_some_and(|s| map.heads.has(s.0)) || tail.is_some_and(|t| map.tails.has(t));
+        let star = map.hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
+        let tail = map.hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
+        let dot = star.filter(|s| s.1 && !s.0.is_empty()).map(|s| s.0);
+        let whole = tail.is_none() && star.is_none_or(|s| s.0.is_empty());
+        let same = whole && map.exact.has(&key) || star.is_some_and(|s| map.heads.has(s.0)) || tail.is_some_and(|t| map.tails.has(t));
         let taken = same || dot.is_some_and(|k| map.exact.has(k)) || star.is_none() && tail.is_none() && dotted.contains(&key);
         if taken { return Err(format!("conflicting parameter \"{key}\" in {at}")) }
         dotted.extend(dot.map(str::to_string));

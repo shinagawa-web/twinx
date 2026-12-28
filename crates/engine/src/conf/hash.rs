@@ -69,9 +69,10 @@ pub fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<Stri
 
 fn map_keys(map: &Directive) -> HashKeys {
     let entries = map.block.as_deref().unwrap_or_default();
-    let hostnames = entries.iter().any(|e| e.name == "hostnames" && e.args.is_empty());
+    let mut hostnames = false;
     let mut keys = HashKeys::default();
-    for e in entries.iter().filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile")) {
+    for e in entries.iter().filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "include" | "volatile")) {
+        if e.name == "hostnames" { hostnames |= e.args.is_empty(); continue }
         keys.add(e.name.strip_prefix('\\').unwrap_or(&e.name), hostnames);
     }
     keys
