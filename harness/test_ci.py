@@ -1955,6 +1955,20 @@ class ReleaseCounts(unittest.TestCase):
         self.assertTrue(self.failing(nginx, [("-t, a", "not ok"), *twinx]))
         self.assertTrue(self.failing(nginx, [("check, b", "ok")]))
 
+    def test_a_release_stops_when_a_file_fails(self):
+        def written(states):
+            return json.dumps({"files": {DONE: {"planned": len(states), "tests": states}}})
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            (dist / "nginx-tests-nginx-aarch64.json").write_text(written({"1 a": "ok", "2 b": "ok"}))
+            for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
+                                ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
+                (dist / "nginx-tests-twinx-aarch64.json").write_text(written(twinx))
+                done = subprocess.run([sys.executable, release_counts.__file__, str(dist), "aarch64"],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, code)
+                self.assertEqual(DONE in done.stderr, code == 1)
+
     def test_one_failing_of_a_name_that_occurs_twice(self):
         nginx = [("a", "ok"), ("a", "ok")]
         self.assertFalse(self.failing(nginx, nginx))
