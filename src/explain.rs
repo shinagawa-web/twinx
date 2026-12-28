@@ -244,6 +244,8 @@ other request processing gives, the line says \"unevaluated\" and VALUE is
 the value as written. So do the $ssl_* variables for an https URL, but
 $ssl_server_name, which is NAME of -s or else the host of <URL> when it is a
 name, and $ssl_client_verify, which is NONE without ssl_verify_client.
+$server_addr is the address of the listen, or that of <URL> when the listen is
+a wildcard of its family, and \"unevaluated\" when neither names one.
 
 With stream or mail in place of <METHOD>, it says which server of the stream
 or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
@@ -459,6 +461,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     if tls {
         r.ssl = Some(std::sync::Arc::new(session(config, &chosen, ask, host, r.host.as_deref())));
     }
+    if let Some(ip) = connected_to(chosen.on, host) { r.local.set_ip(ip) }
     let client = chosen.asked.client;
     if ask.client.is_some() { r.peer = std::cell::Cell::new(client.map_or(UNKNOWN_CLIENT, |ip| SocketAddr::new(ip, r.peer.get().port()))) }
     let mut lines = vec![server_line(server)];
@@ -486,6 +489,13 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     }
     lines.extend(header_lines(followed.level, r));
     Ok(lines)
+}
+
+fn connected_to(on: &Socket, host: &str) -> Option<IpAddr> {
+    let Socket::Inet(on) = on else { return None };
+    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok()?;
+    let mapped = matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+    (on.ip().is_unspecified() && on.is_ipv4() == ip.is_ipv4() && !mapped).then_some(ip)
 }
 
 fn session(config: &ReadConfig, chosen: &Chosen, ask: &Ask, host: &str, asked: Option<&str>) -> crate::tls::Session {
@@ -772,6 +782,7 @@ fn varies(v: &Var, r: &crate::vars::Request, depth: usize) -> bool {
         | Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio
         | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_) => true,
+        Var::ServerAddr => r.local.ip().is_unspecified(),
         Var::User(name) => r.shared.vars.borrow().get(name).is_some_and(|v| v == UNEVALUATED),
         Var::Args | Var::IsArgs | Var::Arg(_) => r.shared.vars.borrow().get("args").is_some_and(|v| v == UNEVALUATED),
         Var::Set(name, var) => {
@@ -1752,6 +1763,65 @@ mod tests {
         let lines = explained(conf, "GET", "http://a/?q=1", &[]);
         assert!(lines.contains(&"uri t:7 unevaluated".to_string()), "{lines:?}");
         assert_eq!(lines.last().unwrap(), &format!("header t:6 {ADDED_FOR} unevaluated X: $args"));
+    }
+
+    #[test]
+    fn gives_server_addr_the_address_connected_to() {
+        let said = |listen: &str, url: &str| headers_at(listen, "add_header X $server_addr:$server_port;", url);
+        let unknown = " unevaluated X: $server_addr:$server_port";
+        for (listen, url, wanted) in [
+            ("80", "http://192.0.2.1/", " X: 192.0.2.1:80"),
+            ("*:8080", "http://192.0.2.1:8080/", " X: 192.0.2.1:8080"),
+            ("[::]:80", "http://[2001:db8::1]/", " X: 2001:db8::1:80"),
+            ("127.0.0.1:80", "http://a/", " X: 127.0.0.1:80"),
+            ("127.0.0.1:80", "http://192.0.2.1/", " X: 127.0.0.1:80"),
+            ("[::1]:80", "http://a/", " X: ::1:80"),
+            ("80", "http://a/", unknown),
+            ("[::]:80", "http://a/", unknown),
+            ("80", "http://0.0.0.0/", unknown),
+            ("80", "http://[2001:db8::1]/", unknown),
+            ("[::]:80 ipv6only=off", "http://192.0.2.1/", unknown),
+            ("[::]:80 ipv6only=off", "http://[::ffff:192.0.2.1]/", unknown),
+        ] {
+            assert_eq!(said(listen, url), [wanted], "{listen} {url}");
+        }
+        let both = "80; listen 192.0.2.1:80";
+        assert_eq!(said(both, "http://192.0.2.1/"), [" X: 192.0.2.1:80"]);
+        assert_eq!(said(both, "http://192.0.2.2/"), [" X: 192.0.2.2:80"]);
+        assert_eq!(said(both, "http://a/"), [unknown]);
+        let unix = asked_with("server { listen unix:/s;\nadd_header X $server_addr;\n}", "http://192.0.2.1/", &["--unix", "/s"]).unwrap();
+        assert_eq!(unix.last().unwrap(), &format!("header t:4 {ADDED_FOR} X: unix:/s"));
+        let http2 = asked_with("server { listen 80 http2;\nadd_header X $server_addr;\n}", "http://192.0.2.1/", &["--http", "2"]).unwrap();
+        assert_eq!(http2.last().unwrap(), &format!("header t:4 {ADDED_FOR} X: 192.0.2.1"));
+    }
+
+    fn headers_at(listen: &str, body: &str, url: &str) -> Vec<String> {
+        let lines = explained(&format!("server {{ listen {listen};\n{body}\n}}"), "GET", url, &[]);
+        lines.into_iter().filter_map(|l| l.split_once(ADDED_FOR).map(|(_, v)| v.to_string())).collect()
+    }
+
+    #[test]
+    fn reads_server_addr_in_a_table_only_when_it_is_known() {
+        let conf = "map $server_addr $m { default other; 192.0.2.1 own; }\nmap $uri $v { default $server_addr; }\ngeo $server_addr $g { default out; 192.0.2.0/24 in; }\nsplit_clients $server_addr $s { * all; }\nserver { listen 80;\nset $a $server_addr;\nadd_header M $m;\nadd_header V $v;\nadd_header G $g;\nadd_header S $s;\nadd_header A $a;\n}";
+        let said = |url: &str| explained(conf, "GET", url, &[]).into_iter().filter_map(|l| l.split_once(ADDED_FOR).map(|(_, v)| v.trim().to_string())).collect::<Vec<_>>();
+        assert_eq!(said("http://192.0.2.1/"), ["M: own", "V: 192.0.2.1", "G: in", "S: all", "A: 192.0.2.1"]);
+        assert_eq!(said("http://a/"), ["unevaluated M: $m", "unevaluated V: $v", "unevaluated G: $g", "unevaluated S: $s", "unevaluated A: $a"]);
+    }
+
+    #[test]
+    fn uses_server_addr_in_a_directive_only_when_it_is_known() {
+        let conf = "server { listen 80;\nlocation /r {\nreturn 200 $server_addr;\n}\nlocation /w {\nrewrite ^ /to?a=$server_addr last;\n}\nlocation /t {\nroot /usr;\ntry_files $uri /to?a=$server_addr;\n}\nlocation /p {\nproxy_pass http://$server_addr:9000;\n}\nlocation /f {\nfastcgi_param A $server_addr;\nfastcgi_pass 127.0.0.1:9000;\n}\nlocation /to {\nreturn 200 $args;\n}\n}";
+        let said = |url: &str| explained(conf, "GET", url, &[])[2..].to_vec();
+        assert_eq!(said("http://192.0.2.1/r"), ["return t:5 200 192.0.2.1"]);
+        assert_eq!(said("http://a/r"), ["return t:5 unevaluated 200 $server_addr"]);
+        assert_eq!(said("http://192.0.2.1/w").last().unwrap(), "return t:22 200 a=192.0.2.1");
+        assert_eq!(said("http://a/w")[0], "rewrite t:8 unevaluated ^ /to?a=$server_addr last");
+        assert_eq!(said("http://192.0.2.1/t/no-such-file").last().unwrap(), "return t:22 200 a=192.0.2.1");
+        assert_eq!(said("http://a/t/no-such-file")[0], "try_files t:12 unevaluated $uri /to?a=$server_addr");
+        assert_eq!(said("http://192.0.2.1/p")[0], "upstream t:15 http://192.0.2.1:9000");
+        assert_eq!(said("http://a/p")[..2], ["upstream t:15 unevaluated http://$server_addr:9000", "uri t:15 unevaluated"]);
+        assert_eq!(said("http://192.0.2.1/f")[1], "fastcgi_param t:18 A: 192.0.2.1");
+        assert_eq!(said("http://a/f")[1], "fastcgi_param t:18 unevaluated A: $server_addr");
     }
 
     #[test]
