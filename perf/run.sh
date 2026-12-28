@@ -136,11 +136,7 @@ build() {
   rm -rf "$src" && mkdir -p "$src" "$cache/cargo" "$cache/target"
   # Dated now (-m): cargo takes a source older than the last build in target/ as built.
   tar -xzmf "$1" -C "$src" --strip-components 1
-  docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target "${lto[@]}" --tmpfs /tmp:rw,exec \
-    -v "$PWD/$cache/cargo:/cargo" -v "$PWD/$cache/target:/target" -v "$PWD/$src:/src" -w /src \
-    "$rust_image" cargo build --release --locked -q
-  cp "$cache/target/release/twinx" "$2"
+  "$src/packaging/pgo/build.sh" "$rust_image" "$src" "$2"
   echo "$settings:$3" > "$2.built"
 }
 binary=$work/twinx
