@@ -28,13 +28,15 @@ $t->run();
 my $pid = $t->read_file('nginx.pid') =~ /(\d+)/ ? $1 : 0;
 
 ok(reload($t, $pid, 'first', zones('3m', '$uri')), 'first reload');
+retired($t);
 my $first = mapped($pid);
-cmp_ok($first, '>', 10 * 2 ** 20, 'zones are mapped');
+cmp_ok($first, '>', 10 * 2 ** 20, 'zones are mapped')
+	or warn "mapped $first\n";
 
 for my $size (qw/4m 5m 6m/) {
 	reload($t, $pid, $size, zones($size, '$uri'));
 	reload($t, $pid, "after $size", zones('3m', '$uri'));
-	is(settled($pid, $first), $first, "mappings after $size");
+	same($pid, $first, "mappings after $size");
 }
 
 like(http_get('/'), qr/ 200 /, 'limit first');
@@ -46,13 +48,30 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 like($t->read_file('error.log'), qr/\[emerg\].*"kept"/, 'refused');
-is(settled($pid, $first), $first, 'mappings after refused');
+same($pid, $first, 'mappings after refused');
 
 ok(reload($t, $pid, 'again', zones('3m', '$uri')), 'reload after refused');
 like(http_get('/'), qr/ 503 /, 'zone in use kept');
 
 reload($t, $pid, 'none', '');
-cmp_ok(settled($pid, 0), '<', 2 ** 20, 'mappings without zones');
+my $none = settled($pid, 2 ** 20 - 1);
+cmp_ok($none, '<', 2 ** 20, 'mappings without zones')
+	or warn "mapped $none, with zones $first\n";
+
+sub retired {
+	my ($t) = @_;
+	for (1 .. 100) {
+		return if $t->read_file('error.log') =~ /gracefully shutting down/;
+		select undef, undef, undef, 0.1;
+	}
+	warn "no old worker shuts down\n";
+}
+
+sub same {
+	my ($pid, $first, $name) = @_;
+	my $now = settled($pid, $first);
+	is($now, $first, $name) or warn "$name: mapped $now, expected $first\n";
+}
 
 sub mapped {
 	my ($pid) = @_;
@@ -67,7 +86,7 @@ sub mapped {
 sub settled {
 	my ($pid, $most) = @_;
 	my $now;
-	for (1 .. 20) {
+	for (1 .. 100) {
 		$now = mapped($pid);
 		last if $now <= $most;
 		select undef, undef, undef, 0.1;
