@@ -3,6 +3,8 @@
 use warnings;
 use strict;
 
+use IO::Select;
+use IPC::Open3;
 use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
@@ -80,7 +82,7 @@ for my $case (@cases) {
 	my ($suite, $command, $name) = @$case;
 
 	my $before = tls_stat();
-	my $out = exchange($d, port(8443), $suite, $command);
+	my $out = exchange(port(8443), $suite, $command);
 	my $after = tls_stat();
 
 	diag(join ' ', map { "$_=" . delta($before, $after, $_) }
@@ -113,25 +115,38 @@ sub delta {
 }
 
 sub exchange {
-	my ($dir, $port, $suite, $command) = @_;
-	my $file = "$dir/s_client.out";
-	open my $in, '|-', "openssl s_client -connect 127.0.0.1:$port "
-		. "-tls1_3 -msg -ciphersuites $suite -servername localhost "
-		. ">$file 2>&1"
-		or return '';
-	select((select($in), $| = 1)[0]);
+	my ($port, $suite, $command) = @_;
+	my $limit = 30;
+
+	my $pid = open3(my $in, my $out, undef, 'openssl', 's_client',
+		'-connect', "127.0.0.1:$port", '-tls1_3', '-msg',
+		'-ciphersuites', $suite, '-servername', 'localhost');
+
 	my $request = "GET /index.html HTTP/1.1\r\nHost: localhost\r\n";
-	select undef, undef, undef, 1;
-	print $in "$request\r\n";
-	select undef, undef, undef, 1;
-	print $in "$command\n";
-	select undef, undef, undef, 1;
-	print $in "${request}Connection: close\r\n\r\n";
-	select undef, undef, undef, 1;
-	close $in;
-	open my $fh, '<', $file or return '';
-	local $/;
-	my $out = <$fh>;
-	close $fh;
-	return $out;
+	my @steps = (
+		[qr/^<<< .*, Finished$/m, "$request\r\n"],
+		[qr/SEE-THIS/, "$command\n"],
+		[qr/KEYUPDATE/, "${request}Connection: close\r\n\r\n"],
+	);
+
+	local $SIG{PIPE} = 'IGNORE';
+	my $select = IO::Select->new($out);
+	my $deadline = time() + $limit;
+	my $output = '';
+
+	while (1) {
+		my $left = $deadline - time();
+		if ($left <= 0 || !$select->can_read($left)) {
+			kill 'KILL', $pid;
+			waitpid($pid, 0);
+			die "s_client $suite did not end in $limit s:\n$output";
+		}
+		last unless sysread($out, $output, 4096, length $output);
+		while (@steps && $output =~ $steps[0][0]) {
+			syswrite($in, (shift @steps)->[1]);
+		}
+	}
+
+	waitpid($pid, 0);
+	return $output;
 }
