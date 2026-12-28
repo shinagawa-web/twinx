@@ -1042,9 +1042,9 @@ OfAYpYz4EPd/tye6KhptveyRzV3hvozxjH3+R9QHlA8=
         assert_eq!(compared("1.28", RSA_CERT, ED_KEY), None);
     }
 
-    struct Given(Vec<(&'static str, &'static str)>);
+    struct Given<'a>(Vec<(&'static str, &'a str)>);
 
-    impl crate::config::Files for Given {
+    impl crate::config::Files for Given<'_> {
         fn read(&self, path: &std::path::Path) -> Result<(Vec<u8>, impl Sized), String> {
             self.bytes(path, None).map(|d| (d, ())).map_err(|_| "missing".to_string())
         }
@@ -1196,6 +1196,74 @@ UtQeiBow3GxSREwdFfAAAAAAEC
                     assert_eq!(read(&text, "wrong\n"), read(secret, "wrong\n"), "{minor}");
                     assert!(other(secret).is_err());
                     assert_eq!(other(&text), other(secret), "{minor}");
+                }
+            }
+        }
+    }
+
+    fn cut(pem: &str) -> &str {
+        &pem[..pem.rfind("-----END ").unwrap()]
+    }
+
+    fn other_end(pem: &str) -> String {
+        format!("{}-----END OTHER-----\n", cut(pem))
+    }
+
+    fn loaded_with(minor: &str, cert: &str, key: &str, password: Option<&str>) -> Result<(), String> {
+        use crate::tls_files::{Kind, Load};
+        let files = Given(vec![("/c/f.crt", cert), ("/c/f.key", key), ("/c/pw", password.unwrap_or_default())]);
+        let given = vec![(Kind::Certificate, "/c/f.crt".into(), "t.conf:3".to_string()), (Kind::Key, "/c/f.key".into(), "t.conf:4".to_string())];
+        at_nginx(minor, || Load { prefix: "/p".into(), module: "", files: given, passwords: password.map(|_| "/c/pw".into()), stapling: None }.check(&files, &crate::conf::tests::Literals, &mut Vec::new()).map(|_| ()))
+    }
+
+    const SHORT_HEADER: &str = "error:0908F070:PEM routines:get_header_and_data:short header";
+    const BAD_END_OLD: &str = "error:0908F066:PEM routines:get_header_and_data:bad end line";
+    const BAD_END_NEW: &str = "error:04800066:PEM routines::bad end line";
+    const UNSUPPORTED: &str = "error:1E08010C:DECODER routines::unsupported:No supported data to decode. Input type: PEM";
+
+    #[test]
+    fn a_certificate_without_its_end_line_is_refused_as_by_each_openssl() {
+        let begin = "-----BEGIN CERTIFICATE-----";
+        let half = format!("{}-----END CERTIFICATE\n", cut(RSA_2048));
+        for (minor, missing, bad) in [("1.18", SHORT_HEADER, BAD_END_OLD), ("1.20", BAD_END_OLD, BAD_END_OLD), ("1.24", BAD_END_OLD, BAD_END_OLD), ("1.25", BAD_END_NEW, BAD_END_NEW), ("1.30", BAD_END_NEW, BAD_END_NEW)] {
+            for (text, e) in [(cut(RSA_2048), missing), (cut(RSA_2048).trim_end(), missing), (begin, missing), (cut(RSA_2048_KEY), missing), (&other_end(RSA_2048), bad), (&half, bad), (&format!("{}\n\n", cut(RSA_2048)), bad)] {
+                for (before, call) in [("", "PEM_read_bio_X509_AUX()"), (RSA_2048, "PEM_read_bio_X509()")] {
+                    for password in [None, Some("secret\n")] {
+                        assert_eq!(loaded_with(minor, &format!("{before}{text}"), RSA_2048_KEY, password), Err(format!("cannot load certificate \"/c/f.crt\": {call} failed (SSL: {e})")), "{minor} {before} {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_end_line_is_refused_as_by_each_openssl() {
+        for (minor, missing, bad) in [("1.18", SHORT_HEADER, BAD_END_OLD), ("1.20", BAD_END_OLD, BAD_END_OLD), ("1.24", BAD_END_OLD, BAD_END_OLD), ("1.25", UNSUPPORTED, UNSUPPORTED), ("1.30", UNSUPPORTED, UNSUPPORTED)] {
+            for key in [RSA_2048_KEY, RSA_KEY_SECRET, RSA_KEY_DES3_SECRET] {
+                for (text, e) in [(cut(key).to_string(), missing), (cut(key).trim_end().to_string(), missing), (format!("{RSA_2048}{}", cut(key)), missing), (other_end(key), bad), (format!("{}{RSA_2048}", cut(key)), bad)] {
+                    for password in [None, Some("secret\n")] {
+                        assert_eq!(loaded_with(minor, RSA_2048, &text, password), Err(format!("cannot load certificate key \"/c/f.key\": PEM_read_bio_PrivateKey() failed (SSL: {e})")), "{minor} {password:?} {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_without_its_end_line_beside_a_whole_key_is_passed_over_where_nginx_does() {
+        for minor in ["1.18", "1.24", "1.25", "1.30"] {
+            for password in [None, Some("secret\n")] {
+                for later in [cut(RSA_2048), cut(RSA_KEY_DES3_SECRET), &other_end(RSA_2048)] {
+                    assert_eq!(loaded_with(minor, RSA_2048, &format!("{RSA_2048_KEY}{later}"), password), Ok(()), "{minor} {later}");
+                }
+                for first in [cut(RSA_KEY_SECRET), cut(RSA_KEY_DES3_SECRET), cut(LEGACY_SECRET)] {
+                    let read = |key: &str| loaded_with(minor, RSA_2048, &format!("{first}{RSA_2048}{key}"), password);
+                    if minor < "1.25" {
+                        assert!(read(RSA_2048_KEY).unwrap_err().contains(BAD_END_OLD), "{minor} {first}");
+                    } else {
+                        assert_eq!(read(RSA_2048_KEY), Ok(()), "{minor} {first}");
+                        assert!(read(RSA_2048_OTHER).unwrap_err().contains("key values mismatch"), "{minor} {first}");
+                    }
                 }
             }
         }
