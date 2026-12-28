@@ -561,8 +561,8 @@ impl Chosen<'_> {
         if self.adds_slash || self.status.is_some() { return out }
         if let Some(own) = self.location { out.extend(script(route::limited(&own.level, &self.asked.method).unwrap_or(&own.level))) }
         out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
-        let passes = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some();
-        if self.uri.ends_with('/') && !passes { out.extend(self.settings().into_iter().filter(|s| s.name == "index")) }
+        let answers = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some() || l.stub_status || l.empty_gif;
+        if self.uri.ends_with('/') && !answers { out.extend(self.settings().into_iter().filter(|s| s.name == "index")) }
         out
     }
 }
@@ -1431,6 +1431,13 @@ server { listen 9000; server_name star.a; return a; }
         assert!(!said(post.settings()).iter().chain(&said(post.not_evaluated())).any(|s| s.contains("try_files")), "{:?} {:?}", post.settings(), post.not_evaluated());
         let dir = choose(&a.config, &ask("a", "GET", "/d/x")).unwrap().ok().unwrap();
         assert_eq!(said(dir.not_evaluated()), ["t:7 rewrite ^/o /n"]);
+    }
+
+    #[test]
+    fn leaves_no_index_open_where_stub_status_or_empty_gif_answers() {
+        let a = accepted("server {\nlisten 80;\nlocation /s/ { stub_status; }\nlocation /g/ { empty_gif; }\nlocation /d/ { }\n}");
+        let open = |target: &str| choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().not_evaluated().len();
+        assert_eq!([open("/s/"), open("/g/"), open("/d/")], [0, 0, 1]);
     }
 
     #[test]
