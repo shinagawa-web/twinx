@@ -158,6 +158,40 @@ pub fn parse_at_ends(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: im
     parsed
 }
 
+pub fn absolute_refused(line: &[u8], ended: bool) -> bool {
+    let skip = |b: &[u8], allowed: fn(u8) -> bool| b.iter().take_while(|c| allowed(**c)).count();
+    let method = skip(line, |c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
+    let spaces = skip(&line[method..], |c| c == b' ');
+    let rest = &line[method + spaces..];
+    if method == 0 || spaces == 0 || !rest.first().is_some_and(u8::is_ascii_alphabetic) { return false }
+    if &line[..method] == b"CONNECT" && since("1.29") { return false }
+    let mut rest = &rest[skip(rest, |c| c.is_ascii_alphanumeric() || b"+-.".contains(&c))..];
+    for mark in b"://" {
+        match rest.split_first() {
+            None => return ended,
+            Some((c, after)) if c == mark => rest = after,
+            Some(_) => return true,
+        }
+    }
+    if rest.first() == Some(&b'[') {
+        rest = &rest[1 + skip(&rest[1..], |c| c.is_ascii_alphanumeric() || b":-._~!$&'()*+,;=".contains(&c))..];
+        match rest.split_first() {
+            None => return ended,
+            Some((b']', after)) => rest = after,
+            Some(_) => return true,
+        }
+    } else {
+        rest = &rest[skip(rest, |c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')..];
+    }
+    if let Some((b':', after)) = rest.split_first() { rest = &after[skip(after, |c| c.is_ascii_digit())..]; }
+    match rest.first() {
+        None => ended,
+        Some(b'/' | b' ') => false,
+        Some(b'?') => before("1.19"),
+        Some(_) => true,
+    }
+}
+
 fn plain_line(line: &str) -> Option<(&str, &str, &str)> {
     let (method, target) = line.strip_suffix(" HTTP/1.1")?.split_once(' ')?;
     (!method.is_empty() && !target.is_empty() && !target.as_bytes().contains(&b' ')).then_some((method, target, "HTTP/1.1"))
@@ -179,7 +213,7 @@ fn plain_path(target: &str) -> Option<usize> {
 }
 
 fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, authority: Option<Authority>, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
-    if to.line.starts_with([' ', '\t']) { return Err(400); }
+    if to.line.starts_with([' ', '\t']) || !h2 && absolute_refused(to.line.as_bytes(), true) { return Err(400); }
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
     let (method, target, version) = if let Some(plain) = plain_line(to.line) { plain } else if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
         match [(); 4].map(|()| words.next()) { [Some(m), Some(t), Some(v), None] => (m, t, v), [Some(m @ "GET"), Some(t), None, _] => (m, t, ""), _ => return Err(400) }
@@ -241,9 +275,8 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
     if h2 && !target.starts_with('/') { return Err(400); }
     let path = match (!target.starts_with('/')).then(|| target.split_once("://")).flatten() {
         Some((_, rest)) => {
-            let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+            let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
             *to.host = Some(valid_host(authority).ok_or(400u16)?);
-            if path.starts_with('?') && before("1.19") { return Err(400); }
             if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
         }
         _ => target.to_string(),
@@ -580,6 +613,26 @@ mod tests {
                 assert_eq!(&again, fresh);
                 recycle(|spare| again.1.into_iter().chain(again.2.into_iter().flat_map(|(n, v)| [n, v])).for_each(|text| spare.keep(text)));
             }
+        }
+    }
+
+    #[test]
+    fn characters_of_an_absolute_uri_are_checked_as_they_come() {
+        for minor in ["1.18", "1.20", "1.22", "1.28", "1.30", "1.31"] {
+            at(minor, || {
+                for bad in ["ht!tp://a/", "ht_tp://a/", "http:/a", "http:a", "http /", "http://a_b/", "http://a*b/", "http://a%62/", "http://u@a/", "http://a#b", "http://a:8x/", "http://[::1/", "http://[::1]a/", "http://[a%b]/"] {
+                    assert!(absolute_refused(format!("GET {bad}").as_bytes(), false), "{minor} {bad}");
+                }
+                for good in ["/a_b", "http://a/_", "h+t-t.p2://A-b.c/", "http://a:/", "http://a:80 HTTP/1.1", "http://[::1]:8/", "http://[v1.a_~!$&'()*+,;=]/", "http:///", "*"] {
+                    assert!(!absolute_refused(format!("GET {good}").as_bytes(), true), "{minor} {good}");
+                }
+                for part in ["ht", "http:", "http://", "http://a", "http://[:", "http://[::1]", "http://a:8"] {
+                    assert_eq!([false, true].map(|ended| absolute_refused(format!("GET {part}").as_bytes(), ended)), [false, true], "{minor} {part}");
+                }
+            });
+        }
+        for (minor, refused) in [("1.28", true), ("1.29", false)] {
+            assert_eq!(at(minor, || absolute_refused(b"CONNECT a:80 HTTP/1.1", true)), refused, "{minor}");
         }
     }
 

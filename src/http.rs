@@ -811,7 +811,7 @@ fn http09(line: &[u8]) -> bool {
     let asked = line.strip_suffix(b" HTTP/1.1\r\n").unwrap_or_default();
     let method = asked.iter().take_while(|c| !c.is_ascii_whitespace()).count();
     if method > 0 && asked.get(method + 1).is_some_and(|c| !c.is_ascii_whitespace()) { return false }
-    !blank_first(line) && line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).take(3).count() == 2
+    !blank_first(line) && line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).take(3).count() == 2 && !twinx_engine::request::absolute_refused(line, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,7 +1063,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if empty > 0 { scan = Scan::default() }
             let preface = requests == 1 && ssl.is_none() && !to_https && !buf.is_empty() && buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && http2(config, listen, default) && !matches!(stream, Stream::Pipe(_));
             let end = if preface { None } else { noted_end(&buf, &mut ends) };
-            if blank_first(&buf) { break (end.unwrap_or(buf.len()), None, 0, None) }
+            if blank_first(&buf) || origin.is_none() && twinx_engine::request::absolute_refused(&buf, false) { break (end.unwrap_or(buf.len()), None, 0, None) }
             let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0, None),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX), None),
@@ -1230,9 +1230,10 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let parsed = parsed.and_then(|()| cert_error(server.level.ssl_verify_client, r.ssl.as_deref()));
         if !Arc::ptr_eq(&r.server_name, &server.name) { r.server_name = server.name.clone(); }
         if let Some(left @ (Gone::Closed | Gone::Failed(_) | Gone::Broken)) = gone { log_gone(&server.level, &r, left, line_read); }
-        if origin.is_none() && blank_first(r.line.as_bytes()) {
+        let wrong = if origin.is_some() { None } else if blank_first(r.line.as_bytes()) { Some("method") } else if gone.is_none() && overflowed.is_none() && twinx_engine::request::absolute_refused(r.line.as_bytes(), true) { Some("request") } else { None };
+        if let Some(wrong) = wrong {
             r.length = 0;
-            log_at(&server.level, &r, "info", &format!("client sent invalid method while reading client {}request line", if r.pipelined { "pipelined " } else { "" }), "");
+            log_at(&server.level, &r, "info", &format!("client sent invalid {wrong} while reading client {}request line", if r.pipelined { "pipelined " } else { "" }), "");
         }
         if second || many {
             if many { log_too_many_headers(&server.level, &r, origin.as_ref().is_some_and(|o| r.headers.iter().rev().take(o.made).any(|h| h.0.eq_ignore_ascii_case("host")))); } else { log_second_proxy_authorization(&server.level, &r); }
@@ -10062,7 +10063,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_line_of_two_words_is_http_0_9() {
-        for (line, short) in [("GET /\r\n", true), ("GET / HTTP/1.1\r\n", false), ("GET HTTP/1.1\r\n", true), ("GET  HTTP/1.1\r\n", true), (" GET HTTP/1.1\r\n", false), ("\tGET /\r\n", false),
+        for (line, short) in [("GET /\r\n", true), ("GET / HTTP/1.1\r\n", false), ("GET HTTP/1.1\r\n", false), ("GET  HTTP/1.1\r\n", false), ("GET http://a_b/\r\n", false), ("GET http://a/\r\n", true), (" GET HTTP/1.1\r\n", false), ("\tGET /\r\n", false),
             (" GET / HTTP/1.1\r\n", false), ("GET  / HTTP/1.1\r\n", false), (" HTTP/1.1\r\n", false), ("GET / HTTP/1.1\n", false), ("GET \t HTTP/1.1\r\n", true), ("GET /a b HTTP/1.1\r\n", false)] {
             assert_eq!(http09(line.as_bytes()), short, "{line:?}");
         }
