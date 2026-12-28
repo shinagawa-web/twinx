@@ -3022,6 +3022,12 @@ type Flow<'a> = Rc<Passings<'a>>;
 struct Flushed { total: usize, sent: usize, postpone: u64, chunked: bool, held: bool }
 
 impl Flushed {
+    fn out(&mut self, length: usize) {
+        let (mut size, mut tail) = (Vec::new(), Vec::new());
+        in_chunk(self.chunked, length, &mut size, &mut tail);
+        self.add(size.len() + length + tail.len());
+    }
+
     fn add(&mut self, length: usize) {
         self.total += length;
         if !self.held && (self.total - self.sent) as u64 >= self.postpone { self.sent = self.total; }
@@ -3030,11 +3036,7 @@ impl Flushed {
     fn follow(&mut self, flow: &Passings, unsent: bool) {
         for step in flow.take() {
             match step {
-                Passing::Out(n) if n > 0 && !unsent => {
-                    let (mut size, mut tail) = (Vec::new(), Vec::new());
-                    in_chunk(self.chunked, n, &mut size, &mut tail);
-                    self.add(size.len() + n + tail.len());
-                }
+                Passing::Out(n) if n > 0 && !unsent => self.out(n),
                 Passing::Out(_) => {}
                 Passing::Log(late) => late.write(self.sent),
                 Passing::Sub(flow) => self.follow(&flow, unsent),
@@ -3205,50 +3207,92 @@ fn sent_page((level, r): (&Level, &Request), got: Result<Vec<u8>, Failure>) -> O
     got.ok()
 }
 
-struct SsiRead<'a, 's> { server: &'s Server, at: (&'a Level, &'a Request), sent: Sent, vars: &'a RefCell<crate::ssi::Vars>, page: Page<'a>, parser: crate::ssi::Parser, first: Option<Include<'a, 's>>, held: Vec<crate::ssi::Piece> }
+struct SsiRead<'a, 's> {
+    server: &'s Server,
+    at: (&'a Level, &'a Request),
+    sent: Sent,
+    vars: &'a RefCell<crate::ssi::Vars>,
+    page: Page<'a>,
+    parser: crate::ssi::Parser,
+    held: std::collections::VecDeque<crate::ssi::Piece>,
+    running: std::collections::VecDeque<Running<'a, 's>>,
+    flushed: Flushed,
+    failed: Option<Failure>,
+}
+
+struct Running<'a, 's> { before: Vec<u8>, include: Include<'a, 's>, got: Option<Result<Vec<u8>, Failure>> }
 
 impl<'a, 's: 'a> SsiRead<'a, 's> {
-    fn new(server: &'s Server, at: (&'a Level, &'a Request), sent: Sent, vars: &'a RefCell<crate::ssi::Vars>) -> SsiRead<'a, 's> {
-        SsiRead { server, at, sent, vars, page: Page::new(), parser: crate::ssi::Parser::new(at.0.ssi_value_length), first: None, held: Vec::new() }
+    fn new(server: &'s Server, at: (&'a Level, &'a Request), sent: Sent, vars: &'a RefCell<crate::ssi::Vars>, flushed: Flushed) -> SsiRead<'a, 's> {
+        SsiRead { server, at, sent, vars, page: Page::new(), parser: crate::ssi::Parser::new(at.0.ssi_value_length), held: Default::default(), running: Default::default(), flushed, failed: None }
     }
 
-    fn take(&mut self, pieces: Vec<crate::ssi::Piece>) {
-        let mut pieces = pieces.into_iter();
-        while self.first.is_none() && let Some(piece) = pieces.next() {
-            self.first = self.page.take(self.server, (self.at.0, self.at.1, &self.sent), self.vars, piece);
-            if self.page.dates.failed.get() { return self.page.out.clear() }
+    fn take(&mut self) {
+        while self.failed.is_none() && !self.running.back().is_some_and(|last| last.include.wait || last.include.set.is_some()) && let Some(piece) = self.held.pop_front() {
+            let include = self.page.take(self.server, (self.at.0, self.at.1, &self.sent), self.vars, piece);
+            if self.page.dates.failed.get() { return self.fail(None) }
+            if let Some(include) = include { self.running.push_back(Running { before: std::mem::take(&mut self.page.out), include, got: None }); }
         }
-        self.held.extend(pieces);
     }
 
-    async fn rest(self: Box<Self>, resp: &mut Response, flow: &Passings<'s>) -> Option<Vec<u8>> {
-        let SsiRead { server, at, vars, page, parser, first, held, .. } = *self;
-        if page.dates.failed.get() { return None }
-        let left = if first.is_some() { parser.finish() } else { Vec::new() };
-        let lent = lend(resp);
-        let got = ssi_from(server, (at.0, at.1, &lent.0), (page, first, held.into_iter().chain(left)), vars, flow).await;
-        give_back(resp, lent);
-        sent_page(at, got)
+    fn fail(&mut self, why: Failure) {
+        self.running.clear();
+        self.held.clear();
+        self.page.out.clear();
+        self.failed = Some(why);
+    }
+
+    fn poll_first(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        use std::task::Poll;
+        for run in self.running.iter_mut().filter(|run| run.got.is_none()) {
+            if let Poll::Ready(got) = run.include.body.as_mut().poll(cx) { run.got = Some(got); }
+        }
+        let first = self.running.front().and_then(|run| run.got.as_ref());
+        if first.is_some_and(|got| got.is_ok()) || self.running.iter().all(|run| run.got.is_some()) { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    async fn piece(&mut self) -> Option<Vec<u8>> {
+        loop {
+            self.take();
+            let before = self.running.front_mut().map_or(&mut self.page.out, |run| &mut run.before);
+            if !before.is_empty() {
+                let out = std::mem::take(before);
+                self.flushed.out(out.len());
+                return Some(out)
+            }
+            if self.running.is_empty() { return None }
+            std::future::poll_fn(|cx| self.poll_first(cx)).await;
+            let Running { include, got, .. } = self.running.pop_front()?;
+            self.flushed.follow(&include.steps, include.set.is_some());
+            match (got?, include.set) {
+                (Ok(value), Some(name)) => self.vars.borrow_mut().set(&name, value),
+                (Ok(body), None) if body.is_empty() => {}
+                (Ok(body), None) => return Some(body),
+                (Err(why), _) => {
+                    for run in &self.running { self.flushed.follow(&run.include.steps, run.include.set.is_some()); }
+                    self.fail(why);
+                }
+            }
+        }
+    }
+
+    async fn rest(mut self: Box<Self>) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(piece) = self.piece().await { out.extend(piece); }
+        sent_page(self.at, self.failed.take().map_or(Ok(out), Err))
     }
 }
 
 impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
     fn feed(&mut self, data: &[u8]) {
-        if self.page.dates.failed.get() { return }
-        let pieces = self.parser.feed(data);
-        self.take(pieces);
+        if self.failed.is_none() { self.held.extend(self.parser.feed(data)); }
     }
 
     fn end(&mut self) {
-        if self.page.dates.failed.get() { return }
-        let pieces = std::mem::replace(&mut self.parser, crate::ssi::Parser::new(0)).finish();
-        self.take(pieces);
+        if self.failed.is_none() { self.held.extend(std::mem::replace(&mut self.parser, crate::ssi::Parser::new(0)).finish()); }
     }
 
-    fn next(&mut self) -> Next<'_> {
-        let out = std::mem::take(&mut self.page.out);
-        Box::pin(std::future::ready((!out.is_empty()).then_some(out)))
-    }
+    fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 }
 
 type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Failure>> + 'a>>;
@@ -3265,12 +3309,13 @@ async fn ssi_answered<'a>(server: &'a Server, at: (&Level, &Request), resp: &mut
 async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: &Sent, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
     let mut parser = crate::ssi::Parser::new(level.ssi_value_length);
     let pieces = parser.feed(&body).into_iter().chain(parser.finish());
-    ssi_from(server, (level, r, sent), (Page::new(), None, pieces), vars, flow).await
+    ssi_from(server, (level, r, sent), pieces, vars, flow).await
 }
 
-async fn ssi_from<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), (mut page, mut first, mut pieces): (Page<'a>, Option<Include<'a, 's>>, impl Iterator<Item = crate::ssi::Piece>), vars: &'a RefCell<crate::ssi::Vars>, flow: &Passings<'s>) -> Result<Vec<u8>, Failure> {
-    while let Some(include) = first.take().map(Some).or_else(|| Some(page.take(server, (level, r, sent), vars, pieces.next()?))) {
-        match include {
+async fn ssi_from<'a, 's: 'a>(server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), pieces: impl Iterator<Item = crate::ssi::Piece>, vars: &'a RefCell<crate::ssi::Vars>, flow: &Passings<'s>) -> Result<Vec<u8>, Failure> {
+    let mut page = Page::new();
+    for piece in pieces {
+        match page.take(server, (level, r, sent), vars, piece) {
             Some(Include { body, set: None, wait: false, steps }) => {
                 flow.borrow_mut().extend([Passing::Out(page.out.len() - page.passed), Passing::Sub(steps)]);
                 page.passed = page.out.len();
@@ -5073,7 +5118,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     let mut reading = flow.as_ref().filter(|_| streamed_ssi && !silent).map(|flow| {
         let sent = lend(&mut Response { generated: resp.generated, refused: resp.refused, ..copy(&resp) }).0;
-        Box::new(SsiRead::new(server, (level, r), sent, &flow.2))
+        Box::new(SsiRead::new(server, (level, r), sent, &flow.2, flushed((level, r), &resp, (chunked, h2), head_len, out.len())))
     });
     let later = before.is_some() || reading.is_some();
     let ended = |resp: &Response, to: &mut Vec<u8>| if later { Vec::new() } else { ending(resp, to) };
@@ -5115,7 +5160,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if later {
         data += before.as_ref().map_or(0, |b| b.len()).min(body);
         if written && (!cut || before.is_none() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
-            let after = match &flow { Some(flow) if let Some(reading) = reading.take() => Box::pin(reading.rest(&mut resp, &flow.0)).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
+            let after = match &flow { Some(flow) if let Some(reading) = reading.take() => Box::pin(reading.rest()).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
             if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(&flow.0, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
@@ -5728,7 +5773,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             }
             let mut begun = false;
             loop {
-                let given = match &mut through { Some(t) => t.next().await, None => None };
+                let given = match &mut through { Some(t) => unless_aborted(level, stream, t.next()).await?, None => None };
                 let part: &[u8] = if through.is_some() { given.as_deref().unwrap_or_default() } else if let Some(c) = &coder { c.ready() } else if owned { &lent } else { &incoming.buffers.data[..end] };
                 in_chunk(chunked, part.len(), &mut size, &mut tail);
                 if let Some(ending) = ending.take_if(|_| last && given.is_none()) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
@@ -9082,25 +9127,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_ssi_page_goes_out_as_it_is_read_up_to_the_first_include() {
-        let text = "events { } http { server { location / { ssi on; return 200; } } }";
+    fn an_ssi_page_goes_out_as_it_is_read() {
+        let text = "events { } http { server { location / { ssi on; return 200; } location /i { return 200 [$arg_a]; } } }";
         let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (server, r) = (&config.servers[0], request("GET / HTTP/1.0\n\n").1);
         let begun = r#"a<b<!--#set var="v" value="1" --><!--#echo var="v" --><!--#if expr="$v" -->yes<!--#else -->no<!--#endif -->c"#;
-        let include = r#"<!--#include virtual="/i" -->"#;
-        for (page, held) in [(format!("{begun}<!-"), "<!-"), (format!("{begun}{include}<!--#echo var=\"v\" -->d<"), "")] {
+        let includes = r#"<!--#include virtual="/i?a=1" -->d<!--#include virtual="/i?a=2" set="w" --><!--#echo var="w" encoding="none" -->e<!--#include virtual="/i?a=3" wait="yes" -->"#;
+        for (page, read, end) in [(format!("{begun}<!-"), "", "<!-"), (format!("{begun}{includes}f<"), "[1]d[2]e[3]f", "<")] {
             for size in 1..=page.len() {
                 let vars = RefCell::default();
-                let (mut reading, mut out) = (SsiRead::new(server, (location(server, &r.uri).1, &r), Sent::default(), &vars), Vec::new());
+                let flushed = Flushed { total: 0, sent: 0, postpone: 0, chunked: false, held: false };
+                let (mut reading, mut out) = (SsiRead::new(server, (location(server, &r.uri).1, &r), Sent::default(), &vars, flushed), Vec::new());
                 for (i, c) in page.as_bytes().chunks(size).enumerate() {
                     reading.feed(c);
                     sent_on(&mut reading, &mut out);
-                    if (i + 1) * size >= begun.len() { assert_eq!(out, b"a<b1yesc", "{page} by {size}"); }
+                    if (i + 1) * size >= begun.len() { assert!(out.starts_with(b"a<b1yesc"), "{page} by {size}"); }
                 }
+                assert_eq!(out, format!("a<b1yesc{read}").into_bytes(), "{page} by {size}");
                 reading.end();
                 sent_on(&mut reading, &mut out);
-                assert_eq!(out, format!("a<b1yesc{held}").into_bytes(), "{page} by {size}");
-                assert_eq!((reading.first.is_some(), reading.held.is_empty()), (held.is_empty(), !held.is_empty()), "{page} by {size}");
+                assert_eq!(out, format!("a<b1yesc{read}{end}").into_bytes(), "{page} by {size}");
+                assert!(reading.held.is_empty() && reading.running.is_empty() && reading.failed.is_none(), "{page} by {size}");
             }
         }
     }
