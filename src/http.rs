@@ -1208,6 +1208,8 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         };
         r.ssl = ssl.take();
         phase.writing();
+        let second = parsed == Err(400) && gone.is_none() && overflowed.is_none() && twinx_engine::request::second_proxy_authorization(&r.uri, &r.headers).is_some();
+        if second && origin.is_none() { r.length = second_proxy_authorization_end(&buf[..end]).unwrap_or(end); }
         let line_read = match gone { Some(_) => buf[..end].contains(&b'\n'), None => false };
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
@@ -1217,7 +1219,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             log_gone(&default.level, &r, Gone::TimedOut, line_read);
         }
         let (server, captures, failed) = server(config, listen, r.host.as_deref(), &r.shared.steps);
-        let server = if r.host.is_none() && (matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| matches!(o.refuse, Some(400 | 408 | LEFT)))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
+        let server = if r.host.is_none() && (second || matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| matches!(o.refuse, Some(400 | 408 | LEFT)))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
@@ -1231,7 +1233,11 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             r.length = 0;
             log_at(&server.level, &r, "info", &format!("client sent invalid method while reading client {}request line", if r.pipelined { "pipelined " } else { "" }), "");
         }
-        let found = located(server, &r, &r.uri);
+        if second {
+            if r.headers.len() <= server.level.max_headers { log_second_proxy_authorization(&server.level, &r); }
+            if r.line.ends_with(" HTTP/2.0") { r.line.replace_range(.., "-"); }
+        }
+        let found = located(server, &r, if second { "" } else { &r.uri });
         let level = found.1;
         let framing = parsed.and_then(|()| framing(&r));
         if framing.is_ok() { realip(&server.level, &r); }
@@ -1745,6 +1751,24 @@ fn streams_body(level: &Level, chunked: bool) -> bool {
 
 fn body_came_apart(level: &Level, r: &Request) -> bool {
     r.line.ends_with(" HTTP/2.0") && !mirrored(level) && framing(r).is_ok_and(|n| n != Some(0) && streams_body(level, n.is_none()))
+}
+
+fn second_proxy_authorization_end(head: &[u8]) -> Option<usize> {
+    let mut end = 0;
+    head.split_inclusive(|&c| c == b'\n').filter_map(|line| {
+        end += line.len();
+        let name = line.split(|&c| c == b':').next()?;
+        name.eq_ignore_ascii_case(b"proxy-authorization").then_some(end)
+    }).nth(1)
+}
+
+fn log_second_proxy_authorization(level: &Level, r: &Request) {
+    let Some([(name, value), (second, again)]) = twinx_engine::request::second_proxy_authorization(&r.uri, &r.headers) else { return };
+    let action = if r.line.ends_with(" HTTP/3.0") { "request" } else { "request headers" };
+    let said = format!("client sent duplicate header line: \"{second}: {again}\", previous value: \"{name}: {value}\" while reading client {action}");
+    if !r.line.ends_with(" HTTP/2.0") { return log_at(level, r, "info", &said, "") }
+    let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
+    log_line(&level.error_log, "info", r.shared.number, format_args!("{said}, client: {}, server: {}{host}\n", r.peer.get().ip(), r.server_name));
 }
 
 fn blank_first(line: &[u8]) -> bool {

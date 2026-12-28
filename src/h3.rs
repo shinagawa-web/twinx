@@ -1035,7 +1035,8 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         }
     };
     if !skip { session.count.add(0, spelled(&fields)); }
-    let length = framed(block.len());
+    let unread = if skip { 0 } else { second_proxy_authorization(&fields).map_or(0, |at| block.len() - session.table.borrow().end_of(&block, at, size)) };
+    let length = framed(block.len()) - unread;
     recycle_small(block);
     let empty = skip || fields.ends.is_empty();
     let ended = empty || frames.idle() && {
@@ -1605,6 +1606,11 @@ fn varint(out: &mut Vec<u8>, v: u64) {
     }
 }
 
+fn second_proxy_authorization(fields: &Block) -> Option<usize> {
+    let at = fields.fields().enumerate().filter(|(_, (name, _))| *name == b"proxy-authorization").nth(1)?.0;
+    twinx_engine::nginx_version::since("1.29").then_some(at)
+}
+
 fn framed(len: usize) -> usize {
     1 + len + match len { 0..64 => 1, 64..16384 => 2, 16384..1_073_741_824 => 4, _ => 8 }
 }
@@ -1861,6 +1867,13 @@ enum Short { More, Bad(u32) }
 struct Table { entries: VecDeque<(Vec<u8>, Vec<u8>)>, dropped: u64, size: usize, capacity: usize, acked: u64 }
 
 impl Table {
+    fn end_of(&self, block: &[u8], field: usize, limit: usize) -> usize {
+        let Ok((_, base, mut at)) = self.prefix(block) else { return block.len() };
+        let mut fields = Block::default();
+        for _ in 0..=field { if line(block, &mut at, limit, self, base, &mut fields).is_err() { return block.len() } }
+        at
+    }
+
     fn inserted(&self) -> u64 { self.dropped + self.entries.len() as u64 }
 
     fn get(&self, index: u64) -> Option<&(Vec<u8>, Vec<u8>)> {
