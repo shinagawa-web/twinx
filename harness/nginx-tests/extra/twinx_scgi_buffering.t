@@ -32,12 +32,6 @@ my @rows = (
 	[ 'scgi_max_temp_file_size',
 		'scgi_buffers 4 4k; scgi_max_temp_file_size 0;',
 		"b=$big", 200, 0 ],
-	[ 'scgi_temp_file_write_size',
-		'scgi_buffers 4 4k; scgi_temp_file_write_size 64k;',
-		"b=$big", 200, 1 ],
-	[ 'scgi_busy_buffers_size',
-		'scgi_buffers 4 4k; scgi_busy_buffers_size 8k;',
-		"b=$big", 200, 1 ],
 	[ 'scgi_temp_path',
 		'scgi_buffers 4 4k; scgi_temp_path %%TESTDIR%%/scgi_temp_744 1 2;',
 		"b=$big", 200, 1 ],
@@ -75,7 +69,7 @@ for my $r (@rows) {
 	$tests++ if defined $r->[4];
 	$tests++ if defined $r->[5];
 }
-$t->plan($tests + @conf + 1);
+$t->plan($tests + @conf + 1 + 5);
 
 my @fine = map { $_->[1] } grep { $_->[2] eq 'accepted' } @conf;
 my $together = @fine ? start($t, port(8082), conf(@fine)) : '';
@@ -87,7 +81,21 @@ for my $c (@conf) {
 	is($got, $expect, $name);
 }
 
-my $locations = '';
+my %sized = (
+	small => 'scgi_busy_buffers_size 128k;',
+	large => 'scgi_busy_buffers_size 128k; scgi_temp_file_write_size 128k;',
+	busy => 'scgi_busy_buffers_size 32k; scgi_max_temp_file_size 0;',
+);
+
+my ($locations, $sized) = ('', '');
+for my $name (sort keys %sized) {
+	$sized .= "        location /$name/ {\n"
+		. "            scgi_pass 127.0.0.1:%%PORT_8081%%;\n"
+		. "            scgi_param QUERY_STRING \$query_string;\n"
+		. "            scgi_buffers 64 4k;\n"
+		. "            $sized{$name}\n"
+		. "        }\n";
+}
 for my $n (0 .. $#rows) {
 	$locations .= "        location /$n/ {\n"
 		. "            scgi_pass 127.0.0.1:%%PORT_8081%%;\n"
@@ -115,11 +123,17 @@ http {
         server_name  localhost;
 
 $locations    }
+
+    server {
+        listen       127.0.0.1:8083 sndbuf=256k;
+        server_name  localhost;
+
+$sized    }
 }
 
 END
 
-$t->run_daemon(\&scgi_daemon, $numbers);
+$t->run_daemon(\&scgi_daemon, $t, $numbers);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my @held = grep { defined $rows[$_][4] } 0 .. $#rows;
@@ -167,7 +181,67 @@ for my $n (0 .. $#rows) {
 my @levels = glob($t->testdir() . '/scgi_temp_744/?/??');
 is(scalar @levels, 1, 'scgi_temp_path: the level directories');
 
+my ($small, $body) = writes($t, 'small');
+is(difference($body, $numbers . 'END'), 'none',
+	'scgi_temp_file_write_size: not set, body');
+(my $large, $body) = writes($t, 'large');
+is(difference($body, $numbers . 'END'), 'none',
+	'scgi_temp_file_write_size: 128k, body');
+cmp_ok($large, '<', $small / 2,
+	'scgi_temp_file_write_size: 128k, fewer writes');
+
+(my $busy, $body) = chunks(http("GET /busy/?b=$big HTTP/1.1\x0d\x0a"
+	. "Host: localhost\x0d\x0aConnection: close\x0d\x0a\x0d\x0a",
+	socket => client()));
+is(difference($body, $numbers . 'END'), 'none',
+	'scgi_busy_buffers_size: 32k, body');
+cmp_ok($busy, '>=', 100, 'scgi_busy_buffers_size: 32k, chunks above 16k');
+
 undef $t;
+
+sub client {
+	return IO::Socket::INET->new(
+		Proto => 'tcp',
+		PeerAddr => '127.0.0.1:' . port(8083),
+	) || die "Can't connect to nginx: $!\n";
+}
+
+sub writes {
+	my ($t, $name) = @_;
+	my $before = write_calls($t);
+	my $s = http_get("/$name/?b=$big&s=$name", start => 1,
+		socket => client());
+	$t->waitforfile($t->testdir() . "/sent_$name");
+	my $calls = write_calls($t) - $before;
+	my $r = http_end($s) // '';
+	return ($calls, $r =~ /\x0d\x0a\x0d\x0a(.*)\z/s ? $1 : '');
+}
+
+sub write_calls {
+	my ($t) = @_;
+	my $master = $t->read_file('nginx.pid') + 0;
+	open my $f, '<', "/proc/$master/task/$master/children"
+		or die "children: $!\n";
+	my $calls = 0;
+	for my $pid (split ' ', <$f> // '') {
+		open my $io, '<', "/proc/$pid/io" or die "io: $!\n";
+		$calls += join('', <$io>) =~ /^syscw: (\d+)/m ? $1 : 0;
+	}
+	return $calls;
+}
+
+sub chunks {
+	my ($r) = @_;
+	my $at = index($r, "\x0d\x0a\x0d\x0a") + 4;
+	my ($body, $count) = ('', 0);
+	while (substr($r, $at, 20) =~ /^([0-9a-f]+)\x0d\x0a/) {
+		my $size = hex $1 or last;
+		$body .= substr($r, $at + length($1) + 2, $size);
+		$at += length($1) + 4 + $size;
+		$count++ if $size > 16384 && $size <= 32768;
+	}
+	return ($count, $body);
+}
 
 sub difference {
 	my ($got, $expected) = @_;
@@ -244,7 +318,7 @@ sub start {
 }
 
 sub scgi_daemon {
-	my ($numbers) = @_;
+	my ($t, $numbers) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -280,5 +354,6 @@ sub scgi_daemon {
 
 		print $client $answer;
 		close $client;
+		$t->write_file("sent_$q{s}", '') if $q{s};
 	}
 }
