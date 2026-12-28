@@ -169,19 +169,19 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("upstream u {\nserver b.invalid;\n}\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://u;\n}\n}\n", "host not found in upstream \"b.invalid\"", 2, 1),
         ("events { }\nhttp {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://c.invalid:8081/x;\n}\n}\n}\n", "host not found in upstream \"c.invalid\"", 6, 1),
         ("events { }\nhttp {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nfastcgi_pass d.invalid:9000;\n}\n}\n}\n", "host not found in upstream \"d.invalid\"", 6, 0),
-        ("stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
-        ("stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
+        ("events { } stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
+        ("events { } stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
         ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
-        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten h.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in \"h.invalid:8143\" of the \"listen\" directive", 4, 0),
-        ("mail {\nauth_http http://i.invalid:9000/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"i.invalid:9000/auth\"", 2, 0),
+        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten h.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in \"h.invalid:8143\" of the \"listen\" directive", 4, 0),
+        ("events { } mail {\nauth_http http://i.invalid:9000/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"i.invalid:9000/auth\"", 2, 0),
         ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=j.invalid:5140;\n}\n", "host not found in syslog server \"j.invalid:5140\"", 3, 0),
         ("events { }\nerror_log syslog:server=k.invalid,tag=t;\n", "host not found in syslog server \"k.invalid\"", 2, 0),
-        ("stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
-        ("mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
-        ("mail {\nserver {\nlisten n.invalid:8143;\nprotocol imap;\nauth_http o.invalid/auth;\n}\n}\n", "host not found in \"n.invalid:8143\" of the \"listen\" directive", 3, 0),
-        ("mail {\nserver {\nauth_http p.invalid/auth;\nlisten q.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"p.invalid/auth\"", 3, 0),
-        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten r.invalid:8143;\nerror_log syslog:server=s.invalid;\nprotocol imap;\n}\n}\n", "host not found in \"r.invalid:8143\" of the \"listen\" directive", 4, 0),
-        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nerror_log syslog:server=t.invalid;\nlisten u.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"t.invalid\"", 4, 0),
+        ("events { } stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
+        ("events { } mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
+        ("events { } mail {\nserver {\nlisten n.invalid:8143;\nprotocol imap;\nauth_http o.invalid/auth;\n}\n}\n", "host not found in \"n.invalid:8143\" of the \"listen\" directive", 3, 0),
+        ("events { } mail {\nserver {\nauth_http p.invalid/auth;\nlisten q.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"p.invalid/auth\"", 3, 0),
+        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten r.invalid:8143;\nerror_log syslog:server=s.invalid;\nprotocol imap;\n}\n}\n", "host not found in \"r.invalid:8143\" of the \"listen\" directive", 4, 0),
+        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nerror_log syslog:server=t.invalid;\nlisten u.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"t.invalid\"", 4, 0),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
@@ -194,7 +194,7 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let unix = [
         "events { }\nerror_log syslog:server=unix:/dev/log;\n",
         "server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n",
-        "mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n",
+        "events { } mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n",
     ];
     for text in unix {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
@@ -208,18 +208,18 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let refused = [
         ("events { }\nerror_log syslog:server=unix:;\n".to_string(), "no path in the unix domain socket in syslog server \"unix:\"".to_string(), 2),
         (format!("events {{ }}\nerror_log syslog:server=unix:{long};\n"), format!("too long path in the unix domain socket in syslog server \"unix:{long}\""), 2),
-        ("mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
-        (format!("mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
+        ("events { } mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
+        (format!("events {{ }} mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
         ("server {\nlisten unix:;\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 2),
-        (format!("stream {{\nserver {{\nlisten unix:{long};\nreturn x;\n}}\n}}\n"), format!("too long path in the unix domain socket in \"unix:{long}\" of the \"listen\" directive"), 3),
-        ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten unix:;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 4),
+        (format!("events {{ }} stream {{\nserver {{\nlisten unix:{long};\nreturn x;\n}}\n}}\n"), format!("too long path in the unix domain socket in \"unix:{long}\" of the \"listen\" directive"), 3),
+        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten unix:;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 4),
     ];
     for (text, error, line) in refused {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
         let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()));
         for r in [offline, loading] { assert_eq!(said(r).0, Some((error.clone(), line)), "{text}"); }
     }
-    let ipv6 = "mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
+    let ipv6 = "events { } mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
     assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()))), (None, 0));
 }
 

@@ -1781,8 +1781,8 @@ mod tests {
         assert_eq!(checked("good.conf", good, true), (0, None, vec!["ssl_certificate \"c.pem\" not loaded".to_string(), "ssl_certificate_key \"k.pem\" not loaded".to_string()]));
         for (name, text, error) in [
             ("http.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
-            ("stream.conf", "stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_certificate c.pem;\nssl_certificate_key none.key;\n}\n}\n", format!("cannot load certificate key \"{d}/none.key\": {}", missing("none.key"))),
-            ("mail.conf", "mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
+            ("stream.conf", "events { } stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_certificate c.pem;\nssl_certificate_key none.key;\n}\n}\n", format!("cannot load certificate key \"{d}/none.key\": {}", missing("none.key"))),
+            ("mail.conf", "events { } mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
         ] {
             assert_eq!(checked(name, text, false), (1, Some(error), Vec::new()), "{name}");
             let (status, error, _) = checked(name, text, true);
@@ -1795,7 +1795,7 @@ mod tests {
             let denied = format!("cannot load certificate key \"{d}/locked.key\": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen({d}/locked.key, r) error:10080002:BIO routines::system lib)");
             assert_eq!(checked("locked.conf", text, false), (1, Some(denied), Vec::new()));
         }
-        let plain_mail = "mail {\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key none.key;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
+        let plain_mail = "events { } mail {\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key none.key;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
         assert_eq!(checked("plain-mail.conf", plain_mail, false), (0, None, Vec::new()));
         let rejecting = "server {\nlisten 127.0.0.1:8443 ssl default_server;\nssl_reject_handshake on;\nssl_session_ticket_key none.key;\n}\n";
         assert_eq!(checked("rejecting.conf", rejecting, false), (1, Some(format!("open() \"{d}/none.key\" failed (2: No such file or directory) in {d}/rejecting.conf:1")), Vec::new()));
@@ -1869,8 +1869,8 @@ mod tests {
             ("encrypted.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate c.pem;\nssl_certificate_key e.pem;\nssl_password_file long;\n}\n"),
             ("certless.conf", "server {\nlisten 127.0.0.1:8080;\nssl_password_file long;\n}\n"),
             ("proxy.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass https://127.0.0.1:8081;\nproxy_ssl_password_file long;\n}\n}\n"),
-            ("stream.conf", "stream {\nserver {\nlisten 127.0.0.1:8443;\nreturn x;\nssl_password_file long;\n}\n}\n"),
-            ("mail.conf", "mail {\nauth_http 127.0.0.1:1;\nssl_password_file long;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n"),
+            ("stream.conf", "events { } stream {\nserver {\nlisten 127.0.0.1:8443;\nreturn x;\nssl_password_file long;\n}\n}\n"),
+            ("mail.conf", "events { } mail {\nauth_http 127.0.0.1:1;\nssl_password_file long;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n"),
         ] {
             let at = text.lines().position(|l| l.contains("password_file")).unwrap() + 1;
             let error = format!("too long line in \"{d}/long\" in {d}/{name}:{at}");

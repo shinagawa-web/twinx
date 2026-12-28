@@ -251,14 +251,11 @@ pub fn analyze_given<T>(globals: &str, text: &[u8], file: &Path, files: &impl Fi
     let warnings = parsed.warnings;
     let mut main = parsed.directives;
     let wrapped = wrapping(&main);
-    if wrapped.is_some() || !main.iter().any(|d| d.name == "http" || d.name == "events") {
+    if let Some(inside) = wrapped {
         let at = format!("{}:1", file.display());
         let block = |name: &str, inner| Directive { name: name.into(), args: Vec::new(), block: Some(inner), at: at.clone(), end: at.clone() };
-        match wrapped {
-            Some("server") => main = vec![block("events", Vec::new()), block("http", vec![block("server", main)])],
-            Some(_) => main = vec![block("events", Vec::new()), block("http", main)],
-            None => main.push(block("events", Vec::new())),
-        }
+        let http = if inside == "server" { vec![block("server", main)] } else { main };
+        main = vec![block("events", Vec::new()), block("http", http)];
     }
     let main = after_globals(main);
     let mut notes = notes.into_vec();
@@ -376,10 +373,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_with_stream_or_mail_is_a_main_file() {
+    fn a_file_with_stream_or_mail_is_a_main_file_and_needs_events() {
         for text in ["stream {\nserver {\nlisten 127.0.0.1:9000;\nreturn a;\n}\n}\n", "mail {\nserver_name a;\n}\n"] {
             let report = checked(text, Vec::new());
-            assert_eq!((report.wrapped, report.error, report.refused), (None, None, false), "{text}");
+            assert_eq!((report.wrapped, report.error, report.refused), (None, Some(Said::from("no \"events\" section in configuration".to_string())), true), "{text}");
+            let whole = checked(&format!("events {{ }}\n{text}"), Vec::new());
+            assert_eq!((whole.wrapped, whole.error, whole.refused), (None, None, false), "{text}");
+            let included = checked("include events.conf;\ninclude rest.conf;\n", vec![("/c/events.conf", "events { }\n"), ("/c/rest.conf", text)]);
+            assert_eq!((included.wrapped, included.error, included.refused), (None, None, false), "{text}");
         }
     }
 
@@ -507,17 +508,17 @@ pub(crate) mod tests {
             ("events { }\nhttp {\ninclude given.conf;\nserver {\nlisten 443 ssl;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\nserver {\nlisten a.example:443 ssl;\n}\nserver {\nlisten a.example:443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\n}", NO_CERTIFICATE),
             ("events { }\nhttp {\ninclude missing.conf;\naccess_log a.log main;\n}", "unknown log format \"main\", read as \"combined\""),
-            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
-            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
+            ("events { } stream {\nserver {\nlisten 443 ssl;\nreturn a;\ninclude missing.conf;\n}\n}", NO_CERTIFICATE),
+            ("events { } stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log main;\n}\n}", "unknown log format \"main\""),
             ("server {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';", "unknown log format \"m\", read as \"combined\""),
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\", read as \"combined\""),
-            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\""),
-            ("stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
-            ("stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
-            ("stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
-            ("stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
-            ("mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
-            ("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive"),
+            ("events { } stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log m;\n}\nlog_format m '$status';\n}", "unknown log format \"m\""),
+            ("events { } stream {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
+            ("events { } stream {\ninclude missing.conf;\nserver {\nlisten 9000;\nproxy_pass nosuch;\n}\n}", "no port in upstream \"nosuch\""),
+            ("events { } stream {\nserver {\nlisten 9000;\nproxy_pass a.example:9001;\n}\n}", "host not found in upstream \"a.example\""),
+            ("events { } stream {\nlog_format tls '$ssl_curve';\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log TLS;\n}\n}", "the value of $ssl_curve is not known: twinx does not provide it"),
+            ("events { } mail {\nauth_http 127.0.0.1:1;\ninclude missing.conf;\nserver {\nlisten 993 ssl;\n}\n}", NO_CERTIFICATE),
+            ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 993 ssl;\nssl_certificate a.crt;\ninclude missing.conf;\n}\n}", "no \"ssl_certificate_key\" is defined for the \"listen ... ssl\" directive"),
             ("events { }\nhttp {\nupstream u {\ninclude missing.conf;\n}\n}", "no servers are inside upstream"),
             ("upstream u {\nserver 127.0.0.1:1 backup;\ninclude missing.conf;\n}", "no servers in upstream \"u\""),
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 80;\nproxy_cache z;\n}\n}", "\"proxy_cache\" zone \"z\" is unknown"),
@@ -558,16 +559,16 @@ pub(crate) mod tests {
     #[test]
     fn a_mail_server_without_tls_needs_no_certificate_key() {
         for text in [
-            "mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\n}\n}",
-            "mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_certificate a.crt;\n}\n}",
-            "mail {\nauth_http 127.0.0.1:1;\nstarttls on;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_verify_client on;\n}\n}",
+            "events { } mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\n}\n}",
+            "events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_certificate a.crt;\n}\n}",
+            "events { } mail {\nauth_http 127.0.0.1:1;\nstarttls on;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls off;\nssl_verify_client on;\n}\n}",
         ] {
             let report = checked(text, Vec::new());
             assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::<&str>::new()), "{text}");
         }
         for (text, mode, line) in [
-            ("mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}", "starttls", 7),
-            ("mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}", "listen ... ssl", 6),
+            ("events { } mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nserver {\nlisten 143;\nprotocol imap;\nstarttls on;\n}\n}", "starttls", 7),
+            ("events { } mail {\nauth_http 127.0.0.1:1;\nssl_certificate a.crt;\nssl_verify_client on;\nserver {\nlisten 993 ssl;\nprotocol imap;\n}\n}", "listen ... ssl", 6),
         ] {
             let report = checked(text, Vec::new());
             assert_eq!((report.refused, &report.error), (true, &Some(said(&format!("no \"ssl_certificate_key\" is defined for the \"{mode}\" directive"), "/c/t.conf", line))), "{text}");
@@ -619,11 +620,11 @@ pub(crate) mod tests {
         let what = "no \"ssl_certificate_key\" is defined for certificate \"a.crt\"";
         for (text, at) in [
             ("events { }\nhttp {\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\nlocation / {\ninclude missing.conf;\n}\n}\n}", None),
-            ("stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", None),
+            ("events { } stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", None),
             ("events { }\nhttp {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
             ("events { }\nhttp {\nssl_certificate a.crt;\nserver {\nlisten 443 ssl;\ninclude missing.conf;\n}\nserver {\nlisten 8443 ssl;\n}\n}", None),
             ("listen 443 ssl;\nssl_certificate a.crt;\nlocation / {\n}", Some("/c/t.conf:2")),
-            ("stream {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
+            ("events { } stream {\ninclude missing.conf;\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\n}\n}", Some("/c/t.conf:6")),
         ] {
             let report = checked(text, Vec::new());
             let notes: Vec<String> = report.notes.iter().filter(|n| n.what == what).map(|n| n.at.clone()).collect();
@@ -674,7 +675,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_certain_missing_certificate_in_stream_is_refused_after_an_uncertain_one() {
-        let text = "stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\nserver {\nlisten 8443 ssl;\nreturn a;\n}\n}";
+        let text = "events { } stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\nserver {\nlisten 8443 ssl;\nreturn a;\n}\n}";
         let report = checked(text, Vec::new());
         assert_eq!((report.refused, report.error), (true, Some(said(NO_CERTIFICATE, "/c/t.conf", 14))));
         assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).count(), 0);
@@ -682,11 +683,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_udp_default_server_does_not_decide_the_certificates_of_tcp_servers() {
-        let text = "stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}";
+        let text = "events { } stream {\nserver {\nlisten 443 ssl;\nreturn a;\nssl_certificate a.crt;\nssl_certificate_key a.key;\n}\nserver {\nlisten 443 udp default_server;\nlisten 443 ssl;\nserver_name b;\nreturn a;\n}\n}";
         let report = checked(text, Vec::new());
         assert_eq!((report.refused, report.error), (false, None));
         assert_eq!(report.notes.iter().filter(|n| n.what == NO_CERTIFICATE).count(), 0);
-        let text = "stream {\nserver {\nlisten 443 udp default_server;\nreturn a;\n}\nserver {\nlisten 443 ssl default_server;\nreturn a;\n}\n}";
+        let text = "events { } stream {\nserver {\nlisten 443 udp default_server;\nreturn a;\n}\nserver {\nlisten 443 ssl default_server;\nreturn a;\n}\n}";
         let report = checked(text, Vec::new());
         assert_eq!((report.refused, report.error), (true, Some(said(NO_CERTIFICATE, "/c/t.conf", 6))));
     }
@@ -696,7 +697,7 @@ pub(crate) mod tests {
         for text in [
             "events { }\nhttp {\nlog_format Main '$uri';\naccess_log a.log main;\naccess_log b.log COMBINED;\n}",
             "events { }\nhttp {\nlog_format main '$uri $ssl_curve $ssl_sigalg';\naccess_log a.log Main;\n}",
-            "stream {\nlog_format Main '$status';\naccess_log a.log main;\n}",
+            "events { } stream {\nlog_format Main '$status';\naccess_log a.log main;\n}",
         ] {
             let report = checked(text, Vec::new());
             assert_eq!((report.refused, &report.error), (false, &None), "{text}");
@@ -709,7 +710,7 @@ pub(crate) mod tests {
         for text in [
             "events { }\nhttp {\ninclude formats.conf;\nlog_format Early '$uri';\nserver {\nlisten 80;\naccess_log a.log M;\naccess_log b.log early;\naccess_log c.log combined;\n}\nlog_format early '$status';\nlog_format Combined '$status';\n}",
             "stream {\nserver {\nlisten 9000;\nreturn a;\n}\nlog_format m '$status';\n}\nevents { }\nhttp {\nlog_format m '$uri';\naccess_log a.log m;\nserver {\nlisten 80;\naccess_log b.log m;\n}\n}",
-            "stream {\ninclude formats.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log M;\n}\nlog_format M '$status';\n}",
+            "events { } stream {\ninclude formats.conf;\nserver {\nlisten 9000;\nreturn a;\naccess_log a.log M;\n}\nlog_format M '$status';\n}",
         ] {
             let report = checked(text, vec![("/c/formats.conf", "log_format m '$status';\n")]);
             assert_eq!((report.refused, &report.error), (false, &None), "{text}");
@@ -719,7 +720,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mail_certificate_needs_no_key_without_tls() {
-        let report = checked("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nssl_certificate a.crt;\n}\n}", Vec::new());
+        let report = checked("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nssl_certificate a.crt;\n}\n}", Vec::new());
         assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::new()));
     }
 
@@ -1207,7 +1208,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stream_curve_openssl_lacks_is_refused_as_each_minor_refuses_it() {
-        let text = |curves: &str| format!("stream {{\nserver {{\nlisten 8443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_ecdh_curve {curves};\nreturn ok;\n}}\n}}\n");
+        let text = |curves: &str| format!("events {{ }} stream {{\nserver {{\nlisten 8443 ssl;\nssl_certificate a.crt;\nssl_certificate_key a.key;\nssl_ecdh_curve {curves};\nreturn ok;\n}}\n}}\n");
         for (minor, curves, error) in [
             ("1.18", "brainpoolP512r1x", "SSL_CTX_set1_curves_list(\"brainpoolP512r1x\") failed"),
             ("1.27", "prime256v1:brainpoolP512r1x:secp384r1", "SSL_CTX_set1_curves_list(\"prime256v1:brainpoolP512r1x:secp384r1\") failed (SSL: error:0A080106:SSL routines::passed invalid argument:group 'brainpoolP512r1x' cannot be set)"),
@@ -1217,7 +1218,7 @@ pub(crate) mod tests {
             assert_eq!((report.refused, report.error.map(|e| e.message)), (true, Some(error.to_string())), "{minor}");
         }
         assert!(!checked_at("1.31", &text("X25519:prime256v1")).refused);
-        assert!(!checked_at("1.31", "stream {\nssl_ecdh_curve brainpoolP512r1x;\nserver {\nlisten 9000;\nreturn ok;\n}\n}\n").refused);
+        assert!(!checked_at("1.31", "events { } stream {\nssl_ecdh_curve brainpoolP512r1x;\nserver {\nlisten 9000;\nreturn ok;\n}\n}\n").refused);
     }
 
     #[test]
@@ -1273,7 +1274,7 @@ pub(crate) mod tests {
         let multipath = "server {\nlisten 127.0.0.1:8080 multipath;\n}\n";
         assert_eq!(checked_at("1.28", multipath).error, Some(said("invalid parameter \"multipath\"", "/c/t.conf", 2)));
         assert_eq!(checked_at("1.29", multipath).error, None);
-        let stream = |p: &str| format!("stream {{\nserver {{\nlisten 127.0.0.1:9000 {p};\nreturn a;\n}}\n}}\n");
+        let stream = |p: &str| format!("events {{ }} stream {{\nserver {{\nlisten 127.0.0.1:9000 {p};\nreturn a;\n}}\n}}\n");
         let message = |p: &str, before: &str| if before < "1.25" { format!("the invalid \"{p}\" parameter") } else { format!("invalid parameter \"{p}\"") };
         for (p, minor) in [("fastopen=5", "1.21"), ("deferred", "1.25"), ("default_server", "1.25"), ("multipath", "1.29")] {
             let before = format!("{}.{}", 1, minor[2..].parse::<u32>().unwrap() - 1);
@@ -1303,8 +1304,8 @@ pub(crate) mod tests {
         let udp = stream("udp backlog=5 fastopen=5");
         assert_eq!(checked_at("1.24", &udp).error, Some(said("\"listen\" directive \"backlog\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
         assert_eq!(checked_at("1.25", &udp).error, Some(said("\"listen\" directive \"fastopen\" parameter is incompatible with \"udp\"", "/c/t.conf", 3)));
-        let mail = |p: &str| format!("mail {{\nauth_http 127.0.0.1:1;\nserver {{\nlisten 127.0.0.1:2525 {p};\nprotocol smtp;\n}}\n}}\n");
-        let v2 = "mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\nproxy_protocol v2;\n}\n}\n";
+        let mail = |p: &str| format!("events {{ }} mail {{\nauth_http 127.0.0.1:1;\nserver {{\nlisten 127.0.0.1:2525 {p};\nprotocol smtp;\n}}\n}}\n");
+        let v2 = "events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\nproxy_protocol v2;\n}\n}\n";
         assert_eq!(checked_at("1.18", v2).error, Some(said("\"proxy_protocol\" directive is not allowed here", "/c/t.conf", 6)));
         assert_eq!(checked_at("1.19", v2).error, Some(said("invalid value \"v2\" in \"proxy_protocol\" directive, it must be \"on\" or \"off\"", "/c/t.conf", 6)));
         for (p, before, minor) in [("proxy_protocol", "1.18", "1.19"), ("multipath", "1.28", "1.29")] {
@@ -1400,7 +1401,7 @@ pub(crate) mod tests {
     fn the_ssl_directive_follows_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
         let deprecated = "the \"ssl\" directive is deprecated, use the \"listen ... ssl\" directive instead";
-        for text in ["server {\nlisten 8080;\nssl off;\n}\n", "mail {\nauth_http 127.0.0.1:1;\nssl off;\nserver {\nlisten 143;\nprotocol imap;\n}\n}\n"] {
+        for text in ["server {\nlisten 8080;\nssl off;\n}\n", "events { } mail {\nauth_http 127.0.0.1:1;\nssl off;\nserver {\nlisten 143;\nprotocol imap;\n}\n}\n"] {
             let report = crate::nginx_version::with(at("1.24"), || checked(text, Vec::new()));
             assert_eq!((report.refused, &report.error, report.warnings.len()), (false, &None, 1), "{text}");
             assert_eq!(report.warnings[0].message, deprecated);
@@ -1439,18 +1440,18 @@ pub(crate) mod tests {
     #[test]
     fn stream_listens_follow_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
-        let twice = "stream {\nserver {\nlisten 127.0.0.1:9000 proxy_protocol;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000 backlog=10;\nreturn a;\n}\n}\n";
+        let twice = "events { } stream {\nserver {\nlisten 127.0.0.1:9000 proxy_protocol;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000 backlog=10;\nreturn a;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.25"), || checked(twice, Vec::new()));
         assert_eq!((report.refused, report.warnings), (false, vec![said("protocol options redefined for 127.0.0.1:9000", "/c/t.conf", 7)]));
         let report = crate::nginx_version::with(at("1.24"), || checked(twice, Vec::new()));
         assert_eq!(report.error, Some(said("duplicate \"127.0.0.1:9000\" address and port pair", "/c/t.conf", 7)));
         assert!(report.warnings.is_empty());
-        let same = "stream {\nserver {\nlisten 127.0.0.1:9000;\nlisten 127.0.0.1:9000;\nreturn a;\n}\n}\n";
+        let same = "events { } stream {\nserver {\nlisten 127.0.0.1:9000;\nlisten 127.0.0.1:9000;\nreturn a;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.25"), || checked(same, Vec::new()));
         assert_eq!(report.error, Some(said("a duplicate listen 127.0.0.1:9000", "/c/t.conf", 4)));
         let report = crate::nginx_version::with(at("1.24"), || checked(same, Vec::new()));
         assert_eq!(report.error, Some(said("duplicate \"127.0.0.1:9000\" address and port pair", "/c/t.conf", 4)));
-        let bare = "stream {\nserver {\nlisten 127.0.0.1:9000;\n}\n}\n";
+        let bare = "events { } stream {\nserver {\nlisten 127.0.0.1:9000;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.26"), || checked(bare, Vec::new()));
         assert_eq!(report.error, Some(said("no handler for server", "/c/t.conf", 2)));
         let report = crate::nginx_version::with(at("1.27"), || checked(bare, Vec::new()));
@@ -1460,7 +1461,7 @@ pub(crate) mod tests {
     #[test]
     fn stream_conflicting_names_follow_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
-        let named = "stream {\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\n}\n";
+        let named = "events { } stream {\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\nserver {\nlisten 127.0.0.1:9000;\nserver_name a;\nreturn a;\n}\n}\n";
         let report = crate::nginx_version::with(at("1.25"), || checked(named, Vec::new()));
         assert_eq!((report.refused, report.conflicts), (false, vec![Said::from("conflicting server name \"a\" on 127.0.0.1:9000, ignored".to_string())]));
     }
@@ -1470,13 +1471,13 @@ pub(crate) mod tests {
         for minor in ["1.25", "1.31"] {
             for name in ["db*.example.com", "*.db.*", "db..example.com"] {
                 let other = "server {\nlisten 127.0.0.1:9000;\nserver_name b;\nreturn b;\n}\n";
-                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name a {name};\nreturn a;\n}}\n{other}}}\n");
+                let text = format!("events {{ }} stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name a {name};\nreturn a;\n}}\n{other}}}\n");
                 let report = checked_at(minor, &text);
                 assert_eq!(report.error, Some(Said { message: format!("invalid server name or wildcard \"{name}\" on 127.0.0.1:9000"), at: None }), "{minor} {name}");
-                let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name ~^(?<x>.+)$ {name};\nreturn a;\n}}\n}}\n");
+                let text = format!("events {{ }} stream {{\nserver {{\nlisten 127.0.0.1:9000;\nserver_name ~^(?<x>.+)$ {name};\nreturn a;\n}}\n}}\n");
                 assert!(checked_at(minor, &text).error.is_some(), "{minor} {name}");
                 for alone in [format!("server_name a {name};"), format!("server_name ~^.+$ {name};")] {
-                    let text = format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\n{alone}\nreturn a;\n}}\n}}\n");
+                    let text = format!("events {{ }} stream {{\nserver {{\nlisten 127.0.0.1:9000;\n{alone}\nreturn a;\n}}\n}}\n");
                     assert_eq!(checked_at(minor, &text).error, None, "{minor} {alone}");
                 }
             }
@@ -1522,7 +1523,7 @@ pub(crate) mod tests {
     #[test]
     fn geo_volatile_follows_the_chosen_minor() {
         let at = |minor| Some(crate::nginx_version::NginxVersion::find(minor).unwrap());
-        for text in ["geo $g {\nvolatile;\n}\nserver {\nlisten 8080;\n}\n", "stream {\ngeo $g {\nvolatile;\n}\nserver {\nlisten 9000;\nreturn $g;\n}\n}\n"] {
+        for text in ["geo $g {\nvolatile;\n}\nserver {\nlisten 8080;\n}\n", "events { } stream {\ngeo $g {\nvolatile;\n}\nserver {\nlisten 9000;\nreturn $g;\n}\n}\n"] {
             let report = crate::nginx_version::with(at("1.29"), || checked(text, Vec::new()));
             assert_eq!((report.refused, &report.error), (false, &None), "{text}");
             let report = crate::nginx_version::with(at("1.28"), || checked(text, Vec::new()));
