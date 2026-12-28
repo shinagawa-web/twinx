@@ -239,7 +239,7 @@ impl AccessLog {
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
             (Target::File(file), None) => if let Some(l) = file.put(&line, self.gzip.is_some()) { lost(l) },
-            (Target::Path(_), _) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
+            (Target::Path(_), _) if !r.shared.root_tested.get() && !twinx_engine::try_files::dir(level, |t| t.render(r, s)).is_dir() => {}
             (Target::Path(path), _) => {
                 let path = twinx_engine::try_files::os_path(&path.render(r, s));
                 if let Some(l) = write_path(level.log_cache.as_deref(), &path, &line) { lost(l) }

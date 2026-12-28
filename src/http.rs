@@ -4626,7 +4626,9 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         to.shared.err_status.set(status);
         to.set_internal();
         let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
+        let root_tested = to.shared.root_tested.get();
         (resp, level, last) = Box::pin(answer(server, &to, Ok(()), found, Some(&mut *stream))).await;
+        to.shared.root_tested.set(root_tested);
         redirected = Some(to);
         if !resp.generated && status != 0 { (resp.status, resp.status_line) = (status, None); }
         if !resp.proxied { resp.headers.retain(|h| !(h.0.eq_ignore_ascii_case("last-modified") && ![200, 206, 304].contains(&resp.status) || h.0.eq_ignore_ascii_case("accept-ranges") && resp.status != 200)); }
@@ -6162,7 +6164,10 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
 
 fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(crate::ofc::Handle, std::fs::Metadata), Response>> {
     match opened(level, r, path) {
-        Ok((file, meta)) => meta.is_file().then_some(Ok((file, meta))),
+        Ok((file, meta)) => {
+            r.shared.root_tested.set(true);
+            meta.is_file().then_some(Ok((file, meta)))
+        }
         Err(e) => {
             let (code, severity) = match e.raw_os_error().unwrap_or(0) {
                 libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
@@ -6444,6 +6449,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
             return special(code);
         }
     };
+    r.shared.root_tested.set(true);
     if meta.is_dir() && !r.uri.ends_with('/') { return redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r))); }
     if !meta.is_file() { return special(404); }
     if r.method == "POST" { return special(405); }
