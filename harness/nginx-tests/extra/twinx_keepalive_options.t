@@ -36,7 +36,11 @@ system("openssl req -x509 -new -config $d/openssl.conf -subj /CN=localhost/ "
 	or die "Can't create certificate: $!\n";
 
 $t->write_file('index.html', 'SEE-THIS');
-$t->run_daemon(\&http_daemon, $t, port(8083));
+
+pipe(my $told, my $tell) or die "Can't create pipe: $!\n";
+pipe(my $asked, my $ask) or die "Can't create pipe: $!\n";
+
+$t->run_daemon(\&http_daemon, port(8083), $asked, $tell);
 $t->waitforsocket('127.0.0.1:' . port(8083));
 
 my $backends = <<'END';
@@ -228,6 +232,9 @@ start($t, <<'END');
 
         access_log %%TESTDIR%%/code.log code;
 
+        location /ping {
+            return 200 pong;
+        }
         location /default {
             proxy_pass http://127.0.0.1:8083;
         }
@@ -251,13 +258,13 @@ start($t, <<'END');
 
 END
 
-is(leave($t, '/default'), 'closed', 'client gone');
-is(leave($t, '/off'), 'closed', 'client gone, off');
-is(leave($t, '/on'), 'open', 'client gone, on');
-is(leave($t, '/on/in'), 'open', 'client gone, inherited');
-is(leave($t, '/on/off'), 'closed', 'client gone, off below on');
-is(leave($t, '/on/body'), 'open', 'client gone in the body, on');
-is(leave($t, '/default/body'), 'closed', 'client gone in the body');
+is(leave($told, $ask, '/default'), 'closed', 'client gone');
+is(leave($told, $ask, '/off'), 'closed', 'client gone, off');
+is(leave($told, $ask, '/on'), 'open', 'client gone, on');
+is(leave($told, $ask, '/on/in'), 'open', 'client gone, inherited');
+is(leave($told, $ask, '/on/off'), 'closed', 'client gone, off below on');
+is(leave($told, $ask, '/on/body'), 'open', 'client gone in the body, on');
+is(leave($told, $ask, '/default/body'), 'closed', 'client gone in the body');
 
 $t->stop();
 like($t->read_file('code.log'), qr!^/off 499$!m, 'client gone, status');
@@ -290,9 +297,7 @@ sub connection {
 }
 
 sub leave {
-	my ($t, $uri) = @_;
-
-	unlink "$d/state";
+	my ($told, $ask, $uri) = @_;
 
 	my $s = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -301,15 +306,23 @@ sub leave {
 		or return undef;
 
 	$s->print("GET $uri HTTP/1.1\r\nHost: localhost\r\n\r\n");
-	select undef, undef, undef, 0.2;
+	return 'no request' unless (hear($told) || '') eq 'request';
+
+	my $before = http_get('/ping') || '';
 	$s->close();
+	my $after = http_get('/ping') || '';
+	syswrite $ask, '?';
 
-	for (1 .. 100) {
-		last if -s "$d/state";
-		select undef, undef, undef, 0.02;
-	}
+	my $state = hear($told);
+	return "$before$after" =~ /pong.*pong$/s ? $state : 'no pong';
+}
 
-	return -s "$d/state" ? $t->read_file('state') : undef;
+sub hear {
+	my ($told) = @_;
+	my $word = '';
+	return undef unless IO::Select->new($told)->can_read(10);
+	sysread $told, $word, 7;
+	return $word =~ s/ +$//r;
 }
 
 sub keepalive_timer {
@@ -336,7 +349,7 @@ sub keepalive_timer {
 }
 
 sub http_daemon {
-	my ($t, $port) = @_;
+	my ($port, $asked, $tell) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -375,15 +388,18 @@ sub http_daemon {
 
 		print $client "${head}SE" if $uri =~ /body/;
 
+		syswrite $tell, 'request';
+		sysread $asked, my $buf, 1;
+
 		my $state = 'open';
 
-		if (IO::Select->new($client)->can_read(0.6)) {
-			$state = 'closed' unless $client->sysread(my $buf, 1);
+		if (IO::Select->new($client)->can_read(0)) {
+			$state = 'closed' unless $client->sysread($buf, 1);
 		}
+
+		syswrite $tell, sprintf('%-7s', $state);
 
 		print $client $uri =~ /body/ ? 'EN' : "${head}SEEN";
 		close $client;
-
-		$t->write_file('state', $state);
 	}
 }
