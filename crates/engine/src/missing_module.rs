@@ -31,7 +31,7 @@ fn places<'a>(block: &'a [Directive], ctx: Option<Context>, absent: &[&str], out
 }
 
 fn position(places: &[Place<'_>], error: &str) -> Option<usize> {
-    let (message, at) = error.rsplit_once(" in ")?;
+    let (message, at) = crate::place::cut(error)?;
     let named = |p: &Place<'_>| p.at == at && message.contains(&format!("\"{}\"", p.name));
     places.iter().position(named).or_else(|| places.iter().position(|p| p.at == at))
 }

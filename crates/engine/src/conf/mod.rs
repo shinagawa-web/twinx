@@ -895,7 +895,7 @@ fn read_in(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut
 }
 
 pub fn unplaced(error: String) -> String {
-    match error.rsplit_once(" in ") {
+    match crate::place::cut(&error) {
         Some((message, _)) if message.strip_prefix("unknown \"").and_then(|m| m.strip_suffix("\" variable")).is_some_and(|name| !name.contains('"')) => message.to_string(),
         _ => error,
     }

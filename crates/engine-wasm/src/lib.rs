@@ -185,7 +185,7 @@ extern "C" {
 #[wasm_bindgen(unchecked_return_type = "ParseAnswer")]
 pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, nginx: Option<String>) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
-    json_parse(&at_nginx(nginx.as_deref(), |e| error_json(&e), || parse_json(&text, main)))
+    json_parse(&at_nginx(nginx.as_deref(), |e| error_json(&Said { message: e, at: None }), || parse_json(&text, main)))
 }
 
 fn host_text(host: Option<JsValue>) -> String {
@@ -816,26 +816,17 @@ fn list_json(list: &[Directive], out: &mut String) {
     out.push(']');
 }
 
-fn error_body(message: &str) -> String {
-    let (msg, file, line) = match message.rsplit_once(" in ") {
-        Some((msg, at)) => match split_at(at) {
-            (file, Some(line)) => (msg, file, Some(line)),
-            _ => (message, None, None),
-        },
-        None => (message, None, None),
-    };
-    format!("{{\"message\":{},{}}}", quote(msg), at_json(file, line))
+fn error_json(error: &Said) -> String {
+    format!("{{\"error\":{}}}", said_json(error))
 }
 
-fn error_json(message: &str) -> String {
-    format!("{{\"error\":{}}}", error_body(message))
-}
-
-fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, String> {
-    let map = read_files(files_json).ok_or(NOT_FILES)?;
+fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, Said> {
+    let unplaced = |message| Said { message, at: None };
+    let map = read_files(files_json).ok_or_else(|| unplaced(NOT_FILES.into()))?;
+    let _among = twinx_engine::place::among(map.keys().cloned().collect());
     let files = MapFiles::new(map);
-    let (text, _open) = files.read(Path::new(main))?;
-    config::parse(&text, Path::new(main), &files)
+    let (text, _open) = files.read(Path::new(main)).map_err(unplaced)?;
+    config::parse(&text, Path::new(main), &files).map_err(Said::from)
 }
 
 fn said_json(said: &Said) -> String {
@@ -851,7 +842,7 @@ fn check_files(files_json: &str, main: &str, whole: bool, mtimes: BTreeMap<Strin
 }
 
 fn failed_report(message: String) -> report::Report {
-    report::Report { included: 0, wrapped: None, error: Some(Said { message, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: Vec::new(), refused: true }
+    report::Report { included: 0, wrapped: None, error: Some(Said { message, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), start: Vec::new(), refused: true, read: Default::default() }
 }
 
 pub fn check_failed(message: String) -> String {
@@ -1187,6 +1178,13 @@ mod tests {
 
     fn files(list: &[&str]) -> MapFiles {
         MapFiles::new(list.iter().map(|p| (p.to_string(), Vec::new())).collect())
+    }
+
+    #[test]
+    fn a_place_in_a_directory_with_in_in_its_name_is_whole() {
+        let files = r#"{"/a in b/m.conf":"events { }\ninclude \"/a in b/c in d.conf\";\n","/a in b/c in d.conf":"\n}\n"}"#;
+        let error = r#""error":{"message":"unexpected \"}\"","file":"/a in b/c in d.conf","line":2}"#;
+        for answer in [parse_json(files, "/a in b/m.conf"), check_json(files, "/a in b/m.conf")] { assert!(answer.contains(error), "{answer}") }
     }
 
     #[test]

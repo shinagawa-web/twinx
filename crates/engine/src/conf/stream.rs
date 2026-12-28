@@ -740,7 +740,7 @@ impl Builder<'_> {
             match crate::map::parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &template) {
                 Ok(map) => if last(d) { parsed.0.push((name.to_ascii_lowercase(), map)) },
                 Err(_) if let Some(n) = unknown.take() => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
-                Err(e) => return Err(if e.contains(" in ") { e } else { format!("{e} in {}", d.at) }),
+                Err(e) => return Err(if crate::check::placed(&e) { e } else { format!("{e} in {}", d.at) }),
             }
         }
         for d in block.iter().filter(|d| d.name == "limit_conn_zone" && stream_reads(d, STREAM)) {

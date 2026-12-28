@@ -65,14 +65,14 @@ fn ends_refused(main: &[Directive], i: usize) -> bool {
 fn closed_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<(String, Vec<String>)> {
     let (last, before) = main.split_last().filter(|(last, _)| last.block.is_some())?;
     let main: Vec<Directive> = match first {
-        Some(first) => up_to(main, first.rsplit_once(" in ")?.1).0.iter().map(closed).collect(),
+        Some(first) => up_to(main, crate::place::cut(first)?.1).0.iter().map(closed).collect(),
         None => before.iter().cloned().chain([Directive { end: OPEN.into(), ..last.clone() }]).collect(),
     };
     let (error, mut read) = read_declaring(&main, host, prefix)?;
     let error = error.filter(|e| on_own_line(&main, e))?;
     read.retain(|w| !w.ends_with(OPEN));
     let mut warnings = Vec::new();
-    if let Some((_, at)) = error.rsplit_once(" in ") { refusal_in(&up_to(&main, at).0, Context::Main, &main, &mut Vec::new(), None, &mut warnings); }
+    if let Some((_, at)) = crate::place::cut(&error) { refusal_in(&up_to(&main, at).0, Context::Main, &main, &mut Vec::new(), None, &mut warnings); }
     add_missing(&mut warnings, read);
     Some((error, warnings))
 }
@@ -94,8 +94,8 @@ fn add_missing(warnings: &mut Vec<String>, read: Vec<String>) {
     warnings.extend(missing);
 }
 
-fn placed(warning: &str) -> bool {
-    crate::report::Said::from(warning.to_string()).at.is_some()
+pub(crate) fn placed(warning: &str) -> bool {
+    crate::place::line(warning).is_some()
 }
 
 const OPEN: &str = "the end of an open block";
@@ -125,7 +125,7 @@ fn up_to(block: &[Directive], at: &str) -> (Vec<Directive>, bool) {
 
 fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix: &Path) -> Option<(Option<String>, Vec<String>)> {
     main.last().filter(|d| d.block.is_some() && d.end.is_empty())?;
-    let read = first.and_then(|e| e.rsplit_once(" in ")).map_or_else(|| main.to_vec(), |(_, at)| up_to(main, at).0);
+    let read = first.and_then(crate::place::cut).map_or_else(|| main.to_vec(), |(_, at)| up_to(main, at).0);
     let main: Vec<Directive> = read.iter().map(closed).collect();
     let (error, mut warnings) = read_declaring(&main, host, prefix)?;
     warnings.retain(|w| !w.ends_with(OPEN));
@@ -141,7 +141,7 @@ fn open_refusal(main: &[Directive], first: Option<&str>, host: &dyn Host, prefix
 fn on_own_line(main: &[Directive], error: &str) -> bool {
     const AT_END: [&str; 10] = ["\"ssl_protocols\" must enable TLSv1.3 for the ", "no \"ssl_certificate\" is defined for ", "no \"ssl_certificate_key\" is defined for ", "no servers in upstream", "resolving names at run time requires upstream", "duplicate location \"", "no handler for server", "unknown mail protocol for server", "no \"auth_http\" is defined for server", "no resolver defined to resolve names at run time"];
     if error.starts_with("could not build map_hash, ") { return !main.iter().any(|d| holds(d, &|d| d.name == "map" && d.end == OPEN)) }
-    let Some((message, at)) = error.rsplit_once(" in ") else { return false };
+    let Some((message, at)) = crate::place::cut(error) else { return false };
     if at == OPEN || AT_END.iter().any(|m| message.starts_with(m)) { return false }
     let looked_up = message.starts_with("host not found in upstream \"") || message.starts_with("no port in upstream \"");
     let unended = message.ends_with(" is defined for server");
@@ -184,7 +184,7 @@ pub fn earliest(main: &[Directive], error: String) -> String {
     }
     let mut all = Vec::new();
     places(main, &mut all);
-    let line = |e: &str| e.rsplit_once(" in ").and_then(|(_, at)| all.iter().position(|a| *a == at));
+    let line = |e: &str| crate::place::cut(e).and_then(|(_, at)| all.iter().position(|a| *a == at));
     if line(&error).zip(line(&first)).is_some_and(|(e, f)| e < f || e == f && first.starts_with("unknown directive \"")) { error } else { first }
 }
 
@@ -195,7 +195,7 @@ fn holds(d: &Directive, found: &dyn Fn(&Directive) -> bool) -> bool {
 fn unknown_in_http(main: &[Directive], server: Server) -> Option<(String, Vec<String>)> {
     let mut warnings = Vec::new();
     let first = refusal_noting(main, Context::Main, server, &mut warnings).filter(|e| e.starts_with("unknown directive \""))?;
-    let (_, at) = first.rsplit_once(" in ")?;
+    let (_, at) = crate::place::cut(&first)?;
     main.iter().any(|d| d.name == "http" && holds(d, &|d| d.at == at)).then_some((first, warnings))
 }
 
@@ -208,7 +208,7 @@ fn before_unknown_variable(main: &[Directive], server: Server) -> Option<(String
 
 pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(String, Vec<String>)> {
     if error.starts_with("unknown \"") && error.ends_with("\" variable") { return unknown_in_http(main, server).or_else(|| before_unknown_variable(main, server)) }
-    let (message, at) = error.rsplit_once(" in ")?;
+    let (message, at) = crate::place::cut(error)?;
     let position = |found: &dyn Fn(&Directive) -> bool| main.iter().position(|d| holds(d, found));
     let named = |d: &Directive| d.at == at && message.contains(&format!("\"{}\"", d.name));
     let later = if message.starts_with("unknown thread pool \"") { main.len() } else { position(&named).or_else(|| position(&|d| d.at == at))? };
@@ -217,7 +217,7 @@ pub fn before_later(main: &[Directive], error: &str, server: Server) -> Option<(
 }
 
 pub fn warnings_before(main: &[Directive], error: &str, (host, prefix): (&dyn Host, &Path)) -> Option<Vec<String>> {
-    let (_, at) = error.rsplit_once(" in ")?;
+    let (_, at) = crate::place::cut(error)?;
     let later = main.iter().position(|d| holds(d, &|d| d.at == at))?;
     let mut warnings = Vec::new();
     refusal_noting(&up_to(&main[..=later], at).0, Context::Main, Some((host, prefix)), &mut warnings);
