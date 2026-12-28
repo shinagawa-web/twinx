@@ -140,6 +140,16 @@ pub struct Counted {
 }
 
 impl Shared {
+    pub fn trade_vars(&self, other: &Shared) {
+        self.vars.borrow_mut().trade(&mut other.vars.borrow_mut());
+        self.geo.swap(&other.geo);
+    }
+
+    pub fn copy_vars(&self, other: &Shared) {
+        self.vars.borrow_mut().trade(&mut other.vars.borrow().clone());
+        self.geo.borrow_mut().clone_from(&other.geo.borrow());
+    }
+
     pub fn next(&mut self) {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
@@ -638,11 +648,6 @@ impl Request {
 
     pub fn set_var(&self, name: &str, value: String) {
         self.shared.vars.borrow_mut().put(name, value);
-    }
-
-    pub fn trade_vars(&self, other: &Request) {
-        self.shared.vars.borrow_mut().trade(&mut other.shared.vars.borrow_mut());
-        self.shared.geo.swap(&other.shared.geo);
     }
 
     pub fn set_captures(&self, re: &Regex, caps: &Captures) {
