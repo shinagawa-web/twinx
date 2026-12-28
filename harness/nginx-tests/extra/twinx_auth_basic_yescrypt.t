@@ -49,6 +49,7 @@ my %good = (
 	parallel => '$y$j95.0$abcdefgh$qPP5b98pSZt2goCaNf9fJAn8YJ/v2oxgHxGxuvjWyd5',
 	time => '$y$j75/.$abcdefgh$t/xUEJe/erLZog3kvsrM9GtyvYAwcZWaraUED2VU5W7',
 	worm => '$y$/75$abcdefgh$jnijCVbMELG6cyUYTUDSRDfCqfDxH4yKX4iBPAkccZ3',
+	scrypt => '$7$46..../....SodiumChloride$nfLaW22izNxzxJQcf4WKNqBs/kek/ob.EmXOVoHAwgB',
 );
 
 my $hash = 'uMUXG79B2cFpoAYyDccUnsaH/aGTyBYMlnQidzyag01';
