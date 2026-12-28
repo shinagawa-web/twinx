@@ -3087,7 +3087,9 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
         if let Some(said) = &misused { ssi_fault(level, r, said) }
         let fault = |said: Option<String>| if let Some(said) = said.filter(|_| misused.is_none()) { ssi_fault(level, r, &said) };
         let sink = match &mut block { Some((_, b)) => b, None => &mut out };
-        let done = match piece.lowered() {
+        let unended = misused.is_some() && matches!(&piece, crate::ssi::Piece::Command(name, _) if name == "endblock");
+        let done = match piece {
+            crate::ssi::Piece::Command(..) if misused.is_some() => Err(()),
             crate::ssi::Piece::Text(t) => { if state.output { sink.extend(t) } Ok(()) }
             crate::ssi::Piece::Invalid(_) if !state.output => Ok(()),
             crate::ssi::Piece::Invalid(_) => Err(()),
@@ -3140,7 +3142,7 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
             },
         };
         if dates.failed.get() { return Err(None) }
-        if done.is_err() && !level.ssi_silent_errors { block.as_mut().map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
+        if done.is_err() && !level.ssi_silent_errors { block.as_mut().filter(|_| !unended).map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
     }
     flow.borrow_mut().push(Passing::Out(out.len() - passed));
     settle(&mut out, pending).await?;

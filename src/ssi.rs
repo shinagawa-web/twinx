@@ -9,13 +9,6 @@ pub enum Piece {
     Invalid(Option<String>),
 }
 
-impl Piece {
-    pub fn lowered(mut self) -> Piece {
-        if let Piece::Command(_, params) = &mut self { params.iter_mut().for_each(|p| p.0.make_ascii_lowercase()) }
-        self
-    }
-}
-
 type Names = &'static [&'static str];
 
 fn parameters(command: &str) -> Option<(Names, Names)> {
