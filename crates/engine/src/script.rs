@@ -376,6 +376,26 @@ pub fn holds(env: &mut impl Env, cond: &Condition, steps: &Steps) -> Result<bool
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Access {
+    #[default]
+    Allowed,
+    Denied,
+    Unevaluated,
+}
+
+impl Access {
+    fn of<K: Kind>(level: &LevelOf<K>, client: Option<core::net::IpAddr>) -> Self {
+        let Some((net, _)) = level.access.first().filter(|_| level.access.iter().any(|(_, allow)| !allow)) else { return Self::Allowed };
+        if net.is_some() && client.is_none() { return Self::Unevaluated }
+        match crate::geo::denied(&level.access, client.unwrap_or(core::net::Ipv4Addr::LOCALHOST.into())) {
+            true if level.satisfy_any => Self::Unevaluated,
+            true => Self::Denied,
+            false => Self::Allowed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Asked {
     pub method: String,
@@ -398,6 +418,7 @@ pub struct Asked {
     pub files: Option<Vec<(String, bool)>>,
     pub logged: Vec<(String, String)>,
     pub invalid_referer: Option<bool>,
+    pub access: Access,
 }
 
 static INVALID_REFERER: u8 = 0;
@@ -560,6 +581,18 @@ impl Env for Asked {
         self.unparsed.is_some()
     }
 
+    fn denied(&self) -> bool {
+        self.access == Access::Denied
+    }
+
+    fn access(&self) -> Option<String> {
+        match self.access {
+            Access::Allowed => None,
+            Access::Denied => Some("access status=403".into()),
+            Access::Unevaluated => Some("access unevaluated".into()),
+        }
+    }
+
     fn searching(&mut self) {
         self.invalid_referer = None;
     }
@@ -599,6 +632,7 @@ impl<'l, K: Kind> At<'l, K> for Asked {
         let mut failed = false;
         let valid = level.referers.as_ref().is_none_or(|r| r.valid(self.header("referer"), &Steps::default(), &mut |_| failed = true));
         self.invalid_referer = (!failed).then_some(!valid);
+        self.access = Access::of(level, self.client);
     }
 }
 
