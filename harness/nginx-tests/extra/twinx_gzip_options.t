@@ -25,9 +25,16 @@ for (1 .. 2000) {
 	$block .= chr(97 + ($x >> 16) % 26);
 }
 
+my $lines = '';
+for (1 .. 2500) {
+	my @n = map { $x = ($x * 1103515245 + 12345) % 2**31; ($x >> 16) % 50 } 1 .. 2;
+	$lines .= "item $n[0] of $n[1]\n";
+}
+
 my %files = (
 	'rep.html' => $block x 10,
 	'large.html' => join('', map { sprintf "%06d\n", $_ } 1 .. 20000),
+	'lines.html' => $lines,
 );
 
 my @rows = (
@@ -42,6 +49,8 @@ my @rows = (
 		'large.html', 0 ],
 	[ 'gunzip_buffers', 'gunzip on; gzip_static always; gunzip_buffers 64 4k;',
 		'large.html', 0 ],
+	[ 'gzip_comp_level', 'gzip on; gzip_comp_level 1;', 'lines.html', 1 ],
+	[ 'gzip_comp_level', 'gzip on; gzip_comp_level 9;', 'lines.html', 1 ],
 );
 
 my @sizes = (
@@ -91,7 +100,7 @@ for my $n ('d', 0 .. $#rows) {
 	}
 }
 
-$t->plan(@rows * 3 + @sizes)->run();
+$t->plan(@rows * 3 + @sizes + 1)->run();
 
 my %gzipped;
 
@@ -134,3 +143,7 @@ for my $s (@sizes) {
 		ok(abs($size - $default) <= $default * 0.1, "$what, about the same");
 	}
 }
+
+my ($fast, $best) = @gzipped{$#rows - 1, $#rows};
+ok($best > 0 && $best < $fast * 0.9,
+	"gzip_comp_level, size $best at level 9, $fast at level 1, smaller");
