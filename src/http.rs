@@ -2619,6 +2619,15 @@ fn run_ahead<'a>(server: &Server, level: &'a Level, r: &Request) -> Option<&'a L
     Some(s.level)
 }
 
+fn server_ahead(server: &Server, r: &Request) -> bool {
+    if server.level.script.is_empty() { return true }
+    prepare(server, &server.level, "", r);
+    let ran = run_ahead(server, &server.level, r).is_some();
+    r.shared.scripted.set(None);
+    r.shared.server_scripted.set(ran);
+    ran
+}
+
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     let unlocated = r.shared.unlocated.replace(false);
     let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
@@ -2719,7 +2728,8 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Request, client: &Stream, http1: bool) -> bool {
     let checked = !(level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none());
-    if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !http1 && !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !http1 && !(level.script.is_empty() && server.level.script.is_empty()) { return false }
+    if !server_ahead(server, r) { return false }
     prepare(server, level, prefix, r);
     let Some(level) = run_ahead(server, level, r) else { return false };
     realip(level, r);
@@ -5842,7 +5852,7 @@ fn browser(ua: &str) -> (bool, bool) {
 
 async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u16>, found: Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let mut to = Cow::Borrowed(r);
-    let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
+    let rewrite = !r.shared.server_scripted.take() && !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
         Ok(()) if rewrite => match server_rewrite(server, &mut to, found) {
             Ok(found) => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
