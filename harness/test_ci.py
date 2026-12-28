@@ -1961,8 +1961,9 @@ class ReleaseCounts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             dist = Path(directory)
             (dist / "nginx-tests-nginx-aarch64.json").write_text(written({"1 a": "ok", "2 b": "ok"}))
-            for state, code in (("ok", 0), ("not ok", 1)):
-                (dist / "nginx-tests-twinx-aarch64.json").write_text(written({"1 a": "ok", "2 b": state}))
+            for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
+                                ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
+                (dist / "nginx-tests-twinx-aarch64.json").write_text(written(twinx))
                 done = subprocess.run([sys.executable, release_counts.__file__, str(dist), "aarch64"],
                                       capture_output=True, text=True)
                 self.assertEqual(done.returncode, code)
