@@ -4689,11 +4689,13 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                 let ctype = Some(content_type(level, exten(&r.uri)));
                 if r.method == "HEAD" { return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, told: Some(Some(length)), ..Response::default() }) }
                 let end = at + length;
+                let with_head = buf.get(end..buf.len().min(level.memcached_buffer_size)).is_some_and(|tail| !crate::memcached::TRAILER.starts_with(tail));
+                let invalid = format!("{INVALID_TRAILER} while {}", if with_head { READING_HEAD } else { "reading upstream" });
                 if buf.len() < end + crate::memcached::TRAILER.len() {
                     let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new((buf.len() - at) as u64)), before: at as u64, start: seen.start };
                     let (logs, number, about) = (level.error_log.clone(), r.shared.number, About(r, &url, None).to_string());
                     let log = Box::new(move |e: Option<&std::io::Error>| {
-                        let msg = e.map_or_else(|| INVALID_TRAILER.to_string(), |e| format!("{} while reading upstream", read_failed("recv", e)));
+                        let msg = e.map_or_else(|| invalid.clone(), |e| format!("{} while reading upstream", read_failed("recv", e)));
                         log_about(&logs, "error", &msg, (number, &about));
                     });
                     let tail = buf.split_off(end.min(buf.len()));
@@ -4702,7 +4704,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                     return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, rest: Some(Box::new(rest)), unbuffered: true, ..Response::default() });
                 }
                 let body = buf[at..end].to_vec();
-                if buf[end..] == *crate::memcached::TRAILER { up.put(s, addr, tag) } else { log_at(level, r, "error", INVALID_TRAILER, &url) }
+                if buf[end..] == *crate::memcached::TRAILER { up.put(s, addr, tag) } else { log_at(level, r, "error", &invalid, &url) }
                 return seen.on(Response { status: 200, ctype, headers, ranges: true, single_range: true, body, ..Response::default() });
             }
         }
@@ -7685,7 +7687,7 @@ const CONNECTING: &str = "connecting to upstream";
 const HANDSHAKING: &str = "SSL handshaking to upstream";
 const READING_HEAD: &str = "reading response header from upstream";
 const TIMED_OUT: &str = "upstream timed out (110: Connection timed out)";
-const INVALID_TRAILER: &str = "memcached sent invalid trailer while reading upstream";
+const INVALID_TRAILER: &str = "memcached sent invalid trailer";
 const PREMATURE: &str = "upstream prematurely closed connection";
 const SENDING: &str = "sending request to upstream";
 const BIG_HEADER: &str = "upstream sent too big header";
