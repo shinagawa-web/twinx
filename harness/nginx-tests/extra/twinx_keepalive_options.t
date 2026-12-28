@@ -14,6 +14,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 use IO::Select;
+use Socket qw/ inet_aton /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy upstream_keepalive/)
 	->has(qw/upstream_ip_hash upstream_least_conn socket_ssl/)
@@ -125,23 +126,18 @@ start($t, <<'END');
         proxy_socket_keepalive on;
 
         location / {
-            proxy_pass http://127.0.0.1:8081;
+            proxy_pass http://127.0.0.1:8083/timer;
         }
         location /off {
-            proxy_pass http://127.0.0.1:8081/;
+            proxy_pass http://127.0.0.1:8083/timer;
             proxy_socket_keepalive off;
         }
     }
 
-    server {
-        listen       127.0.0.1:8081;
-        server_name  localhost;
-    }
-
 END
 
-like(http_get('/'), qr/SEE-THIS/, 'proxy_socket_keepalive on');
-like(http_get('/off'), qr/SEE-THIS/, 'proxy_socket_keepalive off');
+like(http_get('/'), qr/ 200 .*ka:1$/s, 'proxy_socket_keepalive on');
+like(http_get('/off'), qr/ 200 .*ka:0$/s, 'proxy_socket_keepalive off');
 
 start($t, <<'END');
 
@@ -316,6 +312,29 @@ sub leave {
 	return -s "$d/state" ? $t->read_file('state') : undef;
 }
 
+sub keepalive_timer {
+	my ($peer, $local) = @_;
+	my $hex = sub {
+		my ($host, $port) = @_;
+		sprintf('%08X:%04X', unpack('V', inet_aton($host)), $port);
+	};
+	my ($from, $to) = ($hex->(@$peer), $hex->(@$local));
+	for (1 .. 200) {
+		my $timer = 'none';
+		open my $fh, '<', '/proc/net/tcp' or return 'none';
+		while (<$fh>) {
+			my @f = split;
+			next unless @f > 5 && $f[1] eq $from && $f[2] eq $to;
+			($timer) = split /:/, $f[5];
+			last;
+		}
+		return $timer eq '02' ? 1 : $timer eq '00' ? 0 : $timer
+			unless $timer eq '01';
+		select undef, undef, undef, 0.01;
+	}
+	return 'unacked';
+}
+
 sub http_daemon {
 	my ($t, $port) = @_;
 
@@ -341,6 +360,16 @@ sub http_daemon {
 		}
 
 		next unless $uri;
+
+		if ($uri eq '/timer') {
+			my $ka = keepalive_timer(
+				[ $client->peerhost(), $client->peerport() ],
+				[ $client->sockhost(), $client->sockport() ]);
+
+			print $client "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nka:$ka";
+			close $client;
+			next;
+		}
 
 		my $head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\n";
 
