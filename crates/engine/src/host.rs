@@ -9,6 +9,7 @@ pub fn sized_only(size: u64) -> Result<Box<dyn core::any::Any>, String> {
 
 pub trait Host {
     fn asks_system(&self) -> bool { true }
+    fn accounts(&self) -> bool { self.asks_system() }
     fn only_checks(&self) -> bool { false }
     fn open_files(&self) -> Option<u64> { None }
     fn control_api(&self) -> bool { false }
