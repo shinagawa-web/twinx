@@ -26,7 +26,8 @@ my @rows = (
 	{ name => 'quic_active_connection_id_limit',
 		conf => 'quic_active_connection_id_limit 5;', alpn => 'h3',
 		tp => { 0x0e => 5 }, get => 1 },
-	{ name => 'quic_gso', conf => 'quic_gso on;', alpn => 'h3', get => 1 },
+	{ name => 'quic_gso', conf => 'quic_gso on;', alpn => 'h3', get => 1,
+		large => 1 },
 	{ name => 'quic_host_key', conf => 'quic_host_key host.key;',
 		alpn => 'h3', get => 1 },
 );
@@ -43,6 +44,9 @@ for my $row (@rows) {
 
         location / {
             return 200 "$row->{name}";
+        }
+
+        location /large {
         }
     }
 
@@ -88,9 +92,13 @@ system('openssl req -x509 -new '
 
 $t->write_file('host.key', 'x' x 32);
 
+my $large = join '', map { sprintf "%09d\n", $_ } 1 .. 30000;
+$t->write_file('large', $large);
+
 my $plan = 0;
 for my $row (@rows) {
-	$plan += 1 + keys(%{$row->{tp} || {}}) + ($row->{get} ? 2 : 0);
+	$plan += 1 + keys(%{$row->{tp} || {}}) + ($row->{get} ? 2 : 0)
+		+ ($row->{large} ? 1 : 0);
 }
 
 $t->plan($plan)->run();
@@ -119,6 +127,28 @@ for my $row (@rows) {
 	}
 	is($status, 200, "$row->{name} status");
 	is($body, $row->{name}, "$row->{name} body");
+
+	next unless $row->{large};
+
+	$s = Test::Nginx::HTTP3->new($row->{port}, opts => { 5 => 1048576 });
+	$body = $s ? get_body($s, '/large', 2) : '';
+	ok($body eq $large, "$row->{name} large body in 2 s");
+}
+
+sub get_body {
+	my ($s, $path, $limit) = @_;
+	bless $s, 'RareAcks';
+	my $frames = eval {
+		local $SIG{ALRM} = sub { die "timeout\n" };
+		alarm($limit);
+		my $sid = $s->new_stream({ path => $path });
+		my $got = $s->read(all => [{ sid => $sid, fin => 1 }]);
+		alarm(0);
+		$got;
+	};
+	alarm(0);
+	return join '', map { $_->{data} }
+		grep { $_->{type} eq "DATA" } @{$frames || []};
 }
 
 sub alpn {
@@ -151,4 +181,14 @@ sub params {
 		$tp{$id} = $n;
 	}
 	return \%tp;
+}
+
+package RareAcks;
+
+use parent -norequire, 'Test::Nginx::HTTP3';
+
+sub handle_frames {
+	my ($self, @args) = @_;
+	$self->{send_ack} = ++$self->{packets} % 8 == 0;
+	return $self->SUPER::handle_frames(@args);
 }
