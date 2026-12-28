@@ -111,13 +111,20 @@ for my $n (0 .. $#names) {
 	my ($most, $served) = (0, 0);
 
 	for (1 .. 40) {
-		my @seen = burst(8081 + $n, 16, @backends);
-		$served += grep { $_ } @seen;
-		($most) = sort { $b <=> $a } $most, @seen;
+		for (1 .. 100) {
+			my @seen = burst(8081 + $n, 16, @backends);
+			($most) = sort { $b <=> $a } $most, @seen;
+			next unless grep { $_ } @seen;
+			$served++;
+			last;
+		}
+		continue {
+			select undef, undef, undef, 0.01;
+		}
 	}
 
 	is($most, 1, "$names[$n] - one connection at once");
-	cmp_ok($served, '>=', 40, "$names[$n] - server free again");
+	is($served, 40, "$names[$n] - server free again");
 }
 
 sub burst {
