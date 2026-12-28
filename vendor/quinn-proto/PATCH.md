@@ -4,6 +4,8 @@ Upstream: quinn-proto 0.11.19 from crates.io
 (sha256 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`).
 Every file here but this one is the published crate, byte for byte, except the
 changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+When a published advisory is fixed in this copy, its GHSA id is written in this
+file, because `harness/vendored_advisories.py` stops a release on any other one.
 
 ## Change 1: no early key update (#880)
 

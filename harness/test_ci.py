@@ -19,6 +19,7 @@ import same_as_main
 import run_tests
 import nginx_not_passing
 import release_counts
+import vendored_advisories
 DONE = "access_log_variables.t"
 OPEN = "map.t"
 
@@ -1869,6 +1870,61 @@ class VendoredPatchTests(unittest.TestCase):
         for name in names:
             with self.subTest(name=name):
                 self.assertRegex(source, rf"#\[test\]\s+fn {name}\(")
+
+
+class VendoredAdvisories(unittest.TestCase):
+    ADVISORY = {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "severity": "high", "summary": "a panic"}
+
+    def check(self, answer, patch="", status=0, message=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            crate = tmp / "vendor" / "own"
+            crate.mkdir(parents=True)
+            (crate / "Cargo.toml").write_text('[package]\nname = "own"\nversion = "1.2.3"\n')
+            (crate / "PATCH.md").write_text(patch)
+            (tmp / "harness").mkdir()
+            script = shutil.copy(vendored_advisories.__file__, tmp / "harness")
+            (tmp / "answer").write_text(answer)
+            (tmp / "message").write_text(message)
+            gh = tmp / "bin" / "gh"
+            gh.parent.mkdir()
+            gh.write_text(f'#!/bin/sh\necho "$@" > {tmp}/asked\ncat {tmp}/answer\n'
+                          f'cat {tmp}/message >&2\nexit {status}\n')
+            gh.chmod(0o755)
+            done = subprocess.run([sys.executable, script], capture_output=True, text=True,
+                                  env={**os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}"})
+            asked = (tmp / "asked").read_text()
+        self.assertTrue(asked.startswith("api advisories?ecosystem=rust&affects=own@1.2.3"), asked)
+        return done
+
+    def test_none_passes_with_one_line(self):
+        done = self.check("[]")
+        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 0 advisories found, 0 named in PATCH.md\n"))
+
+    def test_one_not_named_fails(self):
+        done = self.check(json.dumps([self.ADVISORY]), "GHSA-aaaa-bbbb-dddd")
+        self.assertEqual((done.returncode, done.stdout), (1, "own 1.2.3: GHSA-aaaa-bbbb-cccc high a panic\n"))
+
+    def test_one_named_in_patch_md_passes(self):
+        done = self.check(json.dumps([self.ADVISORY]), "Fixes GHSA-aaaa-bbbb-cccc.")
+        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 1 advisories found, 1 named in PATCH.md\n"))
+
+    def test_a_failed_request_fails_with_its_message(self):
+        done = self.check("[]", status=1, message="gh: Forbidden (HTTP 403)")
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("gh: Forbidden (HTTP 403)", done.stderr)
+
+    def test_an_answer_that_is_not_a_json_list_fails(self):
+        for answer in ("<html></html>", "", '{"message": "Not Found"}'):
+            with self.subTest(answer=answer):
+                done = self.check(answer)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn("the answer is not", done.stderr)
+
+    def test_the_release_runs_it_before_the_builds(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "release.yml").read_text()
+        job = workflow.split("\n  release-tag:\n", 1)[1].split("\n  build:\n", 1)[0]
+        self.assertLess(job.index("actions/checkout@"), job.index("python3 harness/vendored_advisories.py"))
 
 
 class ReleaseCounts(unittest.TestCase):
