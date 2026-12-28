@@ -547,7 +547,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             let seat = match seat() {
                 Ok(seat) => seat,
                 Err(n) if retired() => { if let Ok(s) = stream.into_std() { let _ = std::io::Write::write(&mut &s, not_enough(n).as_bytes()); } continue }
-                Err(n) => { drop(stream); refused(&config, addr, n); continue }
+                Err(n) => { drop(stream); refused(&config, addr, false, n); continue }
             };
             crate::shm::count(Stat::Handled);
             if let (Module::Mail, Some(server)) = (module, config.mail.iter().find(|s| s.listen.contains(&addr))) {
@@ -565,7 +565,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             }
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-            let (addr, tls) = if local != addr && let Some(on) = route::on_address(&config, &local) { (local, on.ssl) } else { (addr, tls) };
+            let (addr, tls) = if local != addr && let Some(on) = route::on_address(&config, &local, false) { (local, on.ssl) } else { (addr, tls) };
             crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
@@ -578,7 +578,7 @@ fn not_accepted(config: &Config, (addr, module): (SocketAddr, Module), e: &std::
         _ => ("alert", 10),
     };
     let logs = match module {
-        Module::Http => route::on_address(config, &addr).map(|on| &config.servers[on.default].level.error_log),
+        Module::Http => route::on_address(config, &addr, false).map(|on| &config.servers[on.default].level.error_log),
         Module::Stream => config.stream.on(&addr).map(|on| &on.default().error_log),
         Module::Mail => config.mail.iter().find(|s| s.listen.contains(&addr)).map(|s| &s.error_log),
     };
@@ -665,8 +665,8 @@ pub(crate) fn not_enough(n: usize) -> String {
     format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id())
 }
 
-pub(crate) fn refused(config: &Config, addr: SocketAddr, n: usize) {
-    let Some(on) = route::on_address(config, &addr) else { return };
+pub(crate) fn refused(config: &Config, addr: SocketAddr, quic: bool, n: usize) {
+    let Some(on) = route::on_address(config, &addr, quic) else { return };
     let line = not_enough(n);
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
     config.servers[on.default].level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
@@ -692,15 +692,15 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         let left = || default_server(&config, addr).level.client_header_timeout.saturating_sub(arrived.elapsed());
         let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Ok(true)) };
         let Some(plain) = crate::tls::unread(plain, default_server(&config, addr), peer, addr) else { return };
-        if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true) { let _ = stream.set_nodelay(true); }
+        if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true, false) { let _ = stream.set_nodelay(true); }
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer, left())).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
         let Some((stream, early, ssl)) = accepted else { return };
         connection(config, stream, (addr, local, peer, ssl), fresh, None, early, Some(arrived)).await
     }
 }
 
-pub(crate) fn nodelay_settled(config: &Config, listen: SocketAddr, tls: bool) -> bool {
-    crate::unix::is(&listen) || tls && default_server(config, listen).level.tcp_nodelay
+pub(crate) fn nodelay_settled(config: &Config, listen: SocketAddr, tls: bool, quic: bool) -> bool {
+    crate::unix::is(&listen) || tls && default_of(config, listen, quic).level.tcp_nodelay
 }
 
 #[derive(Default)]
@@ -1025,14 +1025,14 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut between = None::<Box<Between>>;
-    let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some()));
+    let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some(), crate::tls::over_quic(ssl.as_deref())));
     let mut owned = config;
     let (mut timer, mut scan) = (crate::stream::Timer::default(), Scan::default());
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && owned.servers.iter().any(|s| s.ssl.contains(&listen));
     if ssl.as_ref().is_some_and(|s| s.alpn == "h2") && !matches!(stream, Stream::Pipe(_)) {
         return Box::pin(crate::h2::serve(owned, stream, buf, (listen, local, peer, ssl), fresh.take())).await;
     }
-    let at = default_at(&owned, listen);
+    let at = default_at(&owned, listen, crate::tls::over_quic(ssl.as_deref()));
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
     loop {
         let config = &owned;
@@ -1050,7 +1050,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if let Some(k) = known.as_ref().filter(|k| Some(&*k.0) == host) { return k.1 }
             let steps = Steps::default();
             let Some(name) = host.filter(|_| !h3) else { return server_when_read(config, listen, sni, None).level.large_header_buffers };
-            let found = server(config, listen, Some(name), &steps).0.level.large_header_buffers;
+            let found = server(config, listen, crate::tls::over_quic(ssl.as_deref()), Some(name), &steps).0.level.large_header_buffers;
             if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
         };
@@ -1144,15 +1144,15 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
 
 fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
     let listen = addrs.0;
-    let at = default_at(&config, listen);
+    let at = default_at(&config, listen, crate::tls::over_quic(addrs.3.as_deref()));
     let sni = addrs.3.as_deref().filter(|s| s.alpn == "h3");
-    let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, host, &Steps::default()).0 }.level.large_header_buffers;
+    let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, crate::tls::over_quic(addrs.3.as_deref()), host, &Steps::default()).0 }.level.large_header_buffers;
     let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers)?, f.ended)));
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
     let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase };
-    let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some()));
+    let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some(), crate::tls::over_quic(addrs.3.as_deref())));
     Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, between: None }, asked))
 }
 
@@ -1222,7 +1222,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             r.shared.timedout.set(true);
             log_gone(&default.level, &r, Gone::TimedOut, line_read);
         }
-        let (server, captures, failed) = server(config, listen, r.host.as_deref(), &r.shared.steps);
+        let (server, captures, failed) = server(config, listen, crate::tls::over_quic(r.ssl.as_deref()), r.host.as_deref(), &r.shared.steps);
         let server = if r.host.is_none() && (second || matches!(gone, Some(Gone::Closed | Gone::Failed(_) | Gone::Broken)) || origin.as_ref().is_some_and(|o| matches!(o.refuse, Some(400 | 408 | LEFT)))) { server_when_read(config, listen, r.ssl.as_deref(), None) } else { server };
         name_captures(&mut r, captures);
         let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
@@ -2483,42 +2483,43 @@ impl Rest {
     }
 }
 
-fn negotiated<'a>(config: &'a Config, listen: SocketAddr, sni: &str) -> Option<&'a Server> {
+fn negotiated<'a>(config: &'a Config, listen: SocketAddr, ssl: &crate::tls::Session) -> Option<&'a Server> {
+    let sni = ssl.server_name.as_str();
     let name = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
-    route::named(config, &listen, Some(&name), &Steps::default()).ok().flatten().map(|(server, ..)| server)
+    route::named(config, &listen, ssl.quic, Some(&name), &Steps::default()).ok().flatten().map(|(server, ..)| server)
 }
 
 fn name_flags(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> NameFlags {
-    if let Some(flags) = route::on_address(config, &listen).and_then(|on| on.name_flags) { return flags }
+    if let Some(flags) = route::on_address(config, &listen, crate::tls::over_quic(ssl)).and_then(|on| on.name_flags) { return flags }
     NameFlags::of(&server_when_read(config, listen, ssl, host).level)
 }
 
 fn merges_slashes(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> bool {
-    let agreed = route::on_address(config, &listen).and_then(|on| on.merge_slashes);
+    let agreed = route::on_address(config, &listen, crate::tls::over_quic(ssl)).and_then(|on| on.merge_slashes);
     agreed.unwrap_or_else(|| server_when_read(config, listen, ssl, host).level.merge_slashes)
 }
 
 pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>) -> &'a Server {
     match host {
-        Some(host) => server(config, listen, valid_host(host).as_deref(), &Steps::default()).0,
-        None => ssl.filter(|s| !s.server_name.is_empty()).and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen)),
+        Some(host) => server(config, listen, crate::tls::over_quic(ssl), valid_host(host).as_deref(), &Steps::default()).0,
+        None => ssl.filter(|s| !s.server_name.is_empty()).and_then(|s| negotiated(config, listen, s)).unwrap_or_else(|| default_of(config, listen, crate::tls::over_quic(ssl))),
     }
 }
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
-    let Some(sni) = ssl.map(|s| s.server_name.as_str()).filter(|n| !n.is_empty() && verify > 0) else { return false };
+    let Some(ssl) = ssl.filter(|s| !s.server_name.is_empty() && verify > 0) else { return false };
     match host {
-        Some(host) => !sni.eq_ignore_ascii_case(host),
+        Some(host) => !ssl.server_name.eq_ignore_ascii_case(host),
         None => {
-            let mut here = config.servers.iter().filter(|s| s.listen.contains(&listen));
+            let mut here = config.servers.iter().filter(|s| if ssl.quic { s.sockets.contains(&(listen, true)) } else { s.listen.contains(&listen) });
             let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
-            (captures || here.next().is_some()) && negotiated(config, listen, sni).is_some()
+            (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
         }
     }
 }
 
 fn log_misdirected(config: &Config, listen: SocketAddr, r: &mut Request) {
-    let server = r.ssl.as_ref().and_then(|s| negotiated(config, listen, &s.server_name)).unwrap_or_else(|| default_server(config, listen));
+    let server = r.ssl.as_ref().and_then(|s| negotiated(config, listen, s)).unwrap_or_else(|| default_of(config, listen, crate::tls::over_quic(r.ssl.as_deref())));
     let headers = r.line.contains(" HTTP/") && r.line.split(' ').filter(|w| !w.is_empty()).nth(1).is_some_and(|t| t.starts_with('/'));
     let action = if headers { "request headers" } else { "request line" };
     r.server_name = server.name.clone();
@@ -8330,8 +8331,8 @@ pub fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
     r.captures = named;
 }
 
-pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>, steps: &Steps) -> (&'a Server, Vec<(String, String)>, Option<Failed>) {
-    route::server(config, &listen, host, steps)
+pub fn server<'a>(config: &'a Config, listen: SocketAddr, quic: bool, host: Option<&str>, steps: &Steps) -> (&'a Server, Vec<(String, String)>, Option<Failed>) {
+    route::server(config, &listen, quic, host, steps)
 }
 
 pub fn unread(server_name: Arc<str>, local: SocketAddr, length: usize) -> Request {
@@ -8344,10 +8345,10 @@ pub fn unread(server_name: Arc<str>, local: SocketAddr, length: usize) -> Reques
 }
 
 pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: SocketAddr, head: &str) -> Result<(&'a ServerOf<K>, Option<usize>, Request), u16> {
-    let default = route::default_server(config, listen);
+    let default = route::default_server(config, listen, false);
     let mut r = unread(default.name.clone(), local, head.len());
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, captures, failed) = route::server(config, listen, r.host.as_deref(), &r.shared.steps);
+    let (server, captures, failed) = route::server(config, listen, false, r.host.as_deref(), &r.shared.steps);
     if failed.is_some() { return Err(500) }
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
@@ -8370,25 +8371,29 @@ fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<route::Hit>, r
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
-    server.level.http2 || route::on_address(config, &listen).is_some_and(|on| on.http2)
+    server.level.http2 || route::on_address(config, &listen, false).is_some_and(|on| on.http2)
 }
 
-fn default_at(config: &Config, listen: SocketAddr) -> usize {
-    route::on_address(config, &listen).map_or(0, |on| on.default)
+fn default_at(config: &Config, listen: SocketAddr, quic: bool) -> usize {
+    route::on_address(config, &listen, quic).map_or(0, |on| on.default)
 }
 
 pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
-    route::default_server(config, &listen)
+    default_of(config, listen, false)
+}
+
+pub fn default_of(config: &Config, listen: SocketAddr, quic: bool) -> &Server {
+    route::default_server(config, &listen, quic)
 }
 
 fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instant) -> Instant {
-    if !route::on_address(config, &listen).is_some_and(|on| on.proxy_protocol) { return connected }
+    if !route::on_address(config, &listen, false).is_some_and(|on| on.proxy_protocol) { return connected }
     crate::proxy_protocol::accepted(number).unwrap_or(connected)
 }
 
 fn header_timeout(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, default: &Server, requests: u64) -> Duration {
     let sni = ssl.map(|s| s.server_name.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty() && requests > 1);
-    sni.map_or(default, |n| server(config, listen, Some(&n), &Default::default()).0).level.client_header_timeout
+    sni.map_or(default, |n| server(config, listen, crate::tls::over_quic(ssl), Some(&n), &Default::default()).0).level.client_header_timeout
 }
 
 fn keepalive(r: &Request) -> bool {
@@ -9783,7 +9788,7 @@ pub(crate) mod tests {
         for (flag, on) in [("on", true), ("off", false)] {
             let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:80; listen unix:/tmp/twinx-nodelay.sock; tcp_nodelay {flag}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-            let settled = |addr, tls| nodelay_settled(&config, addr, tls);
+            let settled = |addr, tls| nodelay_settled(&config, addr, tls, false);
             assert_eq!([settled(unix, false), settled(unix, true)], [true; 2]);
             assert_eq!([false, true].map(|tls| settled("127.0.0.1:80".parse().unwrap(), tls)), [false, on]);
         }
@@ -10179,7 +10184,7 @@ pub(crate) mod tests {
         let open = vec![(a.1, a.0, Module::Http), (b.1, b.0, Module::Http)];
         assert_eq!(bind(&config, &open, |_| {}).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
         assert_eq!((&*default_server(&config, a.0).name, &*default_server(&config, b.0).name), ("one", "two"));
-        assert_eq!(&*server(&config, b.0, Some("other"), &Default::default()).0.name, "two");
+        assert_eq!(&*server(&config, b.0, false, Some("other"), &Default::default()).0.name, "two");
     }
 
     #[test]
@@ -11364,7 +11369,7 @@ pub(crate) mod tests {
     fn speaks_http2_where_the_address_or_the_server_says_so() {
         let text = "events {} http { server { listen 127.0.0.1:8080; server_name one; } server { listen 127.0.0.1:8080 http2; server_name two; } server { listen 127.0.0.1:8081; server_name three; } server { listen 127.0.0.1:8081; server_name four; http2 on; } }";
         let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let on = |addr: &str, name: &str| http2(&config, addr.parse().unwrap(), server(&config, addr.parse().unwrap(), Some(name), &Default::default()).0);
+        let on = |addr: &str, name: &str| http2(&config, addr.parse().unwrap(), server(&config, addr.parse().unwrap(), false, Some(name), &Default::default()).0);
         assert!(on("127.0.0.1:8080", "one") && on("127.0.0.1:8080", "two"));
         assert!(!on("127.0.0.1:8081", "three") && on("127.0.0.1:8081", "four"));
     }
@@ -14646,11 +14651,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     server { listen 127.0.0.1:8080; server_name \"~^(?P<n1>[a-z]+)\\Q.h\\E$\"; } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
-        let name = |host: Option<&str>| server(&config, listen, host, &Default::default()).0.name.clone();
+        let name = |host: Option<&str>| server(&config, listen, false, host, &Default::default()).0.name.clone();
         let cases = [(Some("zz"), "a"), (None, ""), (Some("y.b.c"), "*.b.c"), (Some("y.x.b.c"), "*.x.b.c"), (Some("d.e"), "*.x.b.c"), (Some("y.d.e"), "*.x.b.c"),
                      (Some("f.z"), "f.*"), (Some("f.g.z"), "f.*"), (Some("xyz.h"), "~^(?P<n1>[a-z]+)\\Q.h\\E$"), (Some("xyzah"), "a")];
         for (host, expected) in cases { assert_eq!(&*name(host), expected, "{host:?}"); }
-        let captures = server(&config, listen, Some("xyz.h"), &Default::default()).1;
+        let captures = server(&config, listen, false, Some("xyz.h"), &Default::default()).1;
         assert_eq!(captures, [("0", "xyz.h"), ("1", "xyz"), ("n1", "xyz")].map(|(n, v)| (n.to_string(), v.to_string())));
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
         name_captures(&mut r, captures);
@@ -14669,8 +14674,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     server { listen 127.0.0.1:8080; server_name b; } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
-        assert_eq!(&*server(&config, listen, Some("b"), &Default::default()).0.name, "b");
-        assert_eq!(&*server(&config, listen, Some("c"), &Default::default()).0.name, "a");
+        assert_eq!(&*server(&config, listen, false, Some("b"), &Default::default()).0.name, "b");
+        assert_eq!(&*server(&config, listen, false, Some("c"), &Default::default()).0.name, "a");
         let s = &config.servers[0];
         assert_eq!((location(s, "/p").0, location(s, "/p").2), ("/p/", true));
         assert_eq!((location(s, "/p/x").0, location(s, "/p/x").2), ("/p/", false));

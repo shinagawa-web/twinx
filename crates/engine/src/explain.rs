@@ -368,7 +368,7 @@ fn over_quic<'a>(config: &'a ReadConfig, on: &'a Socket) -> impl Iterator<Item =
 }
 
 fn default_server<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool) -> &'a ReadServer {
-    if !h3 { return route::default_server(config, on) }
+    if !h3 { return route::default_server(config, on, false) }
     over_quic(config, on).find(|s| s.quic_defaults.contains(on)).or_else(|| over_quic(config, on).next()).unwrap_or(&config.servers[0])
 }
 
@@ -381,7 +381,7 @@ fn server_name_read<'a>(config: &ReadConfig, on: &Socket, ask: &'a Ask) -> Optio
 type Named<'a> = Result<Option<(&'a ReadServer, &'a ServerName, route::Captures)>, crate::pattern::Failed>;
 
 fn named<'a>(config: &'a ReadConfig, on: &'a Socket, h3: bool, host: Option<&str>, steps: &crate::backtrack::Steps) -> Named<'a> {
-    if h3 { route::named_in(over_quic(config, on), host, steps) } else { route::named(config, on, host, steps) }
+    if h3 { route::named_in(over_quic(config, on), host, steps) } else { route::named(config, on, false, host, steps) }
 }
 
 struct Reading<'a, F> {

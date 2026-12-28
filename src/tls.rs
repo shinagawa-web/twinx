@@ -1133,6 +1133,11 @@ pub struct Session {
     pub client_sigalg: String,
     pub early_data: Vec<u8>,
     pub early: bool,
+    pub quic: bool,
+}
+
+pub fn over_quic(ssl: Option<&Session>) -> bool {
+    ssl.is_some_and(|s| s.quic)
 }
 
 pub fn past_early(ssl: &mut Option<Arc<Session>>) {
@@ -1805,7 +1810,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let sent = sni(&came);
     let chosen = sent.as_deref().map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
     let name = hello.server_name().map(str::to_string).or_else(|| chosen.clone()).unwrap_or_default();
-    let (server, _, failed) = crate::http::server(config, listen, chosen.as_deref().or(hello.server_name()), &Default::default());
+    let (server, _, failed) = crate::http::server(config, listen, false, chosen.as_deref().or(hello.server_name()), &Default::default());
     named.set(Some(server));
     if let Some(failed) = failed {
         crate::http::log_connection(&server.level.error_log, "alert", &format!("{} while SSL handshaking", failed.0), client, listen);
