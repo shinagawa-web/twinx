@@ -135,6 +135,13 @@ fn located(url: &str, names: Names, lines: &mut Vec<Line>) -> Option<Vec<SocketA
     Some(addrs.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
 }
 
+pub fn relocated(url: &str, found: &[SocketAddr], names: Names, lines: &mut Vec<Line>) -> Option<Vec<SocketAddr>> {
+    if names.is_some() || found.is_empty() || responder_literal(url).is_some() { return located(url, names, lines) }
+    let name = twinx_engine::tls_keys::name_and_port(split(url)?.0).0;
+    lines.push(("warn", format!("no resolver defined to resolve {name}"), format!("{ABOUT}{name}")));
+    Some(found.to_vec())
+}
+
 pub fn request(id: &[u8]) -> Vec<u8> {
     der(0x30, &der(0x30, &der(0x30, &der(0x30, id))))
 }
@@ -149,9 +156,8 @@ pub fn stapled(chain: &[rustls::pki_types::CertificateDer], trusted: &[rustls::p
     let configured = responder_url.filter(|u| !u.is_empty());
     let url = configured.map(str::to_string).or_else(|| responder(&cert)).ok_or_else(|| "no OCSP responder URL in the certificate".to_string())?;
     let found = responder_addrs(&url, host).map_err(|e| format!("{e} in the certificate"))?;
-    let addrs = if configured.is_some() { found } else { responder_literal(&url).into_iter().collect() };
     let id = cert_id(&cert, &issuer);
-    Ok(Some((url, addrs, request(&id), id, issuer_der.to_vec())))
+    Ok(Some((url, found, request(&id), id, issuer_der.to_vec())))
 }
 
 pub fn staple((url, addrs): (&str, &[SocketAddr]), (request, id, issuer): (&[u8], &[u8], &[u8]), check: bool, now: i64, lines: &mut Vec<Line>) -> Option<(Vec<u8>, Option<i64>)> {
@@ -424,6 +430,11 @@ mod tests {
         assert_eq!(lines, []);
         assert_eq!(located("http://ocsp.example:81/ocsp", None, &mut lines), None);
         assert_eq!(lines, [("error", "no resolver defined to resolve ocsp.example".into(), " while requesting certificate status, responder: ocsp.example".into())]);
+        let (found, mut lines) = (vec!["127.0.0.2:81".parse().unwrap()], Vec::new());
+        assert_eq!(relocated("http://ocsp.example:81/ocsp", &found, None, &mut lines), Some(found.clone()));
+        assert_eq!(lines, [("warn", "no resolver defined to resolve ocsp.example".into(), " while requesting certificate status, responder: ocsp.example".into())]);
+        assert_eq!(relocated("http://127.0.0.1:81/", &found, None, &mut lines), Some(at("http://127.0.0.1:81/")));
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]
