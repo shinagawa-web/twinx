@@ -991,13 +991,17 @@ fn answer(error: Option<&Said>, notes: &[Note], handshake: Option<&str>, status:
 
 const UNFOLLOWED: &str = "\"steps\":[],\"answer\":null";
 
+fn uri_step(f: &follow::Followed<conf::Reading>) -> Option<String> {
+    Some(quote(&format!("uri {} {}", f.level.proxy_pass.as_ref()?.at, f.uri.as_ref()?)))
+}
+
 fn followed_json(c: &mut Chosen<'_>) -> String {
     if c.location.is_some_and(|l| error_page_for(&l.level.error_page, 404, true).is_some()) { c.status = None }
     if c.status.is_some() { return UNFOLLOWED.into() }
     let server = c.server;
     let f = follow::follow(server, &mut c.asked, &Default::default());
     let name = |i: Option<usize>| i.map_or("none".to_string(), |i| server.locations[i].path.clone());
-    let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).collect();
+    let steps: Vec<String> = f.steps.iter().map(|s| match s { Step::Location(i) => quote(&format!("location {}", name(*i))), Step::Said(s) => quote(s) }).chain(uri_step(&f)).collect();
     if let Some(&Step::Location(last)) = f.steps.iter().rev().find(|s| matches!(s, Step::Location(_))) {
         c.location = last.map(|i| &server.locations[i]);
         c.level = f.level;
@@ -1562,6 +1566,15 @@ mod tests {
         let server_script = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nset $x 1;\nrewrite ^/o(.*)$ /n$1;\nlocation /n {\nreturn 200 n$uri$x;\n}\n}\n}\n"));
         let s = explain_json(&server_script, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/ox"}"#);
         assert!(s.contains(r#""steps":["rewrite m:6 /ox -> /nx (no flag)","location /n","return m:8 200 n/nx1"],"answer":{"status":200,"text":"n/nx1","location":null}"#), "{s}");
+    }
+
+    #[test]
+    fn the_last_step_is_the_uri_proxy_pass_sends() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\nproxy_pass http://127.0.0.1:81/c/;\n}\nlocation /k/ {\nrewrite ^/k/(.*)$ /b/$1 break;\nproxy_pass http://127.0.0.1:81/c/;\n}\nlocation /d/ {\ndeny all;\nproxy_pass http://127.0.0.1:81/c/;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        assert!(ask("/a/x").contains(r#""steps":["location /a/","rewrite m:6 /a/x -> /b/x (last)","location /b/","uri m:9 /c/x"],"#), "{}", ask("/a/x"));
+        assert!(ask("/k/x").contains(r#""steps":["location /k/","rewrite m:12 /k/x -> /b/x (break)","uri m:13 /b/x"],"#), "{}", ask("/k/x"));
+        assert!(ask("/d/x").contains(r#""steps":["location /d/"],"#), "{}", ask("/d/x"));
     }
 
     #[test]

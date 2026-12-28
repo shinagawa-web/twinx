@@ -1283,8 +1283,8 @@ mod tests {
 
     #[test]
     fn says_whether_the_prefix_is_replaced_after_a_rewrite() {
-        let conf = "server { listen 127.0.0.1:8080;\nrewrite ^/a/(.*)$ /i/$1 break;\nrewrite ^/d/(.*)$ /i/$1;\nbreak;\nlocation /i/ {\nrewrite ^/i/l/(.*)$ /i/$1 last;\nproxy_pass http://127.0.0.1:9000/c/;\n}\n}";
-        for (path, uri) in [("/i/x", "/c/x"), ("/i/l/x", "/c/x"), ("/a/x", "/i/x"), ("/a/l/x", "/i/x"), ("/d/x", "/i/x"), ("/d/l/x", "/i/x")] {
+        let conf = "server { listen 127.0.0.1:8080;\nrewrite ^/a/(.*)$ /i/$1 break;\nrewrite ^/d/(.*)$ /i/$1;\nbreak;\nlocation /i/ {\nrewrite ^/i/l/(.*)$ /i/$1 last;\nproxy_pass http://127.0.0.1:9000/c/;\n}\nlocation /o/ {\nrewrite ^/o/(.*)$ /i/$1 last;\n}\n}";
+        for (path, uri) in [("/i/x", "/c/x"), ("/o/x", "/c/x"), ("/i/l/x", "/c/x"), ("/a/x", "/i/x"), ("/a/l/x", "/i/x"), ("/d/x", "/i/x"), ("/d/l/x", "/i/x")] {
             assert_eq!(script_of(conf, &format!("http://a:8080{path}")).last().unwrap(), &format!("uri t:9 {uri}"), "{path}");
         }
     }

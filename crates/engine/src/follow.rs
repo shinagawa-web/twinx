@@ -106,6 +106,7 @@ pub struct Followed<'l, K: Kind> {
     pub location: Option<String>,
     pub adds_slash: bool,
     pub predicates: Predicates,
+    pub uri: Option<String>,
 }
 
 pub struct Going {
@@ -127,7 +128,7 @@ impl Default for Going {
 
 impl<'l, K: Kind> Followed<'l, K> {
     fn new(server: &'l ServerOf<K>) -> Self {
-        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None, adds_slash: false, predicates: Predicates::default() }
+        Followed { steps: Vec::new(), level: &server.level, answer: Answer::Status(500), status: None, location: None, adds_slash: false, predicates: Predicates::default(), uri: None }
     }
 }
 
@@ -152,7 +153,26 @@ pub fn follow<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut 
         }
     }
     if special(&out.answer).is_some() { out.status = None }
+    if let Answer::Location(Some(i)) = out.answer { out.uri = passed_uri(&out, &server.locations[i].path, env, &going) }
     out
+}
+
+fn passed_uri<K: Kind>(out: &Followed<K>, prefix: &str, env: &impl Env, going: &Going) -> Option<String> {
+    let level = out.level;
+    let pass = level.pass_facts.as_ref().filter(|_| level.proxy_id.is_some() && !level.grpc && !level.uwsgi && !level.scgi)?;
+    let client = match env.value(&Var::RemoteAddr) { Value::Known(b) => text(&b).parse().ok(), _ => None };
+    let ruled = level.access.first().is_some_and(|(net, _)| net.is_none() || client.is_some()) && !level.satisfy_any;
+    if ruled && crate::geo::denied(&level.access, client.unwrap_or(core::net::Ipv4Addr::LOCALHOST.into())) { return None }
+    let unknown = |s: &Step| matches!(s, Step::Said(s) if (s.starts_with("rewrite ") || s.starts_with("try_files ")) && s.contains(" unevaluated "));
+    let untried = level.try_files.is_some() && !going.tried && !going.limited;
+    if pass.variable || untried || env.value(&Var::User("args".into())) == Value::Unknown || out.steps.iter().any(unknown) { return Some("unevaluated".into()) }
+    let (uri, args) = (env.uri(), env.args());
+    let escaped = crate::script::escape_uri;
+    Some(match &pass.uri {
+        Some(to) if going.valid => format!("{to}{}{args}", escaped(uri.get(prefix.len()..).unwrap_or_default())),
+        _ if env.rewritten() => format!("{}{args}", escaped(&uri)),
+        _ => env.request_uri().into_owned(),
+    })
 }
 
 fn special(answer: &Answer) -> Option<u16> {
@@ -507,6 +527,24 @@ mod tests {
         };
         let answer = f.status.map_or(answer.clone(), |s| format!("{answer} as {s}")) + &f.location.map_or(String::new(), |l| format!(" to {l}"));
         (answer, steps, env)
+    }
+
+    #[test]
+    fn the_uri_part_of_proxy_pass_replaces_the_prefix_unless_a_break_rewrote_the_uri() {
+        let conf = "rewrite ^/s/(.*)$ /b/$1 break; location /a/ { rewrite ^/a/(.*)$ /b/$1 last; } location /b/ { proxy_pass http://h/c/; } location /k/ { rewrite ^/k/(.*)$ /b/$1 break; proxy_pass http://h/c/; } location /t/ { try_files /none /b/x; } location /f/ { try_files $uri =404; proxy_pass http://h/c/; } location /g/ { rewrite ^/g/(.*)$ /f/$1 break; try_files $uri =404; proxy_pass http://h/c/; } location /e/ { error_page 404 /b/x; return 404; } location /n/ { proxy_pass http://h; } location /m/ { rewrite ^/m/(.*)$ /n/$1 last; } location /v/ { proxy_pass http://$arg_h/c/; } location /r/ { return 200; }";
+        let config = config(conf);
+        let sent = |target: &str, files: Option<Vec<(String, bool)>>| {
+            let mut env = Asked { method: "GET".into(), uri: target.split('?').next().unwrap().replace("%20", " "), target: target.into(), files, ..Asked::default() };
+            follow(&config.servers[0], &mut env, &Steps::default()).uri
+        };
+        let files = Some(vec![("/p/html/f/x".to_string(), false)]);
+        for (target, uri) in [
+            ("/b/x", "/c/x"), ("/a/x", "/c/x"), ("/a/x%20y?q=1", "/c/x%20y?q=1"), ("/k/x", "/b/x"), ("/s/x", "/b/x"),
+            ("/t/y", "/c/x"), ("/e/y", "/c/x"), ("/f/x", "/c/x"), ("/g/x", "/f/x"), ("/n/x%20y?", "/n/x%20y?"), ("/m/x%20y?q", "/n/x%20y?q"), ("/v/x", "unevaluated"),
+        ] {
+            assert_eq!(sent(target, files.clone()).as_deref(), Some(uri), "{target}");
+        }
+        assert_eq!((sent("/r/", None), sent("/f/x", None).as_deref()), (None, Some("unevaluated")));
     }
 
     fn at_1_31(server: &str, http: &str, target: &str) -> (String, Vec<String>) {
