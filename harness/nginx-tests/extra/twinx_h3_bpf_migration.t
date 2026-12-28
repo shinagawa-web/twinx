@@ -95,7 +95,11 @@ my $sid = $s->new_stream({ body_more => 1, headers => [
 	{ name => ':path', value => '/body' },
 	{ name => ':authority', value => 'localhost' }]});
 
-reload($t, 2);
+my %old = map { $_ => 1 } reload($t, 2);
+
+my @new = connect_any(32, 4);
+is(grep({ /^\d+$/ } @new), 4, 'new connections while old worker drains');
+is(grep({ $old{$_} } @new), 0, 'new connections, new workers');
 
 my $old = $s->{socket};
 $s->{socket} = IO::Socket::INET->new(
@@ -116,17 +120,6 @@ $s->path_response($frame->{data}) if $frame;
 $s->h3_body('', $sid, {});
 is(data($s, $sid), $pid, 'same worker after reload and port change');
 
-for (1 .. 100) {
-	my @e = $t->read_file('error.log') =~ /worker process \d+ exited with code/g;
-	last if @e >= 2;
-	select undef, undef, undef, 0.1;
-}
-
-my $n = Test::Nginx::HTTP3->new();
-my $new = $n && data($n, $n->new_stream());
-like($new, qr/^\d+$/, 'new connection after reload');
-isnt($new, $pid, 'new connection, new worker');
-
 sub data {
 	my ($s, $sid) = @_;
 
@@ -136,16 +129,47 @@ sub data {
 	return $frame ? $frame->{data} : undef;
 }
 
+sub connect_any {
+	my ($tries, $wanted) = @_;
+
+	my (%c, @pids);
+	my $select = IO::Select->new();
+
+	for my $try (1 .. $tries) {
+		my $n = Test::Nginx::HTTP3->new(undef, probe => 1);
+		$c{fileno($n->{socket})} = $n;
+		$select->add($n->{socket});
+
+		my ($ready) = $select->can_read($try < $tries ? 0.1 : 3);
+		next unless $ready;
+
+		$select->remove($ready);
+		$n = $c{fileno($ready)};
+		push @pids, eval { $n->retry() && data($n, $n->new_stream()) } // '';
+		last if @pids == $wanted or $pids[-1] eq '';
+	}
+	return @pids;
+}
+
 sub reload {
 	my ($t, $workers) = @_;
 
-	my @m = $t->read_file('error.log') =~ /gracefully shutting down/g;
+	my %m = map { $_ => 1 } draining($t);
 
 	$t->reload();
 
-	for (1 .. 50) {
-		my @n = $t->read_file('error.log') =~ /gracefully shutting down/g;
-		last if @n >= @m + $workers;
-		select undef, undef, undef, 0.1;
+	my @n;
+	for (1 .. 500) {
+		@n = grep { !$m{$_} } draining($t);
+		last if @n >= $workers;
+		select undef, undef, undef, 0.01;
 	}
+	return @n;
+}
+
+sub draining {
+	my ($t) = @_;
+
+	return $t->read_file('error.log')
+		=~ /(\d+)#\d+: gracefully shutting down/g;
 }
