@@ -585,11 +585,11 @@ impl Env for Asked {
         self.access == Access::Denied
     }
 
-    fn access(&self) -> Option<String> {
+    fn access(&self) -> Vec<String> {
         match self.access {
-            Access::Allowed => None,
-            Access::Denied => Some("access status=403".into()),
-            Access::Unevaluated => Some("access unevaluated".into()),
+            Access::Allowed => Vec::new(),
+            Access::Denied => vec!["access status=403".into()],
+            Access::Unevaluated => vec!["access unevaluated".into()],
         }
     }
 

@@ -295,8 +295,8 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 continue
             }
             Stop::No | Stop::Yes if going.explained && env.denied() => Answer::Location(found),
-            Stop::No | Stop::Yes if let Some(said) = env.access().filter(|_| !going.explained && server.locations[at].level.try_files.is_some()) => {
-                out.steps.push(Step::Said(said));
+            Stop::No | Stop::Yes if !going.explained && server.locations[at].level.try_files.is_some() && !env.access().is_empty() => {
+                out.steps.extend(env.access().into_iter().map(Step::Said));
                 if env.denied() { Answer::Status(403) } else { Answer::Location(found) }
             }
             Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, &mut out.steps), |_| None) {
