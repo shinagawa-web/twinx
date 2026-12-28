@@ -104,7 +104,7 @@ the index module sends the request to when one of the index files is there:
   index -> URI
 
 then, when the location has limit_except, whether its level applies to the
-request, and whether allow and deny answer 403:
+request, and whether allow and deny answer 403, said before try_files:
 
   limit_except FILE:LINE (METHODS) applies|not applied
   access status=403|unevaluated
@@ -488,7 +488,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     let r = &*to;
     let access = level.filter(|_| !ended).and_then(|level| access_line(level, client));
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
-    lines.extend(access);
+    lines.extend(access.filter(|_| !going.accessed));
     if !denied {
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, !going.valid, going.tried || going.limited)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
@@ -587,6 +587,7 @@ impl Env for Explained<'_, '_, '_> {
     fn searched(&self, dir: &std::path::Path) -> bool { dir.is_dir() }
     fn picked(&mut self, uri: String, _: String) { self.0.to.to_mut().uri = uri }
     fn denied(&self) -> bool { access_line(self.0.level, self.1).is_some_and(|a| a.ends_with("status=403")) }
+    fn access(&self) -> Option<String> { access_line(self.0.level, self.1) }
     fn log(&mut self, severity: &str, message: &str) { self.0.log(severity, message) }
     fn uri(&self) -> std::borrow::Cow<'_, str> { self.0.uri() }
     fn request_uri(&self) -> std::borrow::Cow<'_, str> { self.0.request_uri() }
@@ -1519,6 +1520,34 @@ mod tests {
             "location t:5 /".into(), format!("{tf} /index.html (file {}/index.html)", dir.display())]);
         assert_eq!(status, ["location t:13 /s/", "try_files t:14 $uri =404 -> =404 (fallback)"]);
         assert_eq!(away, ["location t:5 /", "try_files t:6 unevaluated $uri $uri/ /index.php?$args"]);
+    }
+
+    #[test]
+    fn says_access_before_try_files() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-access-try-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        let d = dir.display();
+        let conf = format!("server {{ listen 80; root {d};\nlocation / {{ allow 10.0.0.0/8; deny all; try_files $uri @app; }}\nlocation /u {{ allow 10.0.0.0/8; deny all; try_files /f$pid @app; }}\nlocation /any {{ satisfy any; deny all; try_files $uri @app; }}\nlocation /deny {{ deny all; try_files $uri @app; }}\nlocation /allow {{ allow all; try_files $uri @app; }}\nlocation @app {{ return 200; }}\n}}");
+        let run = |path: &str, options: &[&str]| from_client(&conf, &format!("http://a{path}"), options);
+        let fallback = run("/none", &[]);
+        let file = run("/f", &[]);
+        let unknown = run("/u", &[]);
+        let any = run("/any", &["--client", "10.0.0.1"]);
+        let deny = run("/deny", &[]);
+        let allow = run("/allow", &[]);
+        let inside = run("/none", &["--client", "10.0.0.1"]);
+        let outside = run("/none", &["--client", "192.0.2.7"]);
+        std::fs::remove_dir_all(&dir).ok();
+        let moved = |at: usize| format!("try_files t:{at} $uri @app -> @app (fallback)");
+        assert_eq!(fallback, ["access unevaluated", &moved(4), "return t:9 200"]);
+        assert_eq!(file, ["access unevaluated", &format!("try_files t:4 $uri @app -> /f (file {d}/f)")]);
+        assert_eq!(unknown, ["access unevaluated", "try_files t:5 unevaluated /f$pid @app"]);
+        assert_eq!(any, ["access unevaluated", &moved(6), "return t:9 200"]);
+        assert_eq!(deny, ["access status=403"]);
+        assert_eq!(allow, [&moved(8), "return t:9 200"]);
+        assert_eq!(inside, [&moved(4), "return t:9 200"]);
+        assert_eq!(outside, ["access status=403"]);
     }
 
     #[test]

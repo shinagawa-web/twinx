@@ -117,12 +117,13 @@ pub struct Going {
     pub valid: bool,
     pub tried: bool,
     pub limited: bool,
+    pub accessed: bool,
     pub server_moved: bool,
 }
 
 impl Default for Going {
     fn default() -> Self {
-        Going { changes: URI_CHANGES, named: None, paged: false, explained: false, valid: true, tried: false, limited: false, server_moved: false }
+        Going { changes: URI_CHANGES, named: None, paged: false, explained: false, valid: true, tried: false, limited: false, accessed: false, server_moved: false }
     }
 }
 
@@ -255,7 +256,7 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
         }
         let Some(at) = found else { out.answer = Answer::Location(None); return };
         let mut limited = None;
-        (going.tried, going.limited) = (false, false);
+        (going.tried, going.limited, going.accessed) = (false, false, false);
         if let Some((_, _, w)) = &out.level.limit_except {
             limited = match env.value(&Var::RequestMethod) {
                 Value::Known(method) => route::limited(out.level, &text(&method)),
@@ -414,6 +415,10 @@ fn indexed<K: Kind>(level: &LevelOf<K>, env: &impl Env, valid: bool) -> Option<I
 
 fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, said: &mut Vec<Step>) -> Option<Tried> {
     let tf = level.try_files.as_deref()?;
+    if going.explained {
+        going.accessed = true;
+        said.extend(env.access().map(Step::Said));
+    }
     let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
     if crate::try_files::alias_refused(level, !going.valid) {
         say(format!("try_files {} status=500 alias where the URI was rewritten", tf.at));
