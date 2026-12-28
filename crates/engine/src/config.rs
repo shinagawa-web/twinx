@@ -338,6 +338,7 @@ pub enum NoteKind {
     Unread { inside: Option<Context>, nth: usize },
     Partial { inside: Context },
     Refused { error: String },
+    Unknown { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]

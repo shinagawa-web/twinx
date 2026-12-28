@@ -3,7 +3,7 @@ use std::path::Path;
 use crate::browser::REFUSED_SILENTLY;
 use crate::conf;
 use crate::config::{Directive, Files, Note, NoteKind, Notes, Unread, level, read_noting, read_parameter};
-use crate::directive_checks::{nginx_command, nginx_has};
+use crate::directive_checks::{Refusal, nginx_command, nginx_has};
 use crate::host::Host;
 use crate::nginx_directives::Context;
 use crate::refused::Refused;
@@ -184,8 +184,8 @@ fn reported(analysis: Analysis<(conf::Checked, Vec<String>)>, file: &Path) -> Re
         if let NoteKind::Refused { error: e } = &notes[i].kind {
             error = Some(Said::from(conf::unplaced(format!("{e} in {}", notes[i].at))));
             notes.remove(i);
-        } else if let Some(name) = notes[i].what.split('"').nth(1) {
-            let message = format!("unknown directive \"{name}\"");
+        } else if let NoteKind::Unknown { name } = &notes[i].kind {
+            let message = Refusal::Unknown.text(name);
             error = Some(Said::from(format!("{message} in {}", notes[i].at)));
             if notes[i].what == message { notes.remove(i); }
         }
@@ -208,7 +208,7 @@ fn wrapping(main: &[Directive]) -> Option<&'static str> {
 }
 
 fn refuses(note: &Note) -> bool {
-    note.what.starts_with("unknown directive \"") || note.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run")
+    matches!(note.kind, NoteKind::Unknown { .. })
 }
 
 pub fn refused_in(notes: &[Note]) -> bool {
@@ -444,6 +444,25 @@ pub(crate) mod tests {
         assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), ["/c/t.conf:5: unknown directive \"send_file\"; did you mean \"sendfile\"?"]);
         let lua = checked("events { }\nhttp {\naccess_by_lua_file x.lua;\n}\n", Vec::new());
         assert_eq!(lua.error, Some(said("unknown directive \"access_by_lua_file\"", "/c/t.conf", 3)));
+    }
+
+    #[test]
+    fn an_unknown_directive_is_named_whole_with_a_quote_or_a_space_in_its_name() {
+        for (line, name) in [
+            ("add_header\"X-A\" b;", "add_header\"X-A\""),
+            ("more\"x\" \"y\" z;", "more\"x\""),
+            ("\"a b\" c;", "a b"),
+            ("\"a in b\" c;", "a in b"),
+            ("'a\"b' c;", "a\"b"),
+            ("\"a\\\"b\" c;", "a\"b"),
+            ("a\\\"b c;", "a\"b"),
+            ("a\\ b c;", "a\\ b"),
+            ("\"\" c;", ""),
+        ] {
+            let report = checked(&format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\n{line}\n}}\n}}\n"), Vec::new());
+            assert_eq!((report.refused, report.error), (true, Some(said(&format!("unknown directive \"{name}\""), "/c/t.conf", 5))), "{line}");
+            assert_eq!(report.notes.iter().map(Note::to_string).collect::<Vec<_>>(), [format!("/c/t.conf:5: unknown directive \"{name}\", perhaps from a third-party module")], "{line}");
+        }
     }
 
     #[test]
