@@ -853,7 +853,7 @@ impl Evaluate for Var {
             Var::Date(gmt) => return crate::ssi::date(*gmt, crate::ssi::TIMEFMT),
             Var::RemoteAddr => crate::unix::ip(&r.client(self)),
             Var::RemotePort => match r.client(self).port() { 0 => String::new(), port => port.to_string() },
-            Var::BinaryRemoteAddr => return Some(match r.client(self).ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
+            Var::BinaryRemoteAddr => return Some(match r.client(self) { a if crate::unix::is(&a) => crate::unix::ip(&a).into_bytes(), a => match a.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() } }),
             Var::ServerAddr => crate::unix::ip(&r.local),
             Var::ServerPort => if r.local.port() == 0 { String::new() } else { r.local.port().to_string() },
             Var::RemoteUser => basic_user(r)?,
@@ -923,7 +923,7 @@ impl Evaluate for Var {
             Var::LimitReq => r.shared.counted.req.get()?.to_string(),
             Var::LimitConn => r.shared.counted.conn.get()?.to_string(),
             Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
-            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer.get(), |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
+            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer.get(), |a| a.0); if *port { a.port().to_string() } else { crate::unix::ip(&a) } }
             Var::GzipRatio => ratio((*r.shared.gzip.borrow_mut())?)?,
             Var::ProxyProtocolTlv(name) => return crate::proxy_protocol::of(r.shared.number)?.tlv(name),
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),
@@ -941,7 +941,7 @@ impl Evaluate for Var {
             Var::UpstreamTime(i) => after(r.past(2 + *i), s.times(*i))?,
             Var::ProxyHost => s.proxy_host.as_ref()?.host.to_string(),
             Var::ProxyPort => s.proxy_host.as_ref()?.port().to_string(),
-            Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.get().ip().to_string(), |x| format!("{x}, {}", r.peer.get().ip())),
+            Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| crate::unix::ip(&r.peer.get()), |x| format!("{x}, {}", crate::unix::ip(&r.peer.get()))),
             Var::Args => args(r)?.to_string(),
             Var::RequestBody => return (!r.body.is_empty() && r.body_file.is_none()).then(|| r.body.to_vec()),
             Var::RequestBodyFile => twinx_engine::try_files::path_text(r.body_file.as_ref()?.as_ref()),
