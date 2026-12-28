@@ -2646,11 +2646,12 @@ fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, moves: bool) -> 
     Some((s, owned(to)))
 }
 
-fn run_ahead<'a>(server: &Server, level: &'a Level, r: &Request) -> Option<&'a Level> {
+fn run_ahead<'a>(server: &Server, level: &'a Level, r: &mut Request) -> Option<&'a Level> {
     if level.script.is_empty() { return Some(level) }
-    let (s, _) = run_held(server, level, r, false)?;
+    let (s, to) = run_held(server, level, r, false)?;
     let at = level.script.iter().position(|op| matches!(op, Op::If(_, _, inner, _) if std::ptr::eq::<Level>(&**inner, s.level)));
     r.shared.scripted.set(Some((at, s.proxied)));
+    if let Some(to) = to { *r = to; }
     Some(s.level)
 }
 
