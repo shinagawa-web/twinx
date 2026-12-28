@@ -5,7 +5,7 @@ use crate::conf::LevelMethods;
 use crate::http::{Pass, Run};
 use crate::vars::{Part, ProxyHost, Render, Sent, Var};
 use twinx_engine::addr::Socket;
-use twinx_engine::conf::{Accepted, ReadLevel, ReadLocation, ReadServer};
+use twinx_engine::conf::{Accepted, ReadConfig, ReadLevel, ReadLocation, ReadServer};
 use twinx_engine::conf::kind::Plain;
 use twinx_engine::explain::{Chosen, Connect, Setting};
 use twinx_engine::follow::{self, Answer, Step};
@@ -241,7 +241,9 @@ added. When the value uses a variable known only once the response is made,
 such as $status, $upstream_* or $sent_http_*, one that differs from one
 request to the next, such as $request_id, $msec or $remote_port, or one that
 other request processing gives, the line says \"unevaluated\" and VALUE is
-the value as written.
+the value as written. So do the $ssl_* variables for an https URL, but
+$ssl_server_name, which is NAME of -s or else the host of <URL> when it is a
+name, and $ssl_client_verify, which is NONE without ssl_verify_client.
 
 With stream or mail in place of <METHOD>, it says which server of the stream
 or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
@@ -455,8 +457,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
         multiplexed(&chosen, head.len())
     }.map_err(refused)?;
     if tls {
-        let alpn = match ask.version { "HTTP/2.0" => "h2", "HTTP/3.0" => "h3", _ => "" };
-        r.ssl = Some(std::sync::Arc::new(crate::tls::Session { server_name: sni.unwrap_or_default(), alpn: alpn.into(), ..Default::default() }));
+        r.ssl = Some(std::sync::Arc::new(session(config, &chosen, ask, host, r.host.as_deref())));
     }
     let client = chosen.asked.client;
     if ask.client.is_some() { r.peer = std::cell::Cell::new(client.map_or(UNKNOWN_CLIENT, |ip| SocketAddr::new(ip, r.peer.get().port()))) }
@@ -485,6 +486,35 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     }
     lines.extend(header_lines(followed.level, r));
     Ok(lines)
+}
+
+fn session(config: &ReadConfig, chosen: &Chosen, ask: &Ask, host: &str, asked: Option<&str>) -> crate::tls::Session {
+    let alpn = match ask.version { "HTTP/2.0" => "h2", "HTTP/3.0" => "h3", _ => "" };
+    let h3 = ask.version == "HTTP/3.0";
+    let https = ask.url.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    if !https && !h3 && ask.sni.is_none() { return crate::tls::Session { alpn: alpn.into(), ..Default::default() } }
+    let address = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok();
+    let server_name = ask.sni.clone().unwrap_or_else(|| if address { String::new() } else { host.into() });
+    let on_address = |off: fn(&ReadLevel) -> bool| config.servers.iter().filter(|s| s.sockets.iter().any(|(a, _)| a == chosen.on)).all(|s| off(&s.level));
+    let same = asked.is_some_and(|a| a.eq_ignore_ascii_case(&server_name));
+    let unverified = same && chosen.server.level.ssl_verify_client == 0 || on_address(|l| l.ssl_verify_client == 0);
+    crate::tls::Session {
+        protocol: if h3 { "TLSv1.3" } else { UNEVALUATED }.into(),
+        verify: if unverified { "NONE" } else { UNEVALUATED }.into(),
+        early: !on_address(|l| !l.ssl_sessions.early_data),
+        server_name, alpn: alpn.into(), ..Default::default()
+    }
+}
+
+fn unknown_of_tls(v: &Var, s: &crate::tls::Session) -> bool {
+    if s.protocol.is_empty() { return false }
+    match v {
+        Var::SslProtocol => s.protocol == UNEVALUATED,
+        Var::SslAlpnProtocol => s.alpn.is_empty(),
+        Var::SslClientVerify | Var::SslClientSDn | Var::SslClientSigalg | Var::SslClient(_) => s.verify == UNEVALUATED,
+        Var::SslEarlyData => s.early,
+        _ => matches!(v, Var::SslSessionReused | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslNone),
+    }
 }
 
 fn multiplexed<'a>(chosen: &Chosen<'a>, length: usize) -> Result<(&'a ReadServer, Option<usize>, crate::vars::Request), u16> {
@@ -755,7 +785,7 @@ fn varies(v: &Var, r: &crate::vars::Request, depth: usize) -> bool {
                 value.0.iter().any(|p| matches!(p, Part::Var(v) if !matches!(v, Var::User(n) | Var::Set(n, _) if captures.iter().any(|c| c.0 == *n)) && varies(v, r, depth + 1)))
             })
         }),
-        _ => false,
+        _ => r.ssl.as_ref().is_some_and(|s| unknown_of_tls(v, s)),
     }
 }
 
@@ -964,6 +994,56 @@ mod tests {
         assert_eq!(asked_with(conf, "https://v/", &["-s", "a"]), Err("the request is answered with status 421".into()));
         assert!(asked_with(conf, "https://v/", &["-s", "v"]).unwrap()[0].starts_with("server t:5 "));
         assert!(asked_with(conf, "http://a/", &["-s", "x"]).unwrap()[0].starts_with("server t:6 "));
+    }
+
+    fn tls_values(conf: &str, url: &str, options: &[&str]) -> Vec<String> {
+        asked_with(conf, url, options).unwrap().into_iter().filter_map(|l| l.split_once(" always").map(|(_, v)| v.trim_start().to_string())).collect()
+    }
+
+    const TLS_NAMES: [&str; 18] = [
+        "ssl_protocol", "ssl_cipher", "ssl_ciphers", "ssl_curve", "ssl_curves", "ssl_sigalg", "ssl_session_id", "ssl_session_reused", "ssl_alpn_protocol",
+        "ssl_ech_status", "ssl_client_verify", "ssl_client_s_dn", "ssl_client_i_dn", "ssl_client_serial", "ssl_client_cert", "ssl_client_sigalg", "ssl_early_data", "ssl_server_name",
+    ];
+
+    #[test]
+    fn leaves_what_the_handshake_gives_unevaluated() {
+        let headers: String = TLS_NAMES.iter().map(|n| format!("add_header {n} ${n} always;\n")).collect();
+        let server = |more: &str| format!("server {{ listen 443 ssl; listen 443 quic; listen 80; server_name a; http2 on; ssl_certificate c; ssl_certificate_key k; {more}\n{headers}}}");
+        let known = |more: &str, url: &str, options: &[&str]| tls_values(&server(more), url, options).into_iter().filter(|l| !l.starts_with("unevaluated ")).collect::<Vec<_>>();
+        let sure = ["ssl_client_verify: NONE", "ssl_client_s_dn: ", "ssl_client_i_dn: ", "ssl_client_serial: ", "ssl_client_cert: ", "ssl_client_sigalg: ", "ssl_early_data: ", "ssl_server_name: a"];
+        assert_eq!(known("", "https://a/", &[]), sure);
+        assert_eq!(known("", "https://a/", &["-s", "a"]), sure);
+        assert_eq!(known("", "https://a/", &["--http", "2"]), [&["ssl_alpn_protocol: h2"], &sure[..]].concat());
+        assert_eq!(known("", "https://a/", &["--http", "3"]), [&["ssl_protocol: TLSv1.3", "ssl_alpn_protocol: h3"], &sure[..]].concat());
+        assert_eq!(known("ssl_verify_client optional; ssl_client_certificate ca; ssl_early_data on;", "https://a/", &[]), ["ssl_server_name: a"]);
+        assert_eq!(known("", "http://a/", &[]), TLS_NAMES.map(|n| format!("{n}: ")));
+    }
+
+    #[test]
+    fn leaves_a_rule_for_client_certificates_unevaluated() {
+        let keys = "ssl_certificate c; ssl_certificate_key k;";
+        let conf = format!("map $ssl_client_verify $ok {{ SUCCESS yes; default no; }}\nserver {{ listen 443 ssl; listen 80; server_name v; {keys} ssl_verify_client optional; ssl_client_certificate ca;\nif ($ssl_client_verify != SUCCESS) {{\nreturn 403;\n}}\nadd_header X $ok always;\n}}");
+        let said = from_client(&conf, "https://v/", &[]);
+        assert_eq!(said, ["if t:5 unevaluated ($ssl_client_verify != SUCCESS)", "header t:8 always unevaluated X: $ok"]);
+        assert_eq!(from_client(&conf, "http://v/", &[])[..2], ["if t:5 ($ssl_client_verify != SUCCESS)", "return t:6 403"]);
+        let off = conf.replace("ssl_verify_client optional; ssl_client_certificate ca;", "");
+        assert_eq!(from_client(&off, "https://v/", &[])[..2], ["if t:5 ($ssl_client_verify != SUCCESS)", "return t:6 403"]);
+    }
+
+    #[test]
+    fn answers_ssl_client_verify_by_the_server_of_the_handshake() {
+        let keys = "ssl_certificate c; ssl_certificate_key k;";
+        let header = "add_header X \"$ssl_client_verify $ssl_server_name\" always;";
+        let conf = format!("server {{ listen 443 ssl; server_name v; {keys} ssl_verify_client optional; ssl_client_certificate ca; {header} }}\nserver {{ listen 443 ssl; listen 444 ssl; server_name o; {keys} {header} }}");
+        let value = |url: &str, options: &[&str]| tls_values(&conf, url, options).remove(0);
+        let unknown = "unevaluated X: $ssl_client_verify $ssl_server_name";
+        assert_eq!(value("https://o/", &[]), "X: NONE o");
+        assert_eq!(value("https://v/", &[]), unknown);
+        assert_eq!(value("https://v/", &["-H", "Host: o"]), unknown);
+        assert_eq!(value("https://127.0.0.1/", &["-H", "Host: o"]), unknown);
+        assert_eq!(value("https://127.0.0.1:444/", &[]), "X: NONE ");
+        assert_eq!(value("https://[::1]:444/", &["-s", "n"]), "X: NONE n");
+        assert_eq!(value("http://o:444/", &[]), "X:  ");
     }
 
     #[test]
