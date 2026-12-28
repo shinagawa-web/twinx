@@ -122,8 +122,10 @@ is(status($open{early}{s}), 200, 'early data - request');
 is($open{complete}{at}, undef, 'complete - not ended');
 is(status($open{complete}{s}), 200, 'complete - request');
 
-kill 'TERM', $t->read_file('nginx.pid');
-$t->stop();
+my $pid = $t->read_file('nginx.pid');
+kill 'TERM', $pid;
+waitpid($pid, 0);
+$t->{_started} = 0;
 
 unlike($t->read_file('error.log'), qr/timed out/, 'no line in the log');
 
