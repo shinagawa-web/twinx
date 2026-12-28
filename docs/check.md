@@ -16,13 +16,14 @@ nginx resolves a relative `root`, `alias`, `load_module`, `xslt_stylesheet`, `pi
 
 ## What it reports
 
-It stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`, or, for a key it cannot read, `twinx: cannot load certificate key "/etc/ssl/site.key": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen(/etc/ssl/site.key, r) error:10080002:BIO routines::system lib)`, which has no line, as nginx gives none. A directive written over several lines is reported at the line of its first word, where nginx names the line of its `;` or `{`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
+Except for an `include` of a file that is not there, listed below, it stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`, or, for a key it cannot read, `twinx: cannot load certificate key "/etc/ssl/site.key": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen(/etc/ssl/site.key, r) error:10080002:BIO routines::system lib)`, which has no line, as nginx gives none. A directive written over several lines is reported at the line of its first word, where nginx names the line of its `;` or `{`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
 
 - directives nginx has that twinx does not implement (`"image_filter" directive is not supported by twinx: it needs libgd`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`), which makes the exit status 1, as `nginx -t` refuses it
 - directives nginx does not have, which make the exit status 1, as `nginx -t` refuses them: a close match to a directive nginx has is suggested (`unknown directive "proxy_pas"; did you mean "proxy_pass"?`), a directive removed from nginx is named as such (`unknown directive "ssl"; it was removed in nginx 1.25.1, "listen ... ssl" replaces it`), and any other is taken to be from a third-party module (`unknown directive "geoip2", perhaps from a third-party module`)
 - variables whose value is not known (`the value of $upstream_cache_etag is not known: twinx does not provide it`)
 - TLS files of http it did not load, with `--offline` (`ssl_certificate "/etc/ssl/site.crt" not loaded`), and host names it did not resolve
+- an `include` of a file that is not there (`include "/etc/nginx/missing.conf" not read: open() "/etc/nginx/missing.conf" failed (2: No such file or directory)`). This alone leaves the exit status 0, with and without `--offline`, where `nginx -t` and `twinx -t` refuse the file, so a wrong name in an `include` does not fail a CI job that looks only at the exit status
 
 Some things can be missing only because they stand in a file that was not read. In a main file they are refused as nginx refuses them:
 
@@ -38,7 +39,7 @@ It also prints nginx's warnings, such as a server name that two servers have on 
 
 ## Exit status
 
-The exit status is 0 when it reads to the end with no unknown directive and no Lua, other notes and warnings or not, 1 when the configuration has an unknown directive or a Lua directive, when nginx would refuse the configuration in another way, or when the file cannot be read, and 2 when it is not given one file (after the options, if given), after its usage line and `run "twinx check -h" for more` on standard error, when the version of `--nginx` is missing or not from 1.18 to 1.31, or when `-p` has no argument. `twinx check -h` (or `--help`) prints its usage and exits 0.
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, other notes and warnings or not, 1 when the configuration has an unknown directive or a Lua directive, when nginx would refuse the configuration in another way (except for an `include` of a file that is not there), or when the file cannot be read, and 2 when it is not given one file (after the options, if given), after its usage line and `run "twinx check -h" for more` on standard error, when the version of `--nginx` is missing or not from 1.18 to 1.31, or when `-p` has no argument. `twinx check -h` (or `--help`) prints its usage and exits 0.
 
 ## How it is tested
 
