@@ -1059,12 +1059,12 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
     let turns = &Rc::new(Turns::default());
     let expired = (!ended).then(|| Arc::new(AtomicBool::new(false)));
-    let received = (!ended).then(|| Rc::new(Cell::new(0)));
+    let received = (!ended).then(|| Rc::new(crate::http::Heard { left: Cell::new(true), ..Default::default() }));
     let tell = || {
         let turns = turns.clone();
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), reset: None, fields: None, sending: Some(turns.sending.clone()) };
+    let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None, sending: Some(turns.sending.clone()) };
     let buffer = usize::try_from(crate::http::default_server(&session.config, session.addrs.0).level.http3_stream_buffer_size).unwrap_or(usize::MAX);
     let (taken, sent) = crate::h2::sending(buffer.saturating_add(crate::h2::PIPE + 1).saturating_sub(crate::h2::WAITING));
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
@@ -1086,7 +1086,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     let (expired, received) = (expired.clone(), received.clone());
     let reading = move |body: mpsc::UnboundedSender<Vec<u8>>| async move {
         let refuse = || { turns.current.set(1); turns.wrong.set(true); turns.exchanging.ring(); };
-        let (mut got, mut heard) = (0u64, Instant::now());
+        let (mut got, mut heard, before) = (0u64, Instant::now(), frames.heard);
         loop {
             let late = turns.timing.get().map(|timeout| tokio::time::Instant::from_std(heard + timeout));
             let room = turns.queued.get() == 0;
@@ -1107,10 +1107,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 }
             };
             heard = Instant::now();
-            if let (Some(received), Some(Ok((_, data)))) = (&received, &frame) {
-                let payload = frames.data.max(frames.skip) as usize;
-                received.set(received.get() + if data.is_empty() { framed(payload) - payload } else { data.len() });
-            }
+            if let Some(received) = &received { received.bytes.set(frames.heard - before); }
             match frame {
                 Some(Ok((DATA, data))) if data.is_empty() => {}
                 Some(Ok((DATA, data))) => {
@@ -1198,7 +1195,7 @@ async fn unread((mut send, mut recv): (SendStream, RecvStream), from: (SocketAdd
     session.log_request(&format!("{msg} reading client request"), (&fields, false), &addrs);
     let head = fields.fields().any(|f| !f.0.starts_with(b":")).then(|| crate::h2::request(fields.fields(), false, b"HTTP/3.0")).flatten();
     let (request, made, authority) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None), |h| (h.asked, h.made, h.authority));
-    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(status), expired: None, received: None, reset: None, fields: None, sending: None };
+    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(status), expired: None, received: None, fields: None, sending: None };
     let (_taken, sent) = crate::h2::sending(0);
     crate::h2::exchange(session.config.clone(), (request, encode), (None, || {}), addrs, origin, |_| {}, sent).await;
 }
@@ -1501,29 +1498,32 @@ fn spelled(fields: &Block) -> usize {
 }
 
 #[derive(Default)]
-struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, whole: bool, count: Rc<Count> }
+struct Frames { buf: Vec<u8>, data: u64, skip: u64, trailers: bool, whole: bool, count: Rc<Count>, heard: usize }
 
 impl Frames {
     fn next(&mut self, scan: &mut Option<&mut Scan<'_>>, heads: bool) -> Option<Result<(u64, Vec<u8>), Broken>> {
         let skipped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(self.buf.len());
         self.buf.drain(..skipped);
         self.skip -= skipped as u64;
-        if self.trailers { self.count.add(0, skipped); }
+        if self.trailers { self.count.add(0, skipped); } else { self.heard += skipped; }
         if self.skip > 0 { return None }
         if self.data > 0 {
             if self.buf.is_empty() { return None }
             let piece = usize::try_from(self.data).unwrap_or(usize::MAX).min(self.buf.len());
             self.data -= piece as u64;
             self.count.add(0, piece);
+            self.heard += piece;
             return Some(Ok((DATA, self.cut(piece))));
         }
         let mut at = 0;
         let kind = read_varint(&self.buf, &mut at)?;
+        let typed = at;
         if heads && kind == DATA || !self.whole && matches!(kind, PRIORITY..=CONTINUATION | MAX_PUSH_ID) { return Some(Err(Broken::Field(FRAME_UNEXPECTED))) }
         let len = read_varint(&self.buf, &mut at)?;
         if kind != HEADERS || !heads {
             self.buf.drain(..at);
             self.trailers = kind == HEADERS;
+            self.heard += if self.trailers { typed } else { at };
             self.whole |= self.trailers;
             if kind == DATA { self.data = len } else { self.skip = len }
             return Some(Ok((kind, Vec::new())));
@@ -2245,7 +2245,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, reset: None, fields: None, sending: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = crate::h2::sending(0);

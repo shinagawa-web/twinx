@@ -814,6 +814,9 @@ fn http09(line: &[u8]) -> bool {
     !blank_first(line) && line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).take(3).count() == 2 && !twinx_engine::request::absolute_refused(line, true)
 }
 
+#[derive(Debug, Default)]
+pub struct Heard { pub bytes: Cell<usize>, pub left: Cell<bool> }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reading { Buffered, Unbuffered, Discarded }
 
@@ -827,8 +830,7 @@ pub(crate) struct Origin {
     pub held: Rc<RefCell<Vec<crate::limit::Held>>>,
     pub refuse: Option<u16>,
     pub expired: Option<Arc<std::sync::atomic::AtomicBool>>,
-    pub received: Option<Rc<std::cell::Cell<usize>>>,
-    pub reset: Option<Rc<std::cell::Cell<Option<usize>>>>,
+    pub received: Option<Rc<Heard>>,
     pub fields: Option<crate::h2::AskedHead>,
     pub sending: Option<Arc<std::sync::OnceLock<Answering>>>,
 }
@@ -1261,6 +1263,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         if expect && !limited && r.shared.limited.borrow().as_ref().is_none_or(|resp| error_page_for(&level.error_page, resp.status, true).is_some_and(|p| matches!(p.status, Some(0 | 200)))) {
             write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await;
         }
+        if framing.is_ok() && !discarded && !limited && let Some(heard) = origin.as_ref().and_then(|o| o.received.clone()) { let _ = r.shared.heard.set(heard); }
         let late = origin.is_none() && (limited || reading == Reading::Discarded);
         let between = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
         let parsed = match framing {
@@ -1277,7 +1280,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             }
             Err(status) => Err(status),
             Ok(Some(n)) if (n > 0 || origin.is_some()) && with_ifs(level, |l| sends_unread(l, false) && ((buf.len() as u64) < n || l.fastcgi.is_some() && origin.is_some() && buf.len() as u64 == n)) => {
-                r.length += n as usize;
+                if origin.is_none() { r.length += n as usize; }
                 r.body = std::mem::take(&mut buf).into();
                 *r.shared.unread.borrow_mut() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false, wait: between, expired: origin.as_ref().and_then(|o| o.expired.clone()) });
                 Ok(())
@@ -1302,7 +1305,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                     if let Some(s) = spill.as_mut() {
                         match s.write(&r, level, &mut buf) {
                             Ok(false) => {}
-                            Ok(true) => if let Some(s) = spill.take() { r.length += s.length as usize; break s.done(&mut r); },
+                            Ok(true) => if let Some(s) = spill.take() { if origin.is_none() { r.length += s.length as usize; } break s.done(&mut r); },
                             Err(status) => { if let Some(s) = spill.take() { s.remove(level); } break Err(status); }
                         }
                     } else if let Some(n) = spills.filter(|&n| buf.len() as u64 > level.body_buffer && (buf.len() as u64) < n) {
@@ -1318,7 +1321,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         }
                         Ok(None) => {}
                         Ok(Some((body, used))) => {
-                            r.length += used;
+                            if origin.is_none() { r.length += used; }
                             let raw = if length.is_none() && origin.is_none() { &buf[..used] } else { &[] };
                             let fits = used as u64 <= room as u64 && (origin.is_none() || body.len() as u64 <= level.body_buffer);
                             let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
@@ -1332,10 +1335,10 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         let spilled = spill.as_ref().map_or(0, |s| s.length - s.left);
                         if let Some(s) = spill.take() { s.remove(level); }
                         if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) {
-                            r.length += match &origin {
-                                None => spilled as usize + buf.len(),
-                                Some(o) => o.received.as_ref().map(|n| n.get()).or_else(|| o.reset.as_ref()?.get())?,
-                            };
+                            match &origin {
+                                None => r.length += spilled as usize + buf.len(),
+                                Some(o) => if !o.received.as_ref()?.left.get() { return None },
+                            }
                             break Err(LEFT);
                         }
                         r.shared.timedout.set(true);
@@ -1726,13 +1729,14 @@ async fn rest_of_body(level: &Level, r: &mut Request, u: &mut Unread, client: &m
             continue
         };
         c.tail.extend_from_slice(&buf[..n]);
-        r.length += n;
+        let counts = r.shared.heard.get().is_none();
+        if counts { r.length += n; }
         match c.decode(level.max_body) {
             Ok((data, ended)) => {
                 body.extend_from_slice(&data);
                 if ended {
                     (u.rest, u.chunked) = (std::mem::take(&mut c.tail), None);
-                    r.length -= u.rest.len();
+                    if counts { r.length -= u.rest.len(); }
                 }
             }
             Err(status) => break Err(u.fail(status)),
@@ -3560,7 +3564,7 @@ fn windowed(mut got: Vec<u8>, at: u64, (lo, hi): (u64, u64)) -> Vec<u8> {
 fn slice_of(r: &Request) -> Request {
     let mut sub = subrequest_of(r, &r.uri, &r.target);
     sub.method.clone_from(&r.method);
-    (sub.length, sub.body, sub.body_file) = (r.length, r.body.clone(), r.body_file.clone());
+    (sub.length, sub.body, sub.body_file) = (r.whole_length(), r.body.clone(), r.body_file.clone());
     if let Some(shared) = Rc::get_mut(&mut sub.shared) {
         (shared.unparsed, shared.realip, shared.rewritten) = (r.shared.unparsed.clone(), r.shared.realip.clone(), r.shared.rewritten.clone());
         (shared.vars, shared.geo) = (r.shared.vars.clone(), r.shared.geo.clone());
