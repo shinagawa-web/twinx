@@ -24,7 +24,13 @@ pub struct Log {
 #[derive(Debug)]
 pub struct Lost {
     full: bool,
+    severity: &'static str,
     text: String,
+}
+
+fn unopened(call: &str, path: &Path, e: &std::io::Error) -> Lost {
+    let path = twinx_engine::try_files::path_text(path);
+    Lost { full: false, severity: "crit", text: format!("{call} \"{path}\" failed {}", crate::http::os_error(e)) }
 }
 
 fn put(mut file: &File, path: &Path, data: &[u8], gzip: bool) -> Option<Lost> {
@@ -34,7 +40,7 @@ fn put(mut file: &File, path: &Path, data: &[u8], gzip: bool) -> Option<Lost> {
         Ok(n) => (false, format!("was incomplete: {n} of {}", data.len())),
         Err(e) => (e.raw_os_error() == Some(libc::ENOSPC), format!("failed {}", crate::http::os_error(&e))),
     };
-    Some(Lost { full, text: format!("write() to \"{}\" {why}", twinx_engine::try_files::path_text(path)) })
+    Some(Lost { full, severity: "alert", text: format!("write() to \"{}\" {why}", twinx_engine::try_files::path_text(path)) })
 }
 
 #[derive(Debug, Default)]
@@ -49,11 +55,12 @@ impl Failures {
         at != 0 && at == crate::clock::seconds()
     }
 
-    pub fn note(&self, lost: Lost, tell: impl FnOnce(&str)) {
+    pub fn note(&self, lost: Lost, tell: impl FnOnce(&str, &str)) {
         use std::sync::atomic::Ordering::Relaxed;
+        if lost.severity == "crit" { return tell(lost.severity, &lost.text) }
         let now = crate::clock::seconds();
         if lost.full { self.full.store(now, Relaxed) }
-        if self.told.try_update(Relaxed, Relaxed, |at| (now - at > 59).then_some(now)).is_ok() { tell(&lost.text) }
+        if self.told.try_update(Relaxed, Relaxed, |at| (now - at > 59).then_some(now)).is_ok() { tell(lost.severity, &lost.text) }
     }
 }
 
@@ -235,7 +242,7 @@ impl AccessLog {
         line.push(b'\n');
         let buffer = self.buffer.as_ref();
         if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
-        let mut lost = |l| self.failures.note(l, |text| crate::http::log_lost(level, r, text));
+        let mut lost = |l| self.failures.note(l, |severity, text| crate::http::log_lost(level, r, severity, text));
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
             (Target::File(file), None) => if let Some(l) = file.put(&line, self.gzip.is_some()) { lost(l) },
@@ -262,7 +269,10 @@ pub fn open(path: &Path) -> std::io::Result<File> {
 pub fn write_path(cache: Option<&Cache>, path: &Path, line: &[u8]) -> Option<Lost> {
     match cache {
         Some(cache) => cache.write(path, line),
-        None => put(&open(path).ok()?, path, line, false),
+        None => match open(path) {
+            Ok(file) => put(&file, path, line, false),
+            Err(e) => Some(unopened("open()", path, &e)),
+        },
     }
 }
 
@@ -296,7 +306,13 @@ impl Cache {
         let found = entries.iter().position(|e| e.path == path).map(|i| entries.remove(i));
         let new = found.is_none();
         let mut e = found.unwrap_or(Entry { path: path.to_path_buf(), file: None, uses: 0, opened: now, used: now });
-        if e.file.is_none() || now - e.opened >= self.valid { (e.file, e.opened) = (open(path).ok(), now); }
+        if e.file.is_none() || now - e.opened >= self.valid {
+            if e.file.is_some() && let Err(e) = std::fs::metadata(path) { return Some(unopened("stat()", path, &e)) }
+            (e.file, e.opened) = match open(path) {
+                Ok(file) => (Some(file), now),
+                Err(e) => return Some(unopened("open()", path, &e)),
+            };
+        }
         let lost = put(e.file.as_ref()?, path, data, false);
         (e.uses, e.used) = (e.uses + 1, now);
         if e.uses < self.min_uses { e.file = None; }

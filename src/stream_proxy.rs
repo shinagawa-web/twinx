@@ -685,7 +685,7 @@ impl Session<'_> {
             let mut line = self.line(&log.format, &now);
             let buffer = log.buffer.as_ref();
             if let (None, Some(level)) = (buffer, log.gzip) { line = crate::log::gzip(&line, level) }
-            let mut lost = |l| log.failures.note(l, |text| self.error(&server.error_log, ALERT, &format!("{text}{}", self.doing.get()), true));
+            let mut lost = |l| log.failures.note(l, |severity, text| self.error(&server.error_log, crate::conf::LEVELS.iter().position(|l| *l == severity).unwrap_or(ALERT), &format!("{text}{}", self.doing.get()), true));
             match (&log.target, buffer) {
                 (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
                 (Target::File(file), None) => if let Some(l) = file.put(&line, log.gzip.is_some()) { lost(l) },
