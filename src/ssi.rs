@@ -257,6 +257,7 @@ fn add_text(pieces: &mut Vec<Piece>, text: &[u8]) {
     }
 }
 
+#[cfg(test)]
 pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
     let mut parser = Parser::new(value_len);
     let mut pieces = parser.feed(body);

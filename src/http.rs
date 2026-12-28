@@ -3169,27 +3169,71 @@ async fn ssi_answered<'a>(server: &'a Server, at: (&Level, &Request), resp: &mut
 }
 
 async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: &Sent, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>, flow: &Passings<'a>) -> Result<Vec<u8>, Failure> {
-    let (mut out, mut pending, mut passed) = (Vec::new(), Vec::new(), 0);
-    let (mut dates, mut errmsg) = (Dates { format: crate::ssi::TIMEFMT.to_string(), failed: Default::default() }, crate::ssi::ERROR.to_vec());
-    let mut encoding = crate::ssi::Encoding::Entity;
-    let mut state = Conditional { output: true, chosen: false, open: false, last: false };
-    let mut in_block = false;
-    for piece in crate::ssi::parse(&body, level.ssi_value_length) {
-        let misused = state.misused(&piece, in_block);
+    let mut page = Page::new();
+    let mut parser = crate::ssi::Parser::new(level.ssi_value_length);
+    for piece in parser.feed(&body).into_iter().chain(parser.finish()) {
+        match page.take(server, (level, r, sent), vars, piece) {
+            Some(Include { body, set: None, wait: false, steps }) => {
+                flow.borrow_mut().extend([Passing::Out(page.out.len() - page.passed), Passing::Sub(steps)]);
+                page.passed = page.out.len();
+                page.pending.push((page.out.len(), body));
+            }
+            Some(Include { body, set, steps, .. }) => {
+                flow.borrow_mut().extend([Passing::Out(page.out.len() - page.passed), if set.is_some() { Passing::Unsent(steps) } else { Passing::Sub(steps) }]);
+                page.pending.push((usize::MAX, body));
+                if r.shared.subrequest { tokio::task::yield_now().await; }
+                let got = settle(&mut page.out, std::mem::take(&mut page.pending)).await?;
+                match set { Some(v) => vars.borrow_mut().set(&v, got), None => page.out.extend(got) }
+                page.passed = page.out.len();
+            }
+            None => {}
+        }
+        if page.dates.failed.get() { return Err(None) }
+    }
+    let Page { mut out, pending, passed, .. } = page;
+    flow.borrow_mut().push(Passing::Out(out.len() - passed));
+    if r.shared.subrequest && !pending.is_empty() { tokio::task::yield_now().await; }
+    settle(&mut out, pending).await?;
+    Ok(out)
+}
+
+struct Page<'a> {
+    out: Vec<u8>,
+    pending: Vec<(usize, Included<'a>)>,
+    passed: usize,
+    dates: Dates,
+    errmsg: Vec<u8>,
+    encoding: crate::ssi::Encoding,
+    state: Conditional,
+    in_block: bool,
+}
+
+impl<'a> Page<'a> {
+    fn new() -> Page<'a> {
+        Page {
+            out: Vec::new(), pending: Vec::new(), passed: 0,
+            dates: Dates { format: crate::ssi::TIMEFMT.to_string(), failed: Default::default() }, errmsg: crate::ssi::ERROR.to_vec(),
+            encoding: crate::ssi::Encoding::Entity, state: Conditional { output: true, chosen: false, open: false, last: false }, in_block: false,
+        }
+    }
+
+    fn take<'s: 'a>(&mut self, server: &'s Server, (level, r, sent): (&Level, &'a Request, &Sent), vars: &'a RefCell<crate::ssi::Vars>, piece: crate::ssi::Piece) -> Option<Include<'a, 's>> {
+        let mut waited = None;
+        let misused = self.state.misused(&piece, self.in_block);
         if let Some(said) = &misused { ssi_fault(level, r, said) }
         let fault = |said: Option<String>| if let Some(said) = said.filter(|_| misused.is_none()) { ssi_fault(level, r, &said) };
         let done = match piece {
             crate::ssi::Piece::Command(..) if misused.is_some() => Err(()),
-            crate::ssi::Piece::Text(t) if in_block => { vars.borrow_mut().keep(&t); Ok(()) }
-            crate::ssi::Piece::Command(name, params) if in_block && name != "endblock" => {
+            crate::ssi::Piece::Text(t) if self.in_block => { vars.borrow_mut().keep(&t); Ok(()) }
+            crate::ssi::Piece::Command(name, params) if self.in_block && name != "endblock" => {
                 if crate::ssi::known(&name) { vars.borrow_mut().keep(&crate::ssi::written(&name, &params)) }
                 Ok(())
             }
-            crate::ssi::Piece::Text(t) => { if state.output { out.extend(t) } Ok(()) }
-            crate::ssi::Piece::Invalid(_) if !state.output => Ok(()),
+            crate::ssi::Piece::Text(t) => { if self.state.output { self.out.extend(t) } Ok(()) }
+            crate::ssi::Piece::Invalid(_) if !self.state.output => Ok(()),
             crate::ssi::Piece::Invalid(_) => Err(()),
-            crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
-                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &dates)).map_err(|failed| {
+            crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => self.state.apply(&name, &params, |e| {
+                let (matched, captures) = crate::ssi::test(e, &r.shared.steps, |n| ssi_variable(server, (r, sent), vars, n, &self.dates)).map_err(|failed| {
                     fault(match failed {
                         crate::ssi::Fault::Expression(expr) => Some(format!("invalid expression in \"{expr}\"")),
                         crate::ssi::Fault::Said(said) => Some(said),
@@ -3199,44 +3243,25 @@ async fn ssi_body<'a>(server: &'a Server, (level, r): (&Level, &Request), sent: 
                 if let Some(captures) = captures { vars.borrow_mut().capture(captures) }
                 Ok(matched)
             }),
-            crate::ssi::Piece::Command(..) if !state.output => Ok(()),
+            crate::ssi::Piece::Command(..) if !self.state.output => Ok(()),
             crate::ssi::Piece::Command(name, params) if name == "config" => params.into_iter().try_for_each(|(k, v)| match k.as_str() {
-                "errmsg" => { errmsg = crate::vars::into_bytes(v); Ok(()) }
-                "timefmt" => { dates.format = v; Ok(()) }
+                "errmsg" => { self.errmsg = crate::vars::into_bytes(v); Ok(()) }
+                "timefmt" => { self.dates.format = v; Ok(()) }
                 _ => Err(()),
             }),
             crate::ssi::Piece::Command(name, params) if name == "block" => match params.into_iter().next() {
-                Some((_, name)) => { vars.borrow_mut().open_block(name); in_block = true; Ok(()) }
+                Some((_, name)) => { vars.borrow_mut().open_block(name); self.in_block = true; Ok(()) }
                 None => Err(()),
             },
-            crate::ssi::Piece::Command(name, _) if name == "endblock" => if std::mem::take(&mut in_block) { Ok(()) } else { Err(()) },
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &dates), &mut encoding, &mut out) {
-                Ok(Some(Include { body, set: None, wait: false, steps })) => {
-                    flow.borrow_mut().extend([Passing::Out(out.len() - passed), Passing::Sub(steps)]);
-                    passed = out.len();
-                    pending.push((out.len(), body));
-                    Ok(())
-                }
-                Ok(Some(Include { body, set, steps, .. })) => {
-                    flow.borrow_mut().extend([Passing::Out(out.len() - passed), if set.is_some() { Passing::Unsent(steps) } else { Passing::Sub(steps) }]);
-                    pending.push((usize::MAX, body));
-                    if r.shared.subrequest { tokio::task::yield_now().await; }
-                    let got = settle(&mut out, std::mem::take(&mut pending)).await?;
-                    match set { Some(v) => vars.borrow_mut().set(&v, got), None => out.extend(got) }
-                    passed = out.len();
-                    Ok(())
-                }
-                Ok(None) => Ok(()),
+            crate::ssi::Piece::Command(name, _) if name == "endblock" => if std::mem::take(&mut self.in_block) { Ok(()) } else { Err(()) },
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, (level, r, sent), (&name, &params), (vars, &self.dates), &mut self.encoding, &mut self.out) {
+                Ok(include) => { waited = include; Ok(()) }
                 Err(said) => { fault(said); Err(()) }
             },
         };
-        if dates.failed.get() { return Err(None) }
-        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(&errmsg) }
+        if done.is_err() && !level.ssi_silent_errors { self.out.extend_from_slice(&self.errmsg) }
+        waited
     }
-    flow.borrow_mut().push(Passing::Out(out.len() - passed));
-    if r.shared.subrequest && !pending.is_empty() { tokio::task::yield_now().await; }
-    settle(&mut out, pending).await?;
-    Ok(out)
 }
 
 fn ssi_fault(level: &Level, r: &Request, said: &str) {
@@ -8920,6 +8945,51 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn an_ssi_page_taken_in_single_bytes_is_that_taken_whole() {
+        let log = log_path("ssi-page");
+        let text = format!("events {{ }} http {{ error_log {}; server {{ location / {{ ssi on; return 200; }} }} }}", log.display());
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        let page = concat!(
+            r#"a<b<!--#set var="v" value="<$arg_a>" --><!--#echo var="v" --><!--#echo var="v" encoding="none" --><!--#echo var="v" -->"#,
+            r#"<!--#if expr="$v = /<(1)>/" -->yes$<!--#echo var="1" --><!--#elif expr="$v" -->elif<!--#else -->else<!--#endif -->"#,
+            r#"<!--#if expr="$no" -->if<!--#bad --><!--#elif expr="$v" -->elif<!--#else -->else<!--#endif --><!--#endif -->"#,
+            r#"<!--#config errmsg="[E]" timefmt="T" --><!--#echo var="date_gmt" --><!--#bad --><!--#echo var=v --><!--#if expr="$v ~ 1" -->"#,
+            r#"<!--#block name="one" -->kept < <!--#echo var="v" --> kept<!--#endblock --><!--#endblock -->"#,
+            r#"<!--#include virtual="/i?$v" stub="one" -->|<!--#include virtual="/i" set="X" -->|<!--#include file="i" -->|<!--#include virtual="/i" wait="yes" -->"#,
+            r#"<!--#include virtual="/i" stub="two" --><!--#include virtual="/../i" -->z<!--#echo var="v"#,
+        );
+        let taken = |size: usize| {
+            let (server, r, vars) = (&config.servers[0], request("GET /?a=1 HTTP/1.0\n\n").1, RefCell::default());
+            let (level, sent) = (location(server, &r.uri).1, Sent::default());
+            let (mut state, mut parser) = (Page::new(), crate::ssi::Parser::new(level.ssi_value_length));
+            let mut pieces: Vec<_> = page.as_bytes().chunks(size).flat_map(|c| parser.feed(c)).collect();
+            pieces.extend(parser.finish());
+            for piece in pieces {
+                if let Some(include) = state.take(server, (level, &r, &sent), &vars, piece) {
+                    state.out.extend(format!("({:?} {})", include.set, include.wait).bytes());
+                }
+            }
+            let said = std::fs::read_to_string(&log).unwrap();
+            std::fs::write(&log, "").unwrap();
+            let said: Vec<String> = said.lines().map(|l| l.split_once("#0: ").unwrap().1.split_once(" while sending").unwrap().0.to_string()).collect();
+            let kept = vars.borrow().block("one").map(|b| String::from_utf8(b).unwrap());
+            (String::from_utf8(state.out).unwrap(), kept, said)
+        };
+        let whole = taken(page.len());
+        assert_eq!(whole.0, concat!(
+            "a<b&lt;1&gt;<1><1>yes$1elif[an error occurred while processing the directive]T[E][E][E][E]",
+            r#"(None false)|(Some("x") false)|(None false)|(None true)[E][E]z<!--#echo var="v"#,
+        ));
+        assert_eq!(whole.1.as_deref(), Some(r#"kept < <!--#echo var="v" --> kept"#));
+        assert_eq!(whole.2, [
+            "invalid context of SSI command: \"endif\"", "invalid SSI command: \"bad\"", "unexpected \"v\" symbol before value of \"var\" parameter in \"echo\" SSI command",
+            "invalid expression in \"$v ~ 1\"", "\"stub\"=\"two\" for \"include\" not found", "unsafe URI \"/../i\" was detected",
+        ]);
+        for size in [1, 2, 7] { assert_eq!(taken(size), whole, "{size}"); }
+        std::fs::remove_file(&log).unwrap();
     }
 
     #[test]
