@@ -99,7 +99,7 @@ system("openssl dhparam -dsaparam -out $d/dhparam.pem 2048 >>$d/openssl.out 2>&1
 
 $t->write_file('ticket.key', '1' x 80);
 
-$t->run()->plan(10);
+$t->run()->plan(12);
 
 my %r = get(8443);
 is($r{body}, '[.]', 'ssl_session_timeout first');
@@ -116,7 +116,19 @@ is({ get(8447, undef, 'secp384r1') }->{body}, 'ok', 'ssl_ecdh_curve listed');
 is({ get(8447, undef, 'prime256v1') }->{body}, '', 'ssl_ecdh_curve not listed');
 
 is({ get(8448) }->{body}, 'ok', 'ssl_dhparam');
-is({ get(8449) }->{body}, 'ok', 'ssl_certificate_compression');
+
+my $compressed = messages(8449);
+like($compressed, qr/^ok/m, 'ssl_certificate_compression on: answers');
+like($compressed, qr/^<<< .*, CompressedCertificate$/m,
+	'ssl_certificate_compression on: certificate compressed');
+like(messages(8446), qr/^<<< .*, Certificate$/m,
+	'ssl_certificate_compression off: certificate not compressed');
+
+sub messages {
+	my ($port) = @_;
+	my $address = '127.0.0.1:' . port($port);
+	return `timeout 8 openssl s_client -connect $address -tls1_3 -msg -ign_eof </dev/null 2>/dev/null`;
+}
 
 sub get {
 	my ($port, $ses, $groups) = @_;
