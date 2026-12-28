@@ -101,8 +101,9 @@ pub(super) fn run(load: GroupLoad, groups: &[Arc<crate::stream_proxy::Group>]) -
         GroupLoad::Zone { group, at } => named_group(groups, &group).map_or(Ok(()), |g| g.share().map_err(|m| format!("{m} in {at}"))),
         GroupLoad::Resolve { group, zone, size } => {
             let Some(g) = named_group(groups, &group) else { return Ok(()) };
-            let _ = g.memory.set(crate::shm::zone(&format!("stream upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
-            Ok(())
+            let made = |kind: &str| crate::shm::zone(&format!("stream {kind} {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""));
+            let _ = g.memory.set(made("upstream")?);
+            g.share_placed(made("counts")?).map_err(|m| format!("{m} for zone \"{zone}\""))
         }
     }
 }

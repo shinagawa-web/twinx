@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -73,7 +73,7 @@ pub fn cookie_time(t: i64) -> String {
     t.format(if t.year() > 2037 { "%a, %d-%b-%Y %H:%M:%S GMT" } else { "%a, %d-%b-%y %H:%M:%S GMT" }).to_string()
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct State {
     pub current: i64,
     pub effective: i64,
@@ -252,15 +252,64 @@ fn lock_of(name: &str) -> Result<Arc<crate::shm::Owned>, String> {
 unsafe impl Send for Zone {}
 unsafe impl Sync for Zone {}
 
+const COUNTS: usize = 7 * size_of::<u64>();
+
+impl State {
+    fn bytes(&self, holders: u64) -> [u8; COUNTS] {
+        let words = [self.current as u64, self.effective as u64, self.fails, self.accessed, self.checked, self.conns, holders];
+        let mut bytes = [0; COUNTS];
+        for (to, word) in bytes.chunks_exact_mut(8).zip(words) { to.copy_from_slice(&word.to_le_bytes()) }
+        bytes
+    }
+
+    fn read(bytes: &[u8; COUNTS]) -> (State, u64) {
+        let word = |i: usize| bytes[i * 8..][..8].iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
+        (State { current: word(0) as i64, effective: word(1) as i64, fails: word(2), accessed: word(3), checked: word(4), conns: word(5) }, word(6))
+    }
+}
+
+#[derive(Debug)]
+struct Counts {
+    lock: Arc<crate::shm::Owned>,
+    memory: Arc<crate::shm::Zone>,
+    prefix: String,
+}
+
+static LOADED: AtomicU64 = AtomicU64::new(0);
+
+impl Counts {
+    fn change(&self, key: &str, change: impl FnOnce(Option<(State, u64)>) -> Option<(State, u64)>) {
+        let held = |bytes: &[u8; COUNTS]| Some(State::read(bytes)).filter(|c| c.1 > 0);
+        let idle = |bytes: &[u8]| bytes.try_into().is_ok_and(|b| held(b).is_none());
+        self.memory.update(key.as_bytes(), |b| change(b.as_ref().and_then(held)).map(|(s, holders)| s.bytes(holders)), idle);
+    }
+
+    fn get(&self, key: &str) -> Option<State> {
+        let mut found = None;
+        self.change(key, |c| { found = c.map(|c| c.0); None });
+        found
+    }
+
+    fn hold(&self, key: &str, fresh: State) -> State {
+        let mut state = fresh;
+        self.change(key, |c| { let (s, holders) = c.unwrap_or((fresh, 0)); state = s; Some((s, holders + 1)) });
+        state
+    }
+}
+
+#[derive(Debug, Default)]
+struct Slot(Weak<usize>, Option<String>);
+
 #[derive(Debug)]
 pub struct Shared {
     state: Mutex<Vec<State>>,
     zone: OnceLock<Zone>,
     fixed: usize,
-    slots: Mutex<Vec<Weak<usize>>>,
+    slots: Mutex<Vec<Slot>>,
+    counts: OnceLock<Counts>,
 }
 
-pub struct Locked<'a>(&'a Shared, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
+pub struct Locked<'a>(&'a Shared, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>, Vec<(usize, State)>);
 
 impl std::ops::Deref for Locked<'_> {
     type Target = Vec<State>;
@@ -273,6 +322,7 @@ impl std::ops::DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
+        self.0.write_placed(&self.2, &self.3);
         let Some(Zone(_, states, _)) = self.0.zone.get() else { return };
         unsafe { std::ptr::copy_nonoverlapping(self.2.as_ptr(), *states, self.0.fixed) }
     }
@@ -285,7 +335,7 @@ pub fn now() -> u64 {
 impl Shared {
     pub fn new(weights: impl Iterator<Item = i64>) -> Shared {
         let state: Vec<State> = weights.map(|effective| State { effective, ..State::default() }).collect();
-        Shared { fixed: state.len(), state: Mutex::new(state), zone: OnceLock::new(), slots: Mutex::default() }
+        Shared { fixed: state.len(), state: Mutex::new(state), zone: OnceLock::new(), slots: Mutex::default(), counts: OnceLock::new() }
     }
 
     pub fn share(&self, name: &str) -> Result<(), String> {
@@ -302,30 +352,66 @@ impl Shared {
         Ok(())
     }
 
+    pub fn share_placed(&self, name: &str, memory: Arc<crate::shm::Zone>) -> Result<(), String> {
+        let prefix = format!("{name}\0{}", LOADED.fetch_add(1, Ordering::Relaxed));
+        let _ = self.counts.set(Counts { lock: lock_of(name)?, memory, prefix });
+        Ok(())
+    }
+
+    fn read_placed(&self, state: &mut [State]) -> Vec<(usize, State)> {
+        let Some(counts) = self.counts.get() else { return Vec::new() };
+        let mut read = Vec::new();
+        for (i, slot) in self.slots.lock().unwrap().iter_mut().enumerate() {
+            let Some(key) = &slot.1 else { continue };
+            if slot.0.strong_count() == 0 {
+                counts.change(key, |c| c.map(|(s, holders)| (s, holders - 1)));
+                slot.1 = None;
+                continue
+            }
+            let at = self.fixed + i;
+            if let Some(s) = counts.get(key) { state[at] = s }
+            read.push((at, state[at]));
+        }
+        read
+    }
+
+    fn write_placed(&self, state: &[State], read: &[(usize, State)]) {
+        let Some(counts) = self.counts.get().filter(|_| read.iter().any(|&(at, was)| state[at] != was)) else { return };
+        let slots = self.slots.lock().unwrap();
+        for &(at, was) in read {
+            let Some(key) = slots[at - self.fixed].1.as_ref().filter(|_| state[at] != was) else { continue };
+            counts.change(key, |c| Some((state[at], c.map_or(1, |c| c.1))));
+        }
+    }
+
     pub fn lock(&self) -> Locked<'_> {
         let mut state = self.state.lock().unwrap();
         let held = self.zone.get().map(|Zone(lock, states, _)| {
             let held = lock.lock();
             unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), self.fixed) }
             held
-        });
-        Locked(self, held, state)
+        }).or_else(|| self.counts.get().map(|c| c.lock.lock()));
+        let read = self.read_placed(&mut state);
+        Locked(self, held, state, read)
     }
 
-    pub fn place<F: Copy + PartialEq>(&self, previous: Option<&[Placed<F>]>, resolved: &[Vec<F>], weight: impl Fn(&F) -> i64) -> Vec<Placed<F>> {
+    pub fn place<F: Copy + PartialEq + std::fmt::Debug>(&self, previous: Option<&[Placed<F>]>, resolved: &[Vec<F>], weight: impl Fn(&F) -> i64) -> Vec<Placed<F>> {
         let mut left = previous.unwrap_or_default().to_vec();
         let (mut state, mut slots) = (self.lock(), self.slots.lock().unwrap());
-        let found = resolved.iter().enumerate().flat_map(|(r, found)| found.iter().map(move |&f| (r, f)));
-        found.map(|(r, f)| {
+        let found = resolved.iter().enumerate().flat_map(|(r, found)| found.iter().enumerate().map(move |(i, &f)| (r, f, found[..i].iter().filter(|&&g| g == f).count())));
+        found.map(|(r, f, twins)| {
             if let Some(at) = left.iter().position(|p| (p.0, p.1) == (r, f)) { return left.swap_remove(at) }
-            let free = slots.iter().position(|s| s.strong_count() == 0).unwrap_or(slots.len());
+            let free = slots.iter().position(|s| s.0.strong_count() == 0 && s.1.is_none()).unwrap_or(slots.len());
             let slot = Arc::new(self.fixed + free);
             let fresh = State { effective: weight(&f), ..State::default() };
+            let shared = self.counts.get().map(|c| (c, format!("{}\0{r}\0{twins}\0{f:?}", c.prefix)));
+            let first = shared.as_ref().map_or(fresh, |(c, key)| c.hold(key, fresh));
+            let taken = Slot(Arc::downgrade(&slot), shared.map(|s| s.1));
             if free == slots.len() {
-                slots.push(Arc::downgrade(&slot));
-                state.push(fresh);
+                slots.push(taken);
+                state.push(first);
             } else {
-                (slots[free], state[*slot]) = (Arc::downgrade(&slot), fresh);
+                (slots[free], state[*slot]) = (taken, first);
             }
             (r, f, slot)
         }).collect()
@@ -451,6 +537,10 @@ impl Upstream {
         self.state.share(&self.name)
     }
 
+    pub fn share_placed(&self, memory: Arc<crate::shm::Zone>) -> Result<(), String> {
+        self.state.share_placed(&self.name, memory)
+    }
+
     fn lock(&self) -> Locked<'_> {
         self.state.lock()
     }
@@ -465,7 +555,7 @@ impl Upstream {
     }
 
     fn uncounted(&self) -> bool {
-        self.lone() && self.peers[0].max_conns == 0 && self.state.zone.get().is_none()
+        self.lone() && self.peers[0].max_conns == 0 && self.state.zone.get().is_none() && self.state.counts.get().is_none()
     }
 
     pub fn pick(&self, tried: &mut [bool]) -> Option<usize> {
@@ -747,7 +837,10 @@ pub struct Held(Arc<Upstream>, usize, Option<(String, bool, String)>);
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.out.fetch_sub(1, Ordering::Relaxed);
-        if !self.0.uncounted() { self.0.lock()[self.0.slot(self.1)].conns -= 1; }
+        if !self.0.uncounted() {
+            let (mut state, i) = (self.0.lock(), self.0.slot(self.1));
+            state[i].conns = state[i].conns.saturating_sub(1);
+        }
         if let (Some(l), Some((id, create, sid))) = (&self.0.sticky_learn, self.2.take()) { l.learn(&id, create, &sid) }
     }
 }
