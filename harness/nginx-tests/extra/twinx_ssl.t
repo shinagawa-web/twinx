@@ -8,7 +8,7 @@ use Test::More;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx;
+use Test::Nginx qw/ :DEFAULT http_end /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -93,6 +93,9 @@ http {
         listen       127.0.0.1:8446 ssl;
         server_name  first;
 
+        ssl_certificate first.crt;
+        ssl_certificate_key first.key;
+
         location / {
             return 200 "sni:$ssl_server_name:$server_name:";
         }
@@ -101,6 +104,9 @@ http {
     server {
         listen       127.0.0.1:8446 ssl;
         server_name  second;
+
+        ssl_certificate second.crt;
+        ssl_certificate_key second.key;
 
         location / {
             return 200 "sni:$ssl_server_name:$server_name:";
@@ -133,7 +139,7 @@ distinguished_name = req_distinguished_name
 [ req_distinguished_name ]
 EOF
 
-foreach my $name ('localhost') {
+foreach my $name ('localhost', 'first', 'second') {
 	system('openssl req -x509 -new '
 		. "-config $d/openssl.conf -subj /CN=$name/ "
 		. "-out $d/$name.crt -keyout $d/$name.key "
@@ -174,12 +180,12 @@ like(raw("\x15\x03\x01\x00\x02\x01\x00"), qr/ 400 .*closed$/s, 'alert');
 like(raw(' ' x 10), qr/ 400 .*closed$/s, 'spaces');
 like(raw("\x7f"), qr/ 400 .*closed$/s, 'del');
 
-like(sni('second'), qr/sni:second:second:/, 'sni');
-like(sni('SECOND'), qr/sni:SECOND:second:/, 'sni upper case');
-like(sni('second.'), qr/sni:second.:second:/, 'sni last dot');
-like(sni('Second.'), qr/sni:Second.:second:/, 'sni upper case and last dot');
-like(sni('UnKnown'), qr/sni:UnKnown:second:/, 'sni unknown upper case');
-like(sni('127.0.0.1'), qr/sni:127.0.0.1:second:/, 'sni address');
+like(sni('second'), qr/^cert:second .*sni:second:second:/s, 'sni');
+like(sni('SECOND'), qr/^cert:second .*sni:SECOND:second:/s, 'sni upper case');
+like(sni('second.'), qr/^cert:second .*sni:second\.:second:/s, 'sni last dot');
+like(sni('Second.'), qr/^cert:second .*sni:Second\.:second:/s, 'sni upper case and last dot');
+like(sni('UnKnown'), qr/^cert:first .*sni:UnKnown:second:/s, 'sni unknown upper case');
+like(sni('127.0.0.1'), qr/^cert:first .*sni:127\.0\.0\.1:second:/s, 'sni address');
 
 sub get {
 	my ($uri) = @_;
@@ -188,12 +194,18 @@ sub get {
 
 sub sni {
 	my ($name) = @_;
-	http(
+	my $s = http(
 		"GET / HTTP/1.0" . CRLF . "Host: second" . CRLF . CRLF,
 		PeerAddr => '127.0.0.1:' . port(8446),
 		SSL => 1,
-		SSL_hostname => $name
-	);
+		SSL_hostname => $name,
+		start => 1
+	)
+		or return '';
+
+	my $cn = $s->peer_certificate('commonName');
+
+	return "cert:$cn " . http_end($s);
 }
 
 sub raw {
