@@ -7,6 +7,8 @@ pub const DEBIAN_P11_KIT_PROXY: &str = "/usr/lib/aarch64-linux-gnu/p11-kit-proxy
 #[cfg(not(target_arch = "aarch64"))]
 pub const DEBIAN_P11_KIT_PROXY: &str = "/usr/lib/x86_64-linux-gnu/p11-kit-proxy.so";
 
+const MAX_INCLUDES: usize = 1000;
+
 const MODULES: [&str; 7] = [
     "oid_section",
     "stbl_section",
@@ -70,13 +72,13 @@ pub fn load_from(path: &Path) -> OpensslConf {
         return OpensslConf::default();
     }
     match std::fs::read(path) {
-        Ok(text) => from_bytes(&text),
+        Ok(text) => from_bytes(&text, std::env::var("OPENSSL_CONF_INCLUDE").ok()),
         Err(_) => OpensslConf::default(),
     }
 }
 
-pub fn from_bytes(text: &[u8]) -> OpensslConf {
-    match Nconf::parse(text) {
+fn from_bytes(text: &[u8], include_dir: Option<String>) -> OpensslConf {
+    match Nconf::parse(text, include_dir) {
         Ok(nconf) => nconf.modules(),
         Err(_) => OpensslConf::default(),
     }
@@ -85,6 +87,76 @@ pub fn from_bytes(text: &[u8]) -> OpensslConf {
 #[derive(Debug, Default)]
 struct Nconf {
     sections: Vec<(String, Vec<(String, String)>)>,
+    include_env: Option<String>,
+    include_dir: Option<String>,
+    abspath: bool,
+}
+
+struct Source {
+    text: Vec<u8>,
+    pos: usize,
+}
+
+impl Source {
+    fn new(text: Vec<u8>) -> Source {
+        Source { text, pos: 0 }
+    }
+
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        if self.pos >= self.text.len() {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let rest = &self.text[self.pos..];
+            let end = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            let mut line = &rest[..end];
+            while let [head @ .., b'\r'] = line {
+                line = head;
+            }
+            buf.extend_from_slice(line);
+            self.pos = (self.pos + end + 1).min(self.text.len());
+            if let [head @ .., b'\\'] = buf.as_slice() {
+                if head.last() != Some(&b'\\') {
+                    buf.pop();
+                    if self.pos < self.text.len() {
+                        continue;
+                    }
+                }
+            }
+            return Some(buf);
+        }
+    }
+}
+
+fn is_conf_name(name: &[u8]) -> bool {
+    [&b".conf"[..], b".cnf"].iter().any(|suffix| {
+        name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    })
+}
+
+fn next_in_dir(dir: &mut Option<std::fs::ReadDir>) -> Option<Source> {
+    let next = dir.as_mut()?.map_while(Result::ok).find_map(|entry| {
+        if !is_conf_name(entry.file_name().as_encoded_bytes()) {
+            return None;
+        }
+        std::fs::read(entry.path()).ok().map(Source::new)
+    });
+    if next.is_none() {
+        *dir = None;
+    }
+    next
+}
+
+fn open_include(path: &str, dir: &mut Option<std::fs::ReadDir>) -> Option<Source> {
+    if !std::fs::metadata(path).ok()?.is_dir() {
+        return std::fs::read(path).ok().map(Source::new);
+    }
+    if dir.is_some() {
+        return None;
+    }
+    *dir = std::fs::read_dir(path).ok();
+    next_in_dir(dir)
 }
 
 fn is_ws(c: u8) -> bool {
@@ -179,38 +251,81 @@ fn text(b: &[u8]) -> String {
 }
 
 impl Nconf {
-    fn parse(input: &[u8]) -> Result<Nconf, String> {
+    fn parse(input: &[u8], include_env: Option<String>) -> Result<Nconf, String> {
         let input = input.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(input);
         let mut nconf = Nconf {
             sections: vec![("default".to_string(), Vec::new())],
+            include_env,
+            ..Nconf::default()
         };
         let mut section = "default".to_string();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut lines = input.split(|&c| c == b'\n').peekable();
-        while let Some(raw) = lines.next() {
-            let mut line = raw;
-            while let [rest @ .., b'\r' | b'\n'] = line {
-                line = rest;
-            }
-            buf.extend_from_slice(line);
-            let n = buf.len();
-            if n >= 1 && buf[n - 1] == b'\\' && (n == 1 || buf[n - 2] != b'\\') {
-                buf.pop();
-                if lines.peek().is_some() {
-                    continue;
+        let mut source = Source::new(input.to_vec());
+        let mut parents: Vec<Source> = Vec::new();
+        let mut dir = None;
+        let mut includes = 0;
+        loop {
+            let Some(mut l) = source.next_line() else {
+                match next_in_dir(&mut dir).or_else(|| parents.pop()) {
+                    Some(next) => source = next,
+                    None => return Ok(nconf),
                 }
-            }
-            let mut l = std::mem::take(&mut buf);
+                continue;
+            };
             clear_comments(&mut l);
-            nconf.line(&l, &mut section)?;
+            let Some(include) = nconf.line(&l, &mut section)? else {
+                continue;
+            };
+            if includes == MAX_INCLUDES {
+                continue;
+            }
+            includes += 1;
+            if let Some(next) = open_include(&include, &mut dir) {
+                parents.push(std::mem::replace(&mut source, next));
+            }
         }
-        Ok(nconf)
     }
 
-    fn line(&mut self, l: &[u8], section: &mut String) -> Result<(), String> {
+    fn pragma(&mut self, value: &[u8]) -> Result<(), String> {
+        let invalid = || "invalid pragma".to_string();
+        let colon = value.iter().position(|&c| c == b':').ok_or_else(invalid)?;
+        if colon == 0 || colon + 1 == value.len() {
+            return Err(invalid());
+        }
+        let v = text(&value[eat_ws(value, colon + 1)..]);
+        let flag = || match v.to_ascii_lowercase().as_str() {
+            "on" | "true" => Ok(true),
+            "off" | "false" => Ok(false),
+            _ => Err(invalid()),
+        };
+        match trim_end(&value[..colon]) {
+            b"dollarid" => {
+                flag()?;
+            }
+            b"abspath" => self.abspath = flag()?,
+            b"includedir" => self.include_dir = Some(v),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn include_path(&self, include: String) -> Result<String, String> {
+        let path = match self.include_env.as_ref().or(self.include_dir.as_ref()) {
+            Some(dir) if !include.starts_with('/') => {
+                let sep = if dir.ends_with('/') { "" } else { "/" };
+                format!("{dir}{sep}{include}")
+            }
+            _ => include,
+        };
+        if self.abspath && !path.starts_with('/') {
+            return Err("relative path".to_string());
+        }
+        Ok(path)
+    }
+
+    fn line(&mut self, l: &[u8], section: &mut String) -> Result<Option<String>, String> {
         let s = eat_ws(l, 0);
         if s >= l.len() {
-            return Ok(());
+            return Ok(None);
         }
         if l[s] == b'[' {
             let start = eat_ws(l, s + 1);
@@ -229,7 +344,7 @@ impl Nconf {
             };
             *section = self.str_copy("default", &l[start..end])?;
             self.section_mut(section);
-            return Ok(());
+            return Ok(None);
         }
         let mut end = eat_alpha_numeric(l, s);
         let (psection, pname) = if at(l, end) == b':' && at(l, end + 1) == b':' {
@@ -240,10 +355,24 @@ impl Nconf {
         } else {
             (section.clone(), text(&l[s..end]))
         };
-        if pname.starts_with(".pragma") || pname.starts_with(".include") {
-            return Ok(());
-        }
         let p = eat_ws(l, end);
+        let directive = |name: &str| {
+            pname
+                .strip_prefix(name)
+                .is_some_and(|rest| !rest.is_empty() || p != end || at(l, p) == b'=')
+        };
+        let argument = || {
+            let start = if at(l, p) == b'=' { eat_ws(l, p + 1) } else { p };
+            trim_end(&l[start..])
+        };
+        if directive(".pragma") {
+            self.pragma(argument())?;
+            return Ok(None);
+        }
+        if directive(".include") {
+            let include = self.str_copy(&psection, argument())?;
+            return self.include_path(include).map(Some);
+        }
         if at(l, p) != b'=' {
             return Err("missing equal sign".to_string());
         }
@@ -252,7 +381,7 @@ impl Nconf {
         let values = self.section_mut(&psection);
         values.retain(|(name, _)| *name != pname);
         values.push((pname, value));
-        Ok(())
+        Ok(None)
     }
 
     fn section_mut(&mut self, name: &str) -> &mut Vec<(String, String)> {
@@ -515,6 +644,42 @@ fn parse_bool(v: &str) -> Option<bool> {
 mod tests {
     use super::*;
 
+    fn plain(text: &[u8]) -> OpensslConf {
+        from_bytes(text, None)
+    }
+
+    const HEAD: &str = "openssl_conf = def\n[def]\nengines = e\n[e]\npkcs11 = s\n";
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str, files: &[(&str, &str)]) -> Dir {
+            let dir = Dir(std::env::temp_dir().join(format!("twinx-openssl-conf-{name}-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            for (file, text) in files {
+                let path = dir.0.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text.replace("%DIR%", dir.path())).unwrap();
+            }
+            dir
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+
+        fn pin(&self, text: &str, include_dir: Option<&str>) -> Option<String> {
+            let text = format!("{HEAD}{}", text.replace("%DIR%", self.path()));
+            from_bytes(text.as_bytes(), include_dir.map(String::from)).engine.and_then(|e| e.pin)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     const ENGINE_CONF: &str = "openssl_conf = openssl_def
 
 [openssl_def]
@@ -566,7 +731,7 @@ distinguished_name = req_distinguished_name
 
     #[test]
     fn the_engine_conf_of_ssl_engine_keys_gives_module_pin_and_init() {
-        let conf = from_bytes(ENGINE_CONF.as_bytes());
+        let conf = plain(ENGINE_CONF.as_bytes());
         assert_eq!(
             conf.engine,
             Some(Engine {
@@ -580,7 +745,7 @@ distinguished_name = req_distinguished_name
 
     #[test]
     fn the_provider_conf_of_ssl_provider_keys_gives_module_and_activate() {
-        let conf = from_bytes(PROVIDER_CONF.as_bytes());
+        let conf = plain(PROVIDER_CONF.as_bytes());
         assert_eq!(conf.engine, None);
         assert_eq!(
             conf.provider,
@@ -598,28 +763,28 @@ distinguished_name = req_distinguished_name
         let path = std::env::temp_dir().join(format!("twinx-no-openssl-{}.cnf", std::process::id()));
         assert_eq!(load_from(&path), OpensslConf::default());
         assert_eq!(load_from(Path::new("")), OpensslConf::default());
-        assert_eq!(from_bytes(b""), OpensslConf::default());
+        assert_eq!(plain(b""), OpensslConf::default());
     }
 
     #[test]
     fn no_engines_section_configures_no_engine() {
-        let conf = from_bytes(b"openssl_conf = def\n[def]\nengines = gone\n");
+        let conf = plain(b"openssl_conf = def\n[def]\nengines = gone\n");
         assert_eq!(conf, OpensslConf::default());
-        let conf = from_bytes(b"openssl_conf = def\n[def]\nssl_conf = s\n[s]\n");
+        let conf = plain(b"openssl_conf = def\n[def]\nssl_conf = s\n[s]\n");
         assert_eq!(conf, OpensslConf::default());
-        assert_eq!(from_bytes(b"[def]\nengines = e\n[e]\npkcs11 = p\n[p]\nPIN = 1\n"), OpensslConf::default());
+        assert_eq!(plain(b"[def]\nengines = e\n[e]\npkcs11 = p\n[p]\nPIN = 1\n"), OpensslConf::default());
     }
 
     #[test]
     fn a_provider_without_activate_is_not_activated() {
-        let conf = from_bytes(
+        let conf = plain(
             b"openssl_conf = def\n[def]\nproviders = p\n[p]\npkcs11 = k\n[k]\npkcs11-module-path = /m.so\npkcs11-module-token-pin = file:/run/pin\n",
         );
         let provider = conf.provider.unwrap();
         assert!(!provider.activate);
         assert_eq!(provider.module_path.as_deref(), Some("/m.so"));
         assert_eq!(provider.token_pin, Some(TokenPin::File(PathBuf::from("/run/pin"))));
-        let conf = from_bytes(b"openssl_conf = def\n[def]\nproviders = p\n[p]\npkcs11 = k\n[k]\nactivate = 0\npkcs11-module-token-pin = 1234\n");
+        let conf = plain(b"openssl_conf = def\n[def]\nproviders = p\n[p]\npkcs11 = k\n[k]\nactivate = 0\npkcs11-module-token-pin = 1234\n");
         let provider = conf.provider.unwrap();
         assert!(!provider.activate);
         assert_eq!(provider.token_pin, Some(TokenPin::Value("1234".to_string())));
@@ -627,7 +792,7 @@ distinguished_name = req_distinguished_name
 
     #[test]
     fn variables_quotes_and_escapes_expand_as_nconf() {
-        let conf = from_bytes(
+        let conf = plain(
             b"dir = /opt/p11\nopenssl_conf = def\n[def]\nengines = e\n[e]\nx.pkcs11 = s\n[s]\nlib = lib.so\nMODULE_PATH = ${default::dir}/$lib\nPIN = \"12 34\" # pin\\x\n",
         );
         let engine = conf.engine.unwrap();
@@ -638,9 +803,9 @@ distinguished_name = req_distinguished_name
 
     #[test]
     fn a_syntax_error_configures_nothing() {
-        let conf = from_bytes(b"openssl_conf = def\n[def]\nengines = e\n[e]\npkcs11 = s\n[s]\nPIN 1234\n");
+        let conf = plain(b"openssl_conf = def\n[def]\nengines = e\n[e]\npkcs11 = s\n[s]\nPIN 1234\n");
         assert_eq!(conf, OpensslConf::default());
-        let conf = from_bytes(b"openssl_conf = def\n[def]\nengines = e\n[e]\npkcs11 = s\n[s]\nPIN = $nothing\n");
+        let conf = plain(b"openssl_conf = def\n[def]\nengines = e\n[e]\npkcs11 = s\n[s]\nPIN = $nothing\n");
         assert_eq!(conf, OpensslConf::default());
     }
 
@@ -654,5 +819,56 @@ distinguished_name = req_distinguished_name
             ..Engine::default()
         };
         assert_eq!(engine.module(Some("/env.so".to_string())), "/conf.so");
+    }
+
+    #[test]
+    fn an_included_file_or_directory_is_read() {
+        let dir = Dir::new("read", &[("a.txt", "[s]\nPIN = 1\n"), ("d/b.CNF", "[s]\nPIN = 2"), ("d/c.txt", "[s]\nPIN = 3\n"), ("d/.cnf", "bad"), ("n/x.conf", "[s]\nPIN = 4\n")]);
+        for (text, pin) in [
+            (".include %DIR%/a.txt\n", Some("1")),
+            (".include = %DIR%/a.txt # c\n", Some("1")),
+            (".include=\"%DIR%/a.txt\"", Some("1")),
+            (".include $none/a.txt\n[s]\nPIN = 1\n", None),
+            ("[s]\ndir = %DIR%\n.include ${dir}/a.txt\n", Some("1")),
+            (".include %DIR%/d\n", Some("2")),
+            (".include = %DIR%/n/\n", Some("4")),
+            (".include %DIR%/none\n[s]\nPIN = 5\n", Some("5")),
+            (".include %DIR%/a.txt\nPIN = 6\n", Some("6")),
+            (".include\n[s]\nPIN = 7\n", None),
+        ] {
+            assert_eq!(dir.pin(text, None).as_deref(), pin, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_relative_include_is_under_the_include_directory() {
+        let dir = Dir::new("relative", &[("a.cnf", "[s]\nPIN = 1\n"), ("o/a.cnf", "[s]\nPIN = 2\n")]);
+        let other = format!("{}/o/", dir.path());
+        assert_eq!(dir.pin(".include a.cnf\n", Some(dir.path())).as_deref(), Some("1"));
+        assert_eq!(dir.pin(".include a.cnf\n", Some(&other)).as_deref(), Some("2"));
+        assert_eq!(dir.pin(".include a.cnf\n", None), None);
+        assert_eq!(dir.pin(".pragma = includedir:%DIR%\n.include a.cnf\n", None).as_deref(), Some("1"));
+        assert_eq!(dir.pin(".pragma includedir:%DIR%\n.include a.cnf\n", Some(&other)).as_deref(), Some("2"));
+        assert_eq!(dir.pin(".include %DIR%/a.cnf\n.pragma abspath:on\n.include b.cnf\n", None), None);
+        assert_eq!(dir.pin(".pragma abspath:true\n.include a.cnf\n", Some(dir.path())).as_deref(), Some("1"));
+        assert_eq!(dir.pin(".include %DIR%/a.cnf\n.pragma abspath\n", None), None);
+    }
+
+    #[test]
+    fn an_include_inside_a_directory_resumes_after_the_directory() {
+        let dir = Dir::new("nested", &[
+            ("d/a.cnf", ".include %DIR%/b.txt\n.include %DIR%/e\nPIN = $PIN-a\n"),
+            ("b.txt", "[s]\nPIN = b\n"),
+            ("e/c.cnf", "[s]\nPIN = c\n"),
+        ]);
+        assert_eq!(dir.pin(".include %DIR%/d\nPIN = $PIN-m\n", None).as_deref(), Some("c-a-m"));
+        std::fs::write(dir.0.join("d/a.cnf"), format!(".include {}/e\n[s]\nPIN = a\n", dir.path())).unwrap();
+        assert_eq!(dir.pin(".include %DIR%/d\n", None).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_file_that_includes_itself_ends() {
+        let dir = Dir::new("loop", &[("a.cnf", ".include %DIR%/a.cnf\n.include %DIR%/a.cnf\n[s]\nPIN = 1\n")]);
+        assert_eq!(dir.pin(".include %DIR%/a.cnf\n", None).as_deref(), Some("1"));
     }
 }

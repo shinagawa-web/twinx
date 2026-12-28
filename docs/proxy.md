@@ -23,7 +23,7 @@ It has:
 
 twinx does not load OpenSSL engines or providers. It reads the pkcs11 engine and provider sections of openssl.cnf, opens the PKCS#11 module itself with cryptoki, finds the key on the token, and signs with it there; the key does not leave the token.
 
-It reads openssl.cnf from `OPENSSL_CONF`, or `/usr/lib/ssl/openssl.cnf` without it, once per process. Of it, it reads:
+It reads openssl.cnf from `OPENSSL_CONF`, or `/usr/lib/ssl/openssl.cnf` without it, once per process. It follows `.include` as OpenSSL does: a file, or the `.cnf` and `.conf` files of a directory, with a relative path taken under `OPENSSL_CONF_INCLUDE` or `.pragma includedir` when one is set; a missing file is skipped, and so is every `.include` after the first 1000. Of it, it reads:
 
 - for `engine:`, the engine section whose `engine_id` is `pkcs11`: `MODULE_PATH`, `PIN` and `init`
 - for `store:`, the provider section whose `identity` is `pkcs11`: `activate`, `pkcs11-module-path` and `pkcs11-module-token-pin` (a PIN, or `file:` and a path)
@@ -46,6 +46,7 @@ Tests:
 - `ssl_engine_keys.t` and `ssl_provider_keys.t` of nginx-tests (judged) check `engine:` and `store:` keys on a SoftHSM token
 - `extra/twinx_pkcs11_keys.t` checks `store:` keys in http, stream, mail and `proxy_ssl_certificate_key`
 - `extra/twinx_pkcs11_errors.t` checks the error lines, at start and for a connection
+- `extra/twinx_pkcs11_conf_include.t` checks `.include` in openssl.cnf for both kinds of key
 
 No `differs` note is recorded for PKCS#11 keys.
 
