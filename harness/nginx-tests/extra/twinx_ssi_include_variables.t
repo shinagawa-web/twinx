@@ -13,7 +13,9 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http ssi rewrite map/)->plan(15);
+$ENV{TZ} = 'XST-3';
+
+my $t = Test::Nginx->new()->has(qw/http ssi rewrite map/)->plan(18);
 
 $t->write_file_expand('nginx.conf', <<'EOC');
 
@@ -74,6 +76,8 @@ EOC
 my %pages = (
 	plain => '<!--#include virtual="/s/b" -->V',
 	wait => '<!--#include virtual="/s/b" wait="yes" -->V',
+	no => '<!--#include virtual="/s/b" wait="no" -->V',
+	case => '<!--#include virtual="/s/b" wait="NO" -->V',
 	two => '<!--#include virtual="/s/b" --><!--#include virtual="/s/c" -->V',
 	last => '<!--#include virtual="/s/b" -->V'
 		. '<!--#include virtual="/s/c" wait="yes" -->V',
@@ -82,6 +86,9 @@ my %pages = (
 	stub => '<!--#block name="one" -->V<!--#endblock -->'
 		. '<!--#include virtual="/empty/e" stub="one" -->V',
 	map => '<!--#include virtual="/kept" wait="yes" --><!--#echo var="kept" -->',
+	date => '<!--#config timefmt="%z %Z" --><!--#echo var="date_local" -->'
+		. '<!--#config timefmt="|%%|%z" --><!--#echo var="date_local" -->'
+		. '<!--#echo var="date_gmt" -->',
 	deep => '<!--#include virtual="/nest/wait.html" -->'
 		. '<!--#include virtual="/s/c" -->V',
 	nested => '<!--#include virtual="/nest/in.html" -->'
@@ -104,11 +111,14 @@ $t->run();
 
 is(body('plain'), '[ab](a:)', 'echo after include');
 is(body('wait'), '[ab](ab:b)', 'echo after include with wait');
+is(body('no'), '[ab](a:)', 'echo after include with wait="no"');
+is(body('case'), '[ab](a:)', 'echo after include with wait="NO"');
 is(body('two'), '[ab][abc](a:)', 'two includes');
 is(body('last'), '[ab](a:)[abc](abc:c)', 'two includes, last with wait');
 is(body('set'), '(ab:b)[ab]', 'include with set');
 is(body('stub'), '(e:e)(a:)', 'include with stub');
 is(body('map'), '[/kept]/kept', 'map');
+is(body('date'), '+0300 XST|%|+0300|%|+0000', 'date_local with timefmt');
 is(body('nested'), '[anci](an:)[anc](a:)', 'nested include');
 is(body('deep'), '[anci](anci:i)[anc](a:)', 'nested include with wait');
 like(http_get('/p/wait.html'), qr/^X-V: a\x0d$/m, 'header');
