@@ -112,7 +112,7 @@ const answer = explain(files, "nginx.conf", { scheme: "http", host: "example.com
 | `not_evaluated` | each `rewrite`, `if`, `return`, `try_files` and `index` that may change the outcome, and each `location` with a variable whose value `explain` cannot know, taken as not matching, in the form of `settings` |
 | `may_differ` | `true` when the final server or location may be another one: something is in `not_evaluated`, an `include` was not read, or a server listens on a host name |
 
-The location is the last one the request reaches after rewrites and internal redirects. `explain` follows `error_page` to a URI, a named location or a URL, more than once only with `recursive_error_pages on`, and does not check the size of the request.
+The location is the last one the request reaches after rewrites and internal redirects. When it has `proxy_pass`, the last of `steps` is `uri FILE:LINE URI`, the URI sent upstream, or `uri FILE:LINE unevaluated` when `explain` cannot know it, as with a variable in `proxy_pass`; there is none when `allow` and `deny` refuse the client. `explain` follows `error_page` to a URI, a named location or a URL, more than once only with `recursive_error_pages on`, and does not check the size of the request.
 
 The request can carry `files`, the list of every file and directory on the server, a directory with `/` at its end. With it, a missing file is answered with 404, and a directory without an index file and without `autoindex on` with 403, and `error_page` applies to both. Without it, or where an access rule or `gzip_static`, `mp4` or `flv` may decide, `status` in `answer` is `null`.
 

@@ -49,6 +49,7 @@ pub trait Env: Values {
     fn searched(&self, _: &std::path::Path) -> bool { self.file("/", 'e').is_some() }
     fn picked(&mut self, uri: String, target: String) { self.redirect(uri, target) }
     fn denied(&self) -> bool { false }
+    fn rewritten(&self) -> bool { false }
     fn searching(&mut self) {}
     fn log(&mut self, severity: &str, message: &str);
     fn uri(&self) -> Cow<'_, str>;
@@ -552,6 +553,10 @@ impl Env for Asked {
 
     fn internal(&self) -> bool {
         self.internal
+    }
+
+    fn rewritten(&self) -> bool {
+        self.unparsed.is_some()
     }
 
     fn searching(&mut self) {
