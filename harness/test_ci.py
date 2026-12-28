@@ -1467,7 +1467,8 @@ class TestStates(unittest.TestCase):
                           "proxy_bind_transparent.t": "judged",
                           "proxy_bind_transparent_capability.t": "judged",
                           "twinx_h3_bpf_migration.t": "judged",
-                          "twinx_stream_udp_proxy_bind_transparent.t": "judged"})
+                          "twinx_stream_udp_proxy_bind_transparent.t": "judged",
+                          "twinx_worker_dumpable.t": "judged"})
 
     def test_extra_directory_is_the_state(self):
         with tempfile.TemporaryDirectory() as tmp:
