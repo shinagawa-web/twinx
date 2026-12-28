@@ -553,7 +553,8 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             if let (Module::Mail, Some(server)) = (module, config.mail.iter().find(|s| s.listen.contains(&addr))) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().map_or(addr, |a| SocketAddr::new(a.ip(), addr.port())) } else { addr };
                 let (server, addr) = config.mail.iter().find(|s| local != addr && s.listen.contains(&local)).map_or((server, addr), |s| (s, local));
-                crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
+                let local = stream.local_addr().unwrap_or(addr);
+                crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), Stream::Tcp(stream), None, (peer, addr, local, number()))));
                 continue
             }
             if module == Module::Stream {
