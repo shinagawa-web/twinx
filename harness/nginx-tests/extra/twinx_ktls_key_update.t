@@ -17,6 +17,8 @@ my $t = Test::Nginx->new()->has(qw/http http_ssl/)
 	->has_daemon('openssl');
 
 plan(skip_all => 'no Linux KTLS') unless -r '/proc/net/tls_stat';
+plan(skip_all => 'the kernel cannot change the keys')
+	unless exists tls_stat()->{TlsRxRekeyOk};
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -68,7 +70,7 @@ my @cases = (
 		'ChaCha20 KeyUpdate requested'],
 );
 
-$t->try_run('no ssl_conf_command')->plan(3 * @cases);
+$t->try_run('no ssl_conf_command')->plan(4 * @cases);
 
 my $kernel = `uname -r`;
 chomp $kernel;
@@ -87,6 +89,11 @@ for my $case (@cases) {
 	my @bodies = $out =~ /SEE-THIS/g;
 	like($out, qr/KEYUPDATE/, "$name sent");
 	is(scalar @bodies, 2, "$name both responses");
+
+	my @answers = $out =~ /^<<< .*KeyUpdate/mg;
+	my $requested = $command eq 'K';
+	is(scalar @answers, $requested ? 1 : 0,
+		$requested ? "$name answered" : "$name not answered");
 	cmp_ok(delta($before, $after, 'TlsRxSw'), '>', 0, "$name on KTLS");
 }
 
@@ -109,7 +116,7 @@ sub exchange {
 	my ($dir, $port, $suite, $command) = @_;
 	my $file = "$dir/s_client.out";
 	open my $in, '|-', "openssl s_client -connect 127.0.0.1:$port "
-		. "-tls1_3 -ciphersuites $suite -servername localhost "
+		. "-tls1_3 -msg -ciphersuites $suite -servername localhost "
 		. ">$file 2>&1"
 		or return '';
 	select((select($in), $| = 1)[0]);
