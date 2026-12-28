@@ -17,7 +17,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
-	->has_daemon('openssl')->plan(12);
+	->has_daemon('openssl')->plan(13);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -112,7 +112,7 @@ my $overhead = 64;
 
 like(get(8081), qr/200 OK.*x{8192}$/s, 'response');
 
-my @small = records("$d/small.bin");
+my @small = records($t, "$d/small.bin");
 cmp_ok(scalar @small, '>=', 8, 'several records with 1k')
 	or diag("records: @small");
 cmp_ok(max(@small), '<=', 1024 + $overhead, 'records of at most 1k')
@@ -120,30 +120,32 @@ cmp_ok(max(@small), '<=', 1024 + $overhead, 'records of at most 1k')
 
 like(get(8082), qr/200 OK.*x{8192}$/s, 'response default');
 
-my @default = records("$d/default.bin");
+my @default = records($t, "$d/default.bin");
 cmp_ok(max(@default), '>', 1024 + $overhead, 'larger records by default')
 	or diag("records: @default");
 
 like(get(8083, 'sni'), qr/200 OK.*x{8192}$/s, 'response sni');
 
-my @sni = records("$d/sni.bin");
+my @sni = records($t, "$d/sni.bin");
+cmp_ok(scalar @sni, '>=', 8, 'several records of the sni server')
+	or diag("records: @sni");
 cmp_ok(max(@sni), '<=', 1024 + $overhead,
 	'records of the sni server without a certificate')
 	or diag("records: @sni");
 
 like(get(8084), qr/200 OK.*x{8192}$/s, 'response no sni');
 
-my @nosni = records("$d/nosni.bin");
+my @nosni = records($t, "$d/nosni.bin");
 cmp_ok(max(@nosni), '>', 1024 + $overhead, 'larger records without sni')
 	or diag("records: @nosni");
 
 like(get(8085), qr/200 OK.*x{8192}$/s, 'response 256');
 
-my @handshake = records("$d/tiny.bin", 22);
+my @handshake = records($t, "$d/tiny.bin", 22);
 cmp_ok(max(@handshake), '>', 256, 'handshake record larger than 256')
 	or diag("records: @handshake");
 
-my @tiny = records("$d/tiny.bin");
+my @tiny = records($t, "$d/tiny.bin");
 cmp_ok(max(@tiny), '<=', 256 + $overhead, 'data records of at most 256')
 	or diag("records: @tiny");
 
@@ -160,8 +162,9 @@ sub get {
 }
 
 sub records {
-	my ($file, $want) = @_;
+	my ($t, $file, $want) = @_;
 	$want //= 23;
+	$t->waitforfile($file);
 	open my $fh, '<', $file or return ();
 	binmode $fh;
 	local $/;
