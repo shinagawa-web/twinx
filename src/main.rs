@@ -1486,10 +1486,14 @@ mod tests {
 
     #[test]
     fn a_worker_goes_on_once_the_master_closes_the_gate() {
+        use std::os::unix::fs::MetadataExt;
         let mut gate = [-1; 2];
         assert_eq!(unsafe { libc::pipe(gate.as_mut_ptr()) }, 0);
+        let read_end = || std::fs::metadata(format!("/proc/self/fd/{}", gate[0])).ok().map(|m| (m.dev(), m.ino()));
+        let pipe = read_end();
+        assert!(pipe.is_some());
         wait_for_master(gate);
-        assert_eq!(unsafe { libc::fcntl(gate[0], libc::F_GETFD) }, -1);
+        assert_ne!(read_end(), pipe);
         wait_for_master([-1, -1]);
     }
 
