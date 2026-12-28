@@ -414,7 +414,9 @@ impl quinn::crypto::Session for Tls {
 
     fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
         if !self.got_handshake_data { return None }
-        Some(Box::new(quinn::crypto::rustls::HandshakeData { protocol: self.tls.alpn_protocol().map(<[u8]>::to_vec), server_name: self.server_name().map(String::from) }))
+        let data = quinn::crypto::rustls::HandshakeData { protocol: self.tls.alpn_protocol().map(<[u8]>::to_vec), server_name: self.server_name().map(String::from) };
+        let group = self.tls.negotiated_key_exchange_group().map(|g| u16::from(g.name()));
+        Some(Box::new((data, group)))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
@@ -620,15 +622,15 @@ impl quinn::crypto::ServerConfig for Crypto {
 
     fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
         let inner = session(&self.default, version, params, self.id_limit);
-        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new(), ACCEPTING.take())), cipher: None, ciphers: Vec::new() })
+        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new(), ACCEPTING.take())), cipher: None, ciphers: Vec::new(), curves: Vec::new() })
     }
 }
 
-struct Handshake { server_name: Option<String>, reused: bool, early: bool, cipher: String, ciphers: String, alpn: Vec<u8> }
+struct Handshake { server_name: Option<String>, reused: bool, early: bool, cipher: String, ciphers: String, curve: String, curves: String, alpn: Vec<u8> }
 
 type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>, Option<Client>);
 
-struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16> }
+struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16>, curves: Vec<u16> }
 
 impl quinn::crypto::Session for Tracked {
     fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
@@ -636,10 +638,12 @@ impl quinn::crypto::Session for Tracked {
     }
 
     fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
-        let data = self.inner.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
+        let (data, group) = *self.inner.handshake_data()?.downcast::<(quinn::crypto::rustls::HandshakeData, Option<u16>)>().ok()?;
         let names = |ids: &[u16]| ids.iter().map(|&c| crate::tls_names::cipher(c)).collect::<Vec<_>>().join(":");
         let cipher = self.cipher.map(|c| crate::tls_names::cipher(c)).unwrap_or_default();
-        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers), alpn: data.protocol.unwrap_or_default() }))
+        let curve = group.map(crate::tls_names::curve).unwrap_or_default();
+        let curves = self.curves.iter().map(|&g| crate::tls_names::curve(g)).collect::<Vec<_>>().join(":");
+        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers), curve, curves, alpn: data.protocol.unwrap_or_default() }))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
@@ -665,6 +669,7 @@ impl quinn::crypto::Session for Tracked {
             if length.is_none_or(|l| hello.len() < 4 + l) { return Ok(false) }
             let Some((crypto, version, params, hello, client)) = self.hello.take() else { return Ok(false) };
             self.ciphers = crate::tls::hello_ciphers(&hello).unwrap_or_default();
+            self.curves = crate::tls::hello_groups(&hello).unwrap_or_default();
             let chosen = crypto.loaded(crypto.chosen(&hello)?, &hello, client)?;
             if !Arc::ptr_eq(&chosen.2, &crypto.default.2) { self.inner = session(&chosen, version, &params, crypto.id_limit); }
             self.early_data = chosen.1;
@@ -825,7 +830,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let Some((data, handshaking, conn)) = shaken else { return };
     let peer = conn.remote_address();
     let local = local_of(conn.local_ip());
-    let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
+    let mut session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
     let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
     let owner = if server.tls.is_some() { server } else { crate::http::default_server(&config, listen) };
