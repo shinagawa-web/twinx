@@ -427,7 +427,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
     let head = format!("try_files {} {} ->", tf.at, tf.written);
     let mut read = Vec::new();
     for (t, wants_dir) in &tf.files {
-        let (opened, _) = name(t, level, env, &mut read);
+        let Some((opened, _)) = name(t, level, env, &mut read) else { return Some(unevaluated(tf, going, said)) };
         let dir = crate::try_files::dir(level, |t| crate::script::render(t, env).text);
         let path = format!("{}{opened}", crate::try_files::path_text(&dir));
         if env.tested(&path, 'e') == Some(true) && env.tested(&path, 'd') == Some(*wants_dir) {
@@ -446,23 +446,28 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
             Tried::Status(*code)
         }
         Fallback::Uri(t) => {
-            let (_, uri) = name(t, level, env, &mut read);
-            let known = crate::script::render(t, env).unknown.is_empty();
-            Tried::Uri(if known { format!("{head} {uri} (fallback)") } else { format!("try_files {} unevaluated {}", tf.at, tf.written) }, uri)
+            let Some((_, uri)) = name(t, level, env, &mut read) else { return Some(unevaluated(tf, going, said)) };
+            Tried::Uri(format!("{head} {uri} (fallback)"), uri)
         }
     })
 }
 
-type Volatile = Vec<(*const (), Value)>;
-
-fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &impl Env, read: &mut Volatile) -> (String, String) {
-    let measured = bytes(&evaluated(t, env, read, true)).len();
-    let name = evaluated(t, env, read, false);
-    let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
-    crate::try_files::unaliased(&name, measured, alias, &env.uri())
+fn unevaluated(tf: &crate::location::TryFiles, going: &mut Going, said: &mut Vec<Step>) -> Tried {
+    going.tried = false;
+    said.push(Step::Said(format!("try_files {} unevaluated {}", tf.at, tf.written)));
+    Tried::Unknown
 }
 
-fn evaluated(t: &Template, env: &impl Env, read: &mut Volatile, flush: bool) -> String {
+type Volatile = Vec<(*const (), Value)>;
+
+fn name<K: Kind>(t: &Template, level: &LevelOf<K>, env: &impl Env, read: &mut Volatile) -> Option<(String, String)> {
+    let measured = bytes(&evaluated(t, env, read, true)?).len();
+    let name = evaluated(t, env, read, false)?;
+    let alias = level.alias.as_ref().and(level.alias_len).filter(|_| t.0.iter().any(|p| matches!(p, Part::Var(_))));
+    Some(crate::try_files::unaliased(&name, measured, alias, &env.uri()))
+}
+
+fn evaluated(t: &Template, env: &impl Env, read: &mut Volatile, flush: bool) -> Option<String> {
     let mut out = String::new();
     for part in &t.0 {
         let value = match part {
@@ -471,9 +476,13 @@ fn evaluated(t: &Template, env: &impl Env, read: &mut Volatile, flush: bool) -> 
             Part::Var(var @ Var::Geo(geo)) if geo.volatile => volatile(var, std::sync::Arc::as_ptr(geo).cast(), env, read, flush),
             Part::Var(var) => env.value(var),
         };
-        if let Value::Known(b) = value { out.push_str(&text(&b)) }
+        match value {
+            Value::Known(b) => out.push_str(&text(&b)),
+            Value::Unknown => return None,
+            Value::NotFound => {}
+        }
     }
-    out
+    Some(out)
 }
 
 fn volatile(var: &Var, key: *const (), env: &impl Env, read: &mut Volatile, flush: bool) -> Value {
@@ -871,6 +880,22 @@ mod tests {
         assert_eq!(followed_with(conf, "/x", Some(&[("/h/x/", true)])).0, "location /");
         assert_eq!(followed_with(conf, "/y", Some(&[("/h/x/", true)])).0, "status 418");
         assert_eq!(followed(conf, "/y").0, "location /");
+    }
+
+    #[test]
+    fn try_files_with_an_unknown_variable_is_not_evaluated() {
+        let conf = "root /h; location / { try_files $uri /x$pid /fb; } location /last { try_files /none /fb$pid; } location /args { try_files /none /fb?a=$pid; } location /named { try_files /none @n$pid; } location /code { try_files /x$pid =404; } location /empty { try_files /x$arg_a =404; } location @n { return 200 n; } location /fb { return 200 fb; }";
+        let at = |target: &str, files: &[(&str, bool)]| { let (answer, steps, _) = followed_with(conf, target, Some(files)); (answer, steps[1..].join("|")) };
+        let files = [("/h/x", false), ("/h/a", false)];
+        for (target, location, written) in [
+            ("/b", "/", "$uri /x$pid /fb"), ("/last", "/last", "/none /fb$pid"), ("/args", "/args", "/none /fb?a=$pid"),
+            ("/named", "/named", "/none @n$pid"), ("/code", "/code", "/x$pid =404"),
+        ] {
+            assert_eq!(at(target, &files), (format!("location {location}"), format!("try_files t:3 unevaluated {written}")), "{target}");
+        }
+        assert_eq!(at("/a", &files), ("location /".into(), String::new()));
+        assert_eq!(at("/empty", &files), ("location /empty".into(), String::new()));
+        assert_eq!(at("/empty", &[]), ("status 404".into(), String::new()));
     }
 
     #[test]

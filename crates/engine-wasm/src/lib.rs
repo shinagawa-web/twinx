@@ -1602,6 +1602,19 @@ mod tests {
     }
 
     #[test]
+    fn try_files_with_an_unknown_variable_is_not_evaluated() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation / {\ntry_files $uri /x$pid =404;\n}\nlocation /n {\ntry_files /none @n$pid;\n}\nlocation /q {\ntry_files /none /f?a=$pid;\n}\nlocation /f {\nreturn 200 $args;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}","files":["/r/","/r/a","/r/x"]}}"#));
+        for (path, location, written, line) in [("/b", "/", "$uri /x$pid =404", 7), ("/n", "/n", "/none @n$pid", 10), ("/q", "/q", "/none /f?a=$pid", 13)] {
+            let said = ask(path);
+            let open = format!(r#"{{"name":"try_files","value":"{written}","file":"m","line":{line}}}"#);
+            assert!(said.split(r#""not_evaluated":"#).nth(1).unwrap().contains(&open), "{said}");
+            assert!(said.contains(&format!(r#""steps":["location {location}","try_files m:{line} unevaluated {written}"],"answer":{{"status":null,"text":null,"location":null}},"may_differ":true"#)), "{said}");
+        }
+        assert!(ask("/a").contains(r#""steps":["location /"],"#), "{}", ask("/a"));
+    }
+
+    #[test]
     fn a_matching_location_if_gives_the_if_level_settings() {
         let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation /a/ {\nadd_header X loc;\nif ($arg_q) {\nroot /q;\nadd_header X if;\n}\n}\n}\n}\n"));
         let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
