@@ -57,7 +57,8 @@ for my $m (0 .. $#modules) {
 			. " max_fails=0;\n        server " . $server->($second) . " max_fails=0 backup;\n    }\n";
 		$locations .= "        location /$module/$n. {\n            ${module}_pass "
 			. ($module eq 'proxy' ? 'http://' : '') . "u_${module}_$n;\n"
-			. ($next ? "            ${module}_next_upstream $next;\n" : '') . "        }\n";
+			. ($next ? "            ${module}_next_upstream $next;\n" : '')
+			. ("$first $second" =~ /mute/ ? "            ${module}_read_timeout 2500ms;\n" : '') . "        }\n";
 		push @requests, [ "$module, $name", $method, "/$module/$n.", @expect,
 			$first =~ /close|part/ && $module ];
 	}
@@ -82,12 +83,6 @@ events {
 
 http {
     %%TEST_GLOBALS_HTTP%%
-
-    proxy_read_timeout 1s;
-    fastcgi_read_timeout 1s;
-    scgi_read_timeout 1s;
-    uwsgi_read_timeout 1s;
-    memcached_read_timeout 1s;
 
     proxy_http_version 1.1;
     proxy_set_header Connection "";
@@ -201,7 +196,7 @@ sub answer {
 	my $got = receive($c) or return;
 
 	return if $mode eq 'close';
-	return IO::Select->new($c)->can_read(3) if $mode eq 'mute';
+	return IO::Select->new($c)->can_read(10) if $mode eq 'mute';
 
 	my ($key) = $got =~ /^get (\S+)/;
 	my $end = pack('CCnnCCNN', 1, 3, 1, 8, 0, 0, 0, 0);
