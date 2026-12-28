@@ -154,26 +154,39 @@ $t->stop();
 
 my @paths = (
 	'levels=3' => '%%TESTDIR%%/c levels=3 keys_zone=A:1m',
+		'invalid "levels" "levels=3"',
 	'levels=0' => '%%TESTDIR%%/c levels=0 keys_zone=A:1m',
+		'invalid "levels" "levels=0"',
 	'levels=a' => '%%TESTDIR%%/c levels=a keys_zone=A:1m',
+		'invalid "levels" "levels=a"',
 	'levels of four' => '%%TESTDIR%%/c levels=1:1:1:1 keys_zone=A:1m',
+		'invalid "levels" "levels=1:1:1:1"',
 	'levels with nothing after a colon' => '%%TESTDIR%%/c levels=1: keys_zone=A:1m',
+		'invalid "levels" "levels=1:"',
 	'zone too small' => '%%TESTDIR%%/c keys_zone=A:1k',
+		'keys zone "keys_zone=A:1k" is too small',
 	'size of a zone' => '%%TESTDIR%%/c keys_zone=A:x',
+		'invalid keys zone size "keys_zone=A:x"',
 	'inactive' => '%%TESTDIR%%/c keys_zone=A:1m inactive=x',
+		'invalid inactive value "inactive=x"',
 	'max_size' => '%%TESTDIR%%/c keys_zone=A:1m max_size=x',
+		'invalid max_size value "max_size=x"',
 	'unknown parameter' => '%%TESTDIR%%/c keys_zone=A:1m nosuch=1',
+		'invalid parameter "nosuch=1"',
 	'path in a directory that is not there' => '%%TESTDIR%%/no/c keys_zone=A:1m',
+		'mkdir() "%%TESTDIR%%/no/c" failed (2: No such file or directory)',
 	'one zone twice' => '%%TESTDIR%%/c keys_zone=A:1m; '
 		. 'proxy_cache_path %%TESTDIR%%/e keys_zone=A:1m',
+		'duplicate zone "A"',
 	'one path twice' => '%%TESTDIR%%/c keys_zone=A:1m; '
 		. 'proxy_cache_path %%TESTDIR%%/c keys_zone=B:1m',
+		'the same path name "%%TESTDIR%%/c" used in %%TESTDIR%%/nginx.conf and',
 );
 
 my $port = 8100;
 
-while (my ($name, $conf) = splice @paths, 0, 2) {
-	is(start($t, $port++, "proxy_cache_path $conf;"), 'refused', $name);
+while (my ($name, $conf, $said) = splice @paths, 0, 3) {
+	is(start($t, $port++, "proxy_cache_path $conf;"), "exit 1\n$said", $name);
 }
 
 is(start($t, $port++, 'proxy_cache_path %%TESTDIR%%/c levels=1:2 keys_zone=A:1m '
@@ -250,15 +263,22 @@ sub start {
 	die "Unable to fork(): $!\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDERR, '>', '/dev/null';
+		open STDERR, '>', "$d/start.err";
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log')
 			or POSIX::_exit(1);
 	}
 
+	my $up;
 	for (1 .. 500) {
-		return 'refused' if waitpid($pid, WNOHANG) != 0;
-		last if -s "$d/nginx.pid";
+		return refusal($t) if waitpid($pid, WNOHANG) != 0;
+		last if $up = -s "$d/nginx.pid";
 		select undef, undef, undef, 0.01;
+	}
+
+	unless ($up) {
+		kill 'KILL', $pid;
+		waitpid($pid, 0);
+		return 'no pid file';
 	}
 
 	for (1 .. 500) {
@@ -269,6 +289,17 @@ sub start {
 
 	unlink "$d/nginx.pid";
 	return 'accepted';
+}
+
+sub refusal {
+	my ($t) = @_;
+	my $status = $? & 127 ? 'signal ' . ($? & 127) : 'exit ' . ($? >> 8);
+	my $d = $t->testdir();
+	my $err = $t->read_file('start.err');
+	my @lines = $err =~ /\[emerg\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/mg;
+
+	s/\Q$d\E/%%TESTDIR%%/g, s/nginx\.conf:\d+/nginx.conf/g for @lines;
+	return join "\n", $status, @lines ? @lines : "no [emerg]: $err";
 }
 
 sub http_daemon {
