@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -21,6 +20,7 @@ use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
 use crate::http::Module;
+use crate::resolved::{Name, Resolved};
 use crate::upstream::{Placed, Shared, State, now};
 use crate::vars::Escape;
 
@@ -52,14 +52,7 @@ pub fn built_resolving(r: Resolving<Socket>) -> Resolving {
     Resolving { peer: built(r.peer), host: r.host, port: r.port, service: r.service }
 }
 
-type Found = (SocketAddr, u64, bool);
-
-fn same(a: &[Found], b: &[Found]) -> bool {
-    let (mut a, mut b) = (a.to_vec(), b.to_vec());
-    a.sort();
-    b.sort();
-    a == b
-}
+type Found = crate::resolved::Found<u64>;
 
 #[derive(Debug)]
 pub struct Group {
@@ -99,15 +92,31 @@ fn signed(weight: u64) -> i64 {
     i64::try_from(weight).unwrap_or(i64::MAX)
 }
 
-impl Group {
-    pub fn new(name: String, peers: Vec<Peer>) -> Group {
-        let state = Arc::new(Shared::new(peers.iter().map(whole)));
-        let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, state, placed: None }
+impl Resolved for Group {
+    type Weight = u64;
+
+    fn name(&self) -> &str {
+        &self.name
     }
 
-    pub fn now(self: &Arc<Self>) -> Arc<Group> {
-        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.clone())
+    fn names(&self) -> Vec<Name<'_, u64>> {
+        self.resolving.iter().map(|r| Name { host: &r.host, port: r.port, service: r.service.as_deref(), weight: r.peer.weight }).collect()
+    }
+
+    fn resolver(&self) -> Option<(Arc<crate::resolver::Resolver>, Duration)> {
+        self.resolver.clone()
+    }
+
+    fn memory(&self) -> Option<&crate::shm::Zone> {
+        self.memory.get().map(|m| &**m)
+    }
+
+    fn resolved(&self) -> &std::sync::RwLock<Option<Arc<Group>>> {
+        &self.resolved
+    }
+
+    fn has_backups(&self) -> bool {
+        matches!(self.balance, Balance::RoundRobin | Balance::LeastConn)
     }
 
     fn with(&self, resolved: &[Vec<Found>]) -> Group {
@@ -121,6 +130,18 @@ impl Group {
         group.balance = match &self.balance { Balance::Consistent(key, _) => Balance::Consistent(key.clone(), points(&group.peers).unwrap_or_default()), b => b.clone() };
         group
     }
+}
+
+impl Group {
+    pub fn new(name: String, peers: Vec<Peer>) -> Group {
+        let state = Arc::new(Shared::new(peers.iter().map(whole)));
+        let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, state, placed: None }
+    }
+
+    pub fn now(self: &Arc<Self>) -> Arc<Group> {
+        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.clone())
+    }
 
     fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed<Found>> {
         let previous = self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -129,68 +150,6 @@ impl Group {
 
     fn slot(&self, i: usize) -> usize {
         self.state.slot(self.placed.as_deref(), i)
-    }
-
-    fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
-        let Some((resolver, timeout)) = self.resolver.clone() else { return Vec::new() };
-        let known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
-        if known.iter().any(Option::is_some) { self.publish(&known) }
-        let known = Rc::new(RefCell::new(known));
-        (0..self.resolving.len()).map(|i| crate::clock::spawn_local(self.clone().keep_name(i, (resolver.clone(), timeout, log), known.clone()))).collect()
-    }
-
-    async fn keep_name(self: Arc<Self>, i: usize, (resolver, timeout, log): (Arc<crate::resolver::Resolver>, Duration, bool), known: Rc<RefCell<Vec<Option<Vec<Found>>>>>) {
-        let r = &self.resolving[i];
-        loop {
-            let (found, until) = self.lookup(&resolver, r, timeout, log).await;
-            if let Some(found) = found.filter(|f| known.borrow()[i].as_deref().is_none_or(|k| !same(k, f))) {
-                self.remember(r, &found);
-                known.borrow_mut()[i] = Some(found);
-                self.publish(&known.borrow());
-            }
-            let next = until.min(Instant::now() + Duration::from_secs(3600));
-            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_secs(1)).into()).await;
-        }
-    }
-
-    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration, log: bool) -> (Option<Vec<Found>>, Instant) {
-        let Some(service) = &r.service else {
-            let (addrs, until) = resolver.renew(&r.host, timeout, log).await;
-            return (addrs.map(|a| a.into_iter().map(|ip| (SocketAddr::new(ip, r.port), r.peer.weight, false)).collect()), until)
-        };
-        let (services, until) = resolver.service(&crate::resolver::service_name(service, &r.host), timeout, log.then_some((service, &r.host))).await;
-        (services.map(|s| self.served(r, s)), until)
-    }
-
-    fn served(&self, r: &Resolving, services: Vec<crate::resolver::Service>) -> Vec<Found> {
-        let backups = matches!(self.balance, Balance::RoundRobin | Balance::LeastConn);
-        let first = services.iter().map(|s| s.2).min().unwrap_or_default();
-        let weight = |w: u16| if r.peer.weight != 1 { r.peer.weight } else { u64::from(w) };
-        services.into_iter().filter(|s| backups || s.2 == first).map(|(addr, w, priority)| (addr, weight(w), priority != first)).collect()
-    }
-
-    fn publish(&self, known: &[Option<Vec<Found>>]) {
-        let resolved: Vec<Vec<Found>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
-        *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
-    }
-
-    fn memory_key(&self, r: &Resolving) -> Vec<u8> {
-        format!("{}\0{}\0{}", self.name, r.host, r.service.as_deref().unwrap_or_default()).into_bytes()
-    }
-
-    fn remembered(&self, r: &Resolving) -> Option<Vec<Found>> {
-        let value = String::from_utf8(self.memory.get()?.get(&self.memory_key(r), 0)?).ok()?;
-        value.split_whitespace().map(|e| {
-            let mut parts = e.split(',');
-            let (addr, weight, backup) = (parts.next()?.parse::<SocketAddr>().ok()?, parts.next()?.parse().ok()?, parts.next()? == "1");
-            Some(match r.service { None => (SocketAddr::new(addr.ip(), r.port), r.peer.weight, false), Some(_) => (addr, weight, backup) })
-        }).collect()
-    }
-
-    fn remember(&self, r: &Resolving, found: &[Found]) {
-        let Some(memory) = self.memory.get() else { return };
-        let value = found.iter().map(|(addr, weight, backup)| format!("{addr},{weight},{}", u8::from(*backup))).collect::<Vec<_>>().join(" ");
-        memory.put(&self.memory_key(r), value.as_bytes(), u64::MAX);
     }
 
     pub fn share(&self) -> Result<(), String> {
@@ -2550,7 +2509,7 @@ mod tests {
     #[test]
     fn resolved_names_outlive_the_group_in_its_zone() {
         let zone = crate::shm::zone("stream upstream remembered", 64 << 10).unwrap();
-        let named = |port: u16, service: Option<&str>| Resolving { peer: template(1), host: "example.net".into(), port, service: service.map(Into::into) };
+        let named = |port, service| Name { host: "example.net", port, service, weight: 1 };
         let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap());
         let g = Group::new("u".into(), Vec::new());
         let _ = g.memory.set(zone.clone());
@@ -2570,12 +2529,13 @@ mod tests {
     #[test]
     fn services_of_a_later_priority_are_backups_where_the_balancer_has_them() {
         let (a, b): (SocketAddr, SocketAddr) = ("127.0.0.1:80".parse().unwrap(), "127.0.0.2:81".parse().unwrap());
-        let r = Resolving { peer: template(1), host: "example.net".into(), port: 0, service: Some("http".into()) };
+        let r = Name { host: "example.net", port: 0, service: Some("http"), weight: 1 };
         let mut g = Group::new("u".into(), Vec::new());
         assert_eq!(g.served(&r, vec![(a, 5, 1), (b, 6, 2)]), [(a, 5, false), (b, 6, true)]);
-        assert_eq!(g.served(&Resolving { peer: template(3), ..r.clone() }, vec![(a, 5, 1)]), [(a, 3, false)]);
+        assert_eq!(g.served(&Name { weight: 3, ..r }, vec![(a, 5, 1)]), [(a, 3, false)]);
         g.balance = Balance::Random(false);
         assert_eq!(g.served(&r, vec![(a, 5, 1), (b, 6, 2)]), [(a, 5, false)]);
+        let same = crate::resolved::same::<u64>;
         assert!(same(&[(a, 1, false), (b, 1, false)], &[(b, 1, false), (a, 1, false)]) && !same(&[(a, 1, false)], &[(a, 2, false)]));
     }
 

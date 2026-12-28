@@ -34,6 +34,7 @@ use twinx_engine::script::{escape_args, unescape_redirect};
 use twinx_engine::script::escape_uri;
 use crate::vars::{Evaluate, Part, Render, Template, Var};
 use crate::expires;
+use crate::resolved::Resolved;
 use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
 use crate::vars::{Field, ProxyHost, Request, Sent, Text};
