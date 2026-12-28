@@ -110,7 +110,7 @@ pub fn parse<K: Kind>(to: Head<'_>, head: &[u8], level: &LevelOf<K>, h2: bool) -
 pub fn parse_fields<'a>(to: Head<'_>, line: &str, fields: impl Iterator<Item = (&'a str, &'a str)> + Clone, merges_slashes: impl FnOnce(Option<&str>) -> bool, authority: Option<Authority>, flags_for: impl Fn(Option<&str>) -> NameFlags) -> Result<(), u16> {
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, line);
-    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), true, |headers, spare, in_line| {
+    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), true, authority, |headers, spare, in_line| {
         let mut reading = Reading::new(flags_for, in_line, authority);
         let host = || fields.clone().find(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, value)| value.trim_matches(' '));
         for (at, (name, value)) in fields.clone().enumerate() {
@@ -142,7 +142,7 @@ pub fn parse_at_ends(to: Head<'_>, head: &[u8], ends: &[u16], merges_slashes: im
     let mut lines = split_lines(&text, ends).map(|l| l.strip_suffix('\r').unwrap_or(l));
     let mut spare = SPARE.take();
     *to.line = copy(&mut spare, lines.next().unwrap_or_default());
-    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), h2, |headers, spare, in_line| {
+    let parsed = parse_with(to, &mut spare, |host| merges_slashes(when_uri_read(authority, host)), h2, authority, |headers, spare, in_line| {
         let mut reading = Reading::new(flags_for, in_line, authority);
         let lines = lines.filter(|l| !l.is_empty());
         let host = || lines.clone().filter_map(|l| l.split_once(':')).find(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, value)| value.trim_matches(' '));
@@ -178,7 +178,7 @@ fn plain_path(target: &str) -> Option<usize> {
     (!target.is_empty()).then_some(target.len())
 }
 
-fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
+fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce(Option<&str>) -> bool, h2: bool, authority: Option<Authority>, read: impl FnOnce(&mut Vec<(String, String)>, &mut Vec<String>, Option<&str>) -> Result<(), u16>) -> Result<(), u16> {
     if to.line.starts_with([' ', '\t']) { return Err(400); }
     let mut words = to.line.split(' ').filter(|w| !w.is_empty());
     let (method, target, version) = if let Some(plain) = plain_line(to.line) { plain } else if before("1.21") { space_in_uri(&to.line).ok_or(400u16)? } else {
@@ -195,15 +195,24 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
     };
     read(to.headers, spare, in_line)?;
     const UNIQUE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-match", "if-none-match", "content-length",
-                              "content-range", "if-range", "transfer-encoding", "expect", "authorization"];
+                              "content-range", "if-range", "transfer-encoding", "expect", "authorization", "proxy-authorization"];
+    const PROXY_AUTHORIZATION: usize = UNIQUE.len() - 1;
     let mut seen = 0u16;
-    for i in to.headers.iter().filter(|(n, _)| matches!(n.len(), 6 | 8 | 13 | 14 | 17 | 19)).filter_map(|(n, _)| UNIQUE.iter().position(|u| n.eq_ignore_ascii_case(u))) {
-        if seen & 1 << i != 0 { return Err(400); }
+    let mut second = None;
+    for (at, i) in to.headers.iter().enumerate().filter(|(_, (n, _))| matches!(n.len(), 6 | 8 | 13 | 14 | 17 | 19)).filter_map(|(at, (n, _))| Some((at, UNIQUE.iter().position(|u| n.eq_ignore_ascii_case(u))?))) {
+        if seen & 1 << i != 0 {
+            if i != PROXY_AUTHORIZATION { return Err(400); }
+            if before("1.29") { continue }
+            second = Some(at);
+            break;
+        }
         seen |= 1 << i;
     }
-    let mut hosts = to.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v);
+    let authority_read = |at: usize| authority.is_some_and(|from| from.after_kept || from.at <= at);
+    let headers_read = match second { Some(at) if !authority_read(at) => &to.headers[..at], _ => &to.headers[..] };
+    let mut hosts = headers_read.iter().filter(|(n, _)| n.eq_ignore_ascii_case("host")).map(|(_, v)| v);
     let host = hosts.next();
-    if hosts.next().is_some() || (host.is_none() && http11(&*to.line)) { return Err(400); }
+    if hosts.next().is_some() || (host.is_none() && second.is_none() && http11(&*to.line)) { return Err(400); }
     *to.host = match host {
         Some(h) => {
             let mut name = copy(spare, &h[..host_length(h).ok_or(400u16)?]);
@@ -217,12 +226,14 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
         *to.host = Some(valid_host(target).ok_or(400u16)?);
         *to.uri = "/".to_string();
         *to.target = "/".to_string();
+        if let Some(at) = second { to.headers.truncate(at + 1); return Err(400); }
         return Err(405);
     }
-    let refused = if method == "TRACE" || method == "CONNECT" && since("1.21") { Err(405) } else { Ok(()) };
+    let refused = if second.is_some() { Err(400) } else if method == "TRACE" || method == "CONNECT" && since("1.21") { Err(405) } else { Ok(()) };
     if let Some(end) = plain_path(target) {
         *to.target = copy(spare, target);
         *to.uri = copy(spare, &target[..end]);
+        if let Some(at) = second { to.headers.truncate(at + 1); }
         return refused;
     }
     let controls_refused = since("1.21");
@@ -247,11 +258,19 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
     if dot { uri = dots(&uri).ok_or(400u16)?.into(); }
     *to.uri = uri.into_owned();
     *to.target = path;
+    if let Some(at) = second { to.headers.truncate(at + 1); }
     refused
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
+pub fn second_proxy_authorization<'a>(uri: &str, headers: &'a [(String, String)]) -> Option<[&'a (String, String); 2]> {
+    let named = |h: &&(String, String)| h.0.eq_ignore_ascii_case("proxy-authorization");
+    let (last, earlier) = headers.split_last()?;
+    if uri.is_empty() || !named(&last) || before("1.29") { return None }
+    Some([earlier.iter().find(named)?, last])
 }
 
 pub fn body_headers(method: &str, version: &str, headers: &[(String, String)]) -> Result<(), u16> {
