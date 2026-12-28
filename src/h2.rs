@@ -1928,6 +1928,17 @@ enum Body { Length(u64), Chunked(u64, bool) }
 
 impl Body {
     fn take(&mut self, buf: &mut Vec<u8>, to: &mut Vec<u8>) -> bool {
+        let len = buf.len() as u64;
+        let all = match self {
+            Body::Length(left) if *left >= len => Some(left),
+            Body::Chunked(left, _) if *left > len => Some(left),
+            _ => None,
+        };
+        if let Some(left) = all.filter(|_| to.is_empty() && buf.len() >= buf.capacity() / 2) {
+            *left -= len;
+            std::mem::swap(buf, to);
+            return *self == Body::Length(0)
+        }
         let mut at = 0;
         let mut data = |left: &mut u64, at: &mut usize| {
             let n = (*left).min((buf.len() - *at) as u64);
@@ -3240,6 +3251,31 @@ mod tests {
         buf.extend_from_slice(b"\n0\r\n\r\n");
         assert!(body.take(&mut buf, &mut to));
         assert_eq!(to, b"abcxabc");
+    }
+
+    #[test]
+    fn a_body_is_swapped_as_it_is_copied() {
+        let bodies: [(fn() -> Body, bool); 10] = [
+            (|| Body::Length(9), true), (|| Body::Length(5), true), (|| Body::Length(4), false), (|| Body::Length(0), false),
+            (|| Body::Chunked(9, false), true), (|| Body::Chunked(6, true), true), (|| Body::Chunked(5, false), false),
+            (|| Body::Chunked(2, false), false), (|| Body::Chunked(0, false), false), (|| Body::Chunked(0, true), false),
+        ];
+        for (new, swaps) in bodies {
+            for sent in [&b"ab\r\nc"[..], b"3\r\nab", b"0\r\n\r\n", b""] {
+                let (mut one, mut two) = (new(), new());
+                let (mut buf, mut to, mut left, mut copied) = (sent.to_vec(), Vec::new(), sent.to_vec(), b"x".to_vec());
+                let at = buf.as_ptr();
+                assert_eq!(one.take(&mut buf, &mut to), two.take(&mut left, &mut copied));
+                assert!(one == two);
+                assert_eq!((&buf[..], &to[..]), (&left[..], &copied[1..]));
+                if sent.len() == 5 { assert_eq!(to.as_ptr() == at, swaps); }
+            }
+        }
+        let (mut buf, mut to) = (Vec::with_capacity(16384), Vec::new());
+        buf.extend_from_slice(b"abc");
+        assert!(!Body::Length(5).take(&mut buf, &mut to));
+        assert_eq!((&to[..], buf.len()), (&b"abc"[..], 0));
+        assert!(to.capacity() < 16384 && buf.capacity() >= 16384);
     }
 
     fn told(pieces: &[&[u8]], bodiless: bool, closes: bool) -> Part {
