@@ -218,7 +218,39 @@ pub fn level_hashes(host: &dyn Host, block: &[Directive], end: Option<&str>) -> 
             walk(host, end, phase, d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
         }
     }
+    for name in ["gzip_types", "ssi_types", "charset_types", "sub_filter_types", "addition_types"] {
+        let mut inherited = test_types(block, name);
+        for d in block.iter().filter(|d| d.name == "server") {
+            let server = d.block.as_deref().unwrap_or_default();
+            if let Some(types) = test_types(server, name).or_else(|| inherited.take()) { out.extend(test_types_hash(host, &types)?) }
+            test_types_below(host, server, name, &mut out)?;
+        }
+    }
     Ok(out)
+}
+
+fn test_types<'a>(block: &'a [Directive], name: &str) -> Option<Vec<Option<&'a str>>> {
+    let mut given = block.iter().filter(|d| d.name == name).peekable();
+    given.peek()?;
+    let mut seen = HashSet::from(["text/html".to_string()]);
+    let mut types = vec![Some("text/html")];
+    for t in given.flat_map(|d| &d.args) {
+        if t == "*" { return Some(Vec::new()) }
+        if seen.insert(t.to_ascii_lowercase()) { types.push(Some(t)) }
+    }
+    Some(types)
+}
+
+fn test_types_hash(host: &dyn Host, types: &[Option<&str>]) -> Result<Option<String>, String> {
+    if types.is_empty() { Ok(None) } else { hash_init(host, "test_types_hash", types, 2048, 64) }
+}
+
+fn test_types_below(host: &dyn Host, block: &[Directive], name: &str, out: &mut Vec<String>) -> Result<(), String> {
+    for inner in block.iter().filter(|d| d.name == "location").filter_map(|d| d.block.as_deref()) {
+        if let Some(types) = test_types(inner, name) { out.extend(test_types_hash(host, &types)?) }
+        test_types_below(host, inner, name, out)?;
+    }
+    Ok(())
 }
 
 fn map_hash(host: &dyn Host, before: &[Directive], map: &Directive) -> Result<Vec<String>, String> {
