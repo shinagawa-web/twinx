@@ -4,6 +4,7 @@ use warnings;
 use strict;
 
 use Test::More;
+use Time::HiRes qw/ time /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
@@ -71,6 +72,20 @@ stream {
         return      "ok";
         ssl_handshake_timeout 1s;
     }
+
+    server {
+        listen      127.0.0.1:8088;
+        proxy_pass  127.0.0.1:8081;
+        proxy_download_rate 8000;
+        proxy_downstream_buffer 512;
+    }
+
+    server {
+        listen      127.0.0.1:8089;
+        proxy_pass  127.0.0.1:8081;
+        proxy_download_rate 8000;
+        proxy_upstream_buffer 512;
+    }
 }
 
 EOF
@@ -96,13 +111,16 @@ foreach my $name ('localhost') {
 $t->run_daemon(\&echo_daemon);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-$t->plan(9);
+$t->plan(11);
 
 my $data = join('', map { sprintf('%08d', $_) } 1 .. 6250);
 
 is(echo(8080), $data, 'proxy buffers (defaults)');
 is(echo(8082), $data, 'proxy_downstream_buffer');
 is(echo(8083), $data, 'proxy_upstream_buffer');
+
+cmp_ok(paced(8088), '>', 0.3, 'proxy_downstream_buffer pauses after 512 bytes');
+cmp_ok(paced(8089), '>', 0.3, 'proxy_upstream_buffer pauses after 512 bytes');
 
 is(silent(8084), undef, 'proxy_protocol_timeout (defaults) keeps open');
 is(silent(8085), '', 'proxy_protocol_timeout closes');
@@ -124,6 +142,16 @@ sub echo {
 
 	my $s = stream('127.0.0.1:' . port($port));
 	return $s->io($data, length => length($data));
+}
+
+sub paced {
+	my ($port) = @_;
+
+	my $data = 'x' x 4096;
+	my $start = time();
+	my $s = stream('127.0.0.1:' . port($port));
+	my $got = $s->io($data, length => length($data));
+	return $got eq $data ? time() - $start : -1;
 }
 
 sub silent {
