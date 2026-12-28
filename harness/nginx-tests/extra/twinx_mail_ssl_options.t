@@ -175,7 +175,7 @@ run_openssl("genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 "
 	. "-out $d/dh.pem");
 run_openssl("rand -out $d/ticket.key 80");
 
-$t->run()->plan(20);
+$t->run()->plan(21);
 
 my $ok = qr/\* OK IMAP4 ready/;
 
@@ -246,8 +246,11 @@ like(client(8999, $rev), $ok, 'no ssl_crl: revoked client accepted');
 unlike(client(8990, $rev), $ok, 'ssl_crl: revoked client refused');
 like(client(8990, $good), $ok, 'ssl_crl: other client accepted');
 
-like(client(8991, '-tls1_3'), $ok, 'ssl_certificate_compression on: greets');
-unlike(client(8993, '-tls1_3 -msg'), qr/CompressedCertificate/,
+my $compressed = client(8991, '-tls1_3 -msg');
+like($compressed, $ok, 'ssl_certificate_compression on: greets');
+like($compressed, qr/^<<< .*, CompressedCertificate$/m,
+	'ssl_certificate_compression on: certificate compressed');
+like(client(8993, '-tls1_3 -msg'), qr/^<<< .*, Certificate$/m,
 	'ssl_certificate_compression off: certificate not compressed');
 
 like(client(8992, ''), $ok,
