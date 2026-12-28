@@ -1245,7 +1245,7 @@ impl Builder<'_> {
             "verify" => s.verify = flag(d)?,
             "trusted_certificate" => (s.trusted_certificate, s.file_at[2]) = ((!a.is_empty()).then(|| self.conf_path(a)), d.at.clone()),
             "crl" => (s.crl, s.file_at[3]) = ((!a.is_empty()).then(|| self.conf_path(a)), d.at.clone()),
-            "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
+            "verify_depth" => s.verify_depth = crate::units::num(a).map_err(|()| format!("\"{}\" directive invalid number", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
             "ciphers" => {

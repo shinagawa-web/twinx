@@ -100,7 +100,7 @@ impl Builder<'_> {
                 level.limit_req_id = Some(std::ptr::from_ref(d) as usize);
             }
             "limit_req_log_level" => level.limit_req_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
-            "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
+            "limit_req_status" => level.limit_req_status = u16::try_from(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?).ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
             "limit_conn" => {
                 conn_args.push(d.args.clone());
@@ -110,7 +110,7 @@ impl Builder<'_> {
                 level.limit_conn_id = Some(std::ptr::from_ref(d) as usize);
             }
             "limit_conn_log_level" => level.limit_conn_log_level = crate::units::word(&d.args[0], &[("info", 1), ("notice", 2), ("warn", 3), ("error", 4)]).map_err(at)?,
-            "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
+            "limit_conn_status" => level.limit_conn_status = u16::try_from(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?).ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
             "allow" | "deny" => {
                 access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));

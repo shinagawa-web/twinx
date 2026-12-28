@@ -179,7 +179,7 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(Vec<crate
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
-        let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
+        let number = || crate::units::num(value).map_err(|()| format!("invalid parameter \"{a}\""));
         match name {
             "weight" => peer.weight = number().ok().filter(|w| (1..=i64::MAX as u64).contains(w)).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
             "max_fails" => peer.max_fails = number()?,
@@ -1032,7 +1032,7 @@ impl Builder<'_> {
                         "proxy_ssl_verify" => v.0 = flag(d).map_err(at)?,
                         "proxy_ssl_trusted_certificate" => (v.1, p.proxy_tls.file_at[2]) = ((!d.args[0].is_empty()).then(|| self.conf_path(&d.args[0])), d.at.clone()),
                         "proxy_ssl_crl" => (v.2, p.proxy_tls.file_at[3]) = ((!d.args[0].is_empty()).then(|| self.conf_path(&d.args[0])), d.at.clone()),
-                        _ => v.3 = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+                        _ => v.3 = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
                     }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
@@ -1081,7 +1081,7 @@ impl Builder<'_> {
                 "ssl_ciphers" => p.tls.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => p.tls.prefer = flag(d).map_err(at)?,
                 "ssl_verify_client" => p.tls.verify = verify_client(&d.args[0]).map_err(at)?,
-                "ssl_verify_depth" => p.tls.verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+                "ssl_verify_depth" => p.tls.verify_depth = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
                 "ssl_client_certificate" => p.tls.client_certificate = self.optional_path(&d.args[0]),
                 "ssl_trusted_certificate" => p.tls.trusted_certificate = self.optional_path(&d.args[0]),
                 "ssl_crl" => p.tls.crl = self.optional_path(&d.args[0]),

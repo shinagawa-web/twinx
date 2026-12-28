@@ -42,7 +42,7 @@ pub fn rewrite(names: &Names, args: &[String]) -> Result<Rewrite, String> {
 pub fn ret(names: &Names, args: &[String]) -> Result<(u16, Template), String> {
     let url = |p: &str| args[0].len() > p.len() && args[0].starts_with(p) || p == "$scheme" && args[0].starts_with(p);
     if args.len() == 1 && ["http://", "https://", "$scheme"].into_iter().any(url) { return Ok((302, Template::parse_in(names, &args[0])?)); }
-    let code = args[0].parse::<u16>().ok().filter(|c| *c <= 999);
+    let code = crate::units::num(&args[0]).ok().and_then(|n| u16::try_from(n).ok()).filter(|c| *c <= 999);
     let code = code.ok_or_else(|| format!("invalid return code \"{}\"", args[0]))?;
     Ok((code, Template::parse_in(names, args.get(1).map_or("", |t| t.as_str()))?))
 }

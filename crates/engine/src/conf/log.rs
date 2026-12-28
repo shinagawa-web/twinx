@@ -70,7 +70,7 @@ pub fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
             ("buffer", v) => buffer = Some(size(v).ok().filter(|s| *s > 0).ok_or_else(|| format!("invalid buffer size \"{v}\""))?),
             ("flush", v) => flush = Some(millis(v).ok().filter(|t| !t.is_zero()).ok_or_else(|| format!("invalid flush time \"{v}\""))?),
             ("gzip", _) if a == "gzip" => gzip = Some(1),
-            ("gzip", v) => gzip = Some(v.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| format!("invalid compression level \"{v}\""))?),
+            ("gzip", v) => gzip = Some(crate::units::num(v).ok().filter(|l| (1..=9).contains(l)).map(|l| l as u32).ok_or_else(|| format!("invalid compression level \"{v}\""))?),
             ("if", v) if a.starts_with("if=") => condition = Some(v.to_string()),
             _ => return Err(format!("invalid parameter \"{a}\"")),
         }
@@ -183,7 +183,7 @@ pub fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String
         let invalid = format!("invalid \"open_log_file_cache\" parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or(invalid.clone())?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or(invalid.clone())?;
-        slot.1 = if ["max", "min_uses"].contains(&name) { value.parse().ok() } else { crate::expires::parse_time(value) }.filter(|v| *v >= 0).ok_or(invalid)?;
+        slot.1 = if ["max", "min_uses"].contains(&name) { crate::units::num(value).ok().map(|n| n as i64) } else { crate::expires::parse_time(value) }.filter(|v| *v >= 0).ok_or(invalid)?;
     }
     let [max, inactive, min_uses, valid] = values.map(|v| v.1);
     if max == 0 { return Err("\"open_log_file_cache\" must have \"max\" parameter".into()); }

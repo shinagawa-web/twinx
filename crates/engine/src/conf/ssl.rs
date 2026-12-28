@@ -335,7 +335,7 @@ impl Builder<'_> {
             "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
             "ssl_client_certificate" => level.ssl_client_certificate = self.optional_path(&d.args[0]),
             "ssl_crl" => level.ssl_crl = self.optional_path(&d.args[0]),
-            "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
+            "ssl_verify_depth" => level.ssl_verify_depth = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
             "ssl_certificate_cache" => level.ssl_certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
             n if ssl_to(n).is_some() => {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
