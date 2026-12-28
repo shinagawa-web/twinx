@@ -1367,7 +1367,7 @@ fn acknowledge(stream: &tokio_rustls::server::TlsStream<TcpStream>, tickets: boo
     if !answered { let _ = tcp.set_quickack(true); }
 }
 
-async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
     let mut conn = match accepted.into_connection(config.clone()) {
         Ok(conn) => conn,
         Err((e, mut alert)) => {
@@ -1377,8 +1377,6 @@ async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut 
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         }
     };
-    *id = session_id(&conn);
-    conn.set_resumption_data(&id[..]);
     handshake_records(&mut tcp, &mut conn, cut).await?;
     tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await
 }
@@ -1421,9 +1419,8 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
     let stream = if tls.ktls {
         let exact = async {
-            let accepted = read_hello(&mut tcp, |_| {}).await?;
-            let mut id = Vec::new();
-            Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await.ok()
+            let (accepted, came) = read_hello(&mut tcp, |_| {}).await?;
+            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, tls.config.clone())).await.ok()
         };
         tokio::time::timeout(timeout, exact).await.ok()??
     } else {
@@ -1440,8 +1437,117 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     Some((kernel(stream, tls.ktls, None)?, session))
 }
 
-fn session_id(conn: &rustls::ServerConnection) -> Vec<u8> {
-    conn.received_resumption_data().map(<[u8]>::to_vec).unwrap_or_else(new_session_id)
+#[derive(Debug, Default)]
+struct SessionIds {
+    stored: Vec<u8>,
+    resumed: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+#[derive(Debug)]
+struct Identified<T: ?Sized>(Arc<T>, Vec<u8>, Arc<Mutex<SessionIds>>);
+
+impl rustls::server::StoresServerSessions for Identified<dyn rustls::server::StoresServerSessions> {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.2.lock().unwrap().stored.clone_from(&key);
+        self.0.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.get(key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.take(key)
+    }
+
+    fn can_cache(&self) -> bool {
+        self.0.can_cache()
+    }
+}
+
+impl rustls::server::ProducesTickets for Identified<dyn rustls::server::ProducesTickets> {
+    fn enabled(&self) -> bool {
+        self.0.enabled()
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.0.lifetime()
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        let kept = self.2.lock().unwrap();
+        let id = kept.resumed.as_ref().zip(tls12_session(plain)).filter(|((was, _), (secret, data, _))| was == secret && data.is_empty());
+        let Some(((_, id), (_, _, rest))) = id else { return self.0.encrypt(plain) };
+        let head = plain.get(..plain.len() - rest.len() - 2)?;
+        self.0.encrypt(&[head, &(id.len() as u16).to_be_bytes(), id, rest].concat())
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        let plain = self.0.decrypt(cipher)?;
+        self.2.lock().unwrap().resumed = tls12_session(&plain).map(|(secret, id, _)| (secret.to_vec(), if id.is_empty() { self.1.clone() } else { id.to_vec() }));
+        Some(plain)
+    }
+}
+
+fn tls12_session(session: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    fn part(from: &[u8], width: usize) -> Option<(&[u8], &[u8])> {
+        let (len, rest) = from.split_at_checked(width)?;
+        rest.split_at_checked(len.iter().fold(0, |n, b| n << 8 | usize::from(*b)))
+    }
+    fn optional(from: &[u8], width: usize) -> Option<&[u8]> {
+        let (has, rest) = from.split_first()?;
+        if *has == 1 { Some(part(rest, width)?.1) } else { Some(rest) }
+    }
+    let rest = optional(session, 1)?.strip_prefix(&[3, 3])?;
+    let (secret, rest) = part(rest.get(2..)?, 1)?;
+    let rest = optional(optional(rest.get(1..)?, 3)?, 1)?;
+    let (data, rest) = part(rest, 2)?;
+    Some((secret, data, rest))
+}
+
+struct SessionId {
+    offered: Vec<u8>,
+    ticket: bool,
+    kept: Arc<Mutex<SessionIds>>,
+}
+
+impl SessionId {
+    fn of(came: &[u8], config: &mut ServerConfig) -> SessionId {
+        let (offered, ticket) = offered_session(came).unwrap_or_default();
+        let kept = Arc::new(Mutex::new(SessionIds::default()));
+        config.session_storage = Arc::new(Identified(config.session_storage.clone(), Vec::new(), kept.clone()));
+        config.ticketer = Arc::new(Identified(config.ticketer.clone(), offered.clone(), kept.clone()));
+        SessionId { offered, ticket: ticket && config.ticketer.enabled(), kept }
+    }
+
+    fn hex(self, conn: &rustls::ServerConnection) -> String {
+        let kept = std::mem::take(&mut *self.kept.lock().unwrap());
+        let id = if conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3) {
+            new_session_id()
+        } else if conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed) {
+            kept.resumed.map_or(self.offered, |(_, id)| id)
+        } else if self.ticket {
+            Vec::new()
+        } else {
+            Some(kept.stored).filter(|id| !id.is_empty()).unwrap_or_else(new_session_id)
+        };
+        id.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+fn offered_session(records: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let u16_at = |b: &[u8]| Some(usize::from(u16::from_be_bytes([*b.first()?, *b.get(1)?])));
+    let msg = hello_message(records)?;
+    let rest = msg.get(4 + 2 + 32..)?;
+    let (id, rest) = rest.get(1..)?.split_at_checked(usize::from(*rest.first()?))?;
+    let rest = rest.get(2 + u16_at(rest)?..)?;
+    let rest = rest.get(1 + usize::from(*rest.first()?)..)?;
+    let mut extensions = rest.get(2..).unwrap_or_default();
+    while let [kind @ .., _, _] = extensions.get(..4).unwrap_or_default() {
+        if kind == [0, 35] { return Some((id.to_vec(), true)) }
+        extensions = extensions.get(4 + u16_at(&extensions[2..])?..)?;
+    }
+    Some((id.to_vec(), false))
 }
 
 pub fn new_session_id() -> Vec<u8> {
@@ -1450,13 +1556,17 @@ pub fn new_session_id() -> Vec<u8> {
 }
 
 pub fn sni(records: &[u8]) -> Option<String> {
+    hello_name(&hello_message(records)?)
+}
+
+fn hello_message(records: &[u8]) -> Option<Vec<u8>> {
     let (mut msg, mut rest) = (Vec::new(), records);
     while let [0x16, _, _, hi, lo, more @ ..] = rest {
         let len = usize::from(u16::from_be_bytes([*hi, *lo]));
         msg.extend_from_slice(more.get(..len)?);
         rest = &more[len..];
     }
-    hello_name(&msg)
+    Some(msg)
 }
 
 pub fn too_old(records: &[u8]) -> Option<[u8; 7]> {
@@ -1623,7 +1733,7 @@ async fn read_hello(tcp: &mut TcpStream, failed: impl Fn(&str)) -> Option<(rustl
         let mut data = &buf[..];
         while !data.is_empty() { if acceptor.read_tls(&mut data).inspect_err(|e| failed(&handshake_error(e))).ok()? == 0 { break } }
         match acceptor.accept() {
-            Ok(Some(accepted)) => return Some((accepted, cut_record(&came).to_vec())),
+            Ok(Some(accepted)) => return Some((accepted, came)),
             Ok(None) => {}
             Err((e, _)) => { failed(&handshake_error(&std::io::Error::new(std::io::ErrorKind::InvalidData, e))); refuse_old(tcp, &came).await; return None }
         }
@@ -1632,25 +1742,24 @@ async fn read_hello(tcp: &mut TcpStream, failed: impl Fn(&str)) -> Option<(rustl
 
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: impl Fn(&str), choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let (accepted, cut) = read_hello(&mut tcp, &failed).await?;
+        let (accepted, came) = read_hello(&mut tcp, &failed).await?;
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
             failed("handshake rejected");
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
         };
-        let mut id = Vec::new();
+        let mut config = (*config).clone();
+        let id = SessionId::of(&came, &mut config);
         let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
-            Box::pin(record_exact((accepted, cut), tcp, config, &mut id)).await
+            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(config))).await
         } else {
-            tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
-                id = session_id(conn);
-                conn.set_resumption_data(&id);
-            }).await
+            tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream(Arc::new(config)).await
         };
         let stream = stream.inspect_err(|e| failed(&handshake_error(e))).ok()?;
         acknowledge(&stream, tickets);
-        Some((Stream::Server(Box::new(stream), None), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
+        let id = id.hex(stream.get_ref().1);
+        Some((Stream::Server(Box::new(stream), None), chosen, id))
     };
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
@@ -1708,22 +1817,18 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     for_connection.ticketer = Arc::new(Renamed(for_connection.ticketer.clone(), current.clone(), was.clone()));
     for_connection.session_storage = Arc::new(Renamed(for_connection.session_storage.clone(), current, was.clone()));
     for_connection.alpn_protocols = h2.into_iter().chain([&b"http/1.1"[..], b"http/1.0", b"http/0.9"]).map(<[u8]>::to_vec).collect();
-    let mut id = Vec::new();
+    let id = SessionId::of(&came, &mut for_connection);
     let tickets = issues_tickets(&for_connection);
     let stream = if tls.ktls {
-        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection), &mut id)).await
+        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection))).await
     } else {
         let start = tokio_rustls::StartHandshake::from_parts(accepted, tcp);
-        start.into_stream_with(Arc::new(for_connection), |conn| {
-            id = session_id(conn);
-            conn.set_resumption_data(&id);
-        }).await
+        start.into_stream(Arc::new(for_connection)).await
     };
     let stream = match stream {
         Ok(stream) => stream,
         Err(e) => { handshake_failed(server, &e, client, listen); return None }
     };
-    if id.is_empty() { return None }
     acknowledge(&stream, tickets);
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
@@ -1731,7 +1836,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let curve = conn.negotiated_key_exchange_group().map(|g| curve(u16::from(g.name()))).unwrap_or_default();
     let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let alpn = crate::vars::text(conn.alpn_protocol().unwrap_or_default());
-    let id = id.iter().map(|b| format!("{b:02x}")).collect();
+    let id = id.hex(conn);
     let resumed_name = (reused && protocol == "TLSv1.2").then(|| was.lock().unwrap().take()).flatten();
     let mut stream = stream;
     let mut early_data = Vec::new();
@@ -3119,7 +3224,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 c.read_to_end(&mut all).await.ok();
             }
             let ids = accepted.await.unwrap();
-            assert!(ids.iter().all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())), "{ids:?}");
+            assert_eq!(ids[0], "");
+            assert!(ids[1].len() == 64 && ids[1].bytes().all(|b| b.is_ascii_hexdigit()), "{ids:?}");
         });
     }
 
