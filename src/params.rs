@@ -67,7 +67,7 @@ fn put_file(var: &Var, files: &Files, r: &Request, out: &mut Vec<u8>) -> bool {
 fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
     let port = |port: u16, out: &mut Vec<u8>| port == 0 || write!(out, "{port}").is_ok();
     let ip = |addr: &SocketAddr, out: &mut Vec<u8>| !crate::unix::is(addr) && write!(out, "{}", addr.ip()).is_ok();
-    let args = || r.args_at().and_then(|at| r.target.get(at + 1..)).unwrap_or_default();
+    let args = || r.from_args().and_then(|a| a.get(1..)).unwrap_or_default();
     let text = match var {
         Var::Uri | Var::RequestMethod if r.method.is_empty() => "",
         Var::Uri => &r.uri,

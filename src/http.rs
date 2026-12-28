@@ -4420,7 +4420,7 @@ fn found_request(level: &Level, r: &Request, mut to: Request, is_dir: bool) -> R
     if level.alias.is_some() && level.alias_len.is_none() && !is_dir {
         if let Some(files) = r.shared.files.borrow_mut().as_mut() { files.alias_len = Some(0); }
     }
-    if to.args_at() != r.args_at() { to.target = r.args_at().map_or_else(|| to.uri.clone(), |at| to.uri.clone() + &r.target[at..]); }
+    if to.args_at() != r.args_at() { to.target = r.from_args().map_or_else(|| to.uri.clone(), |a| to.uri.clone() + a); }
     to
 }
 
@@ -4472,7 +4472,7 @@ fn walk<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path) -> Option
 }
 
 fn args(r: &Request) -> &str {
-    r.args_at().map(|i| &r.target[i..]).filter(|a| a.len() > 1).unwrap_or_default()
+    r.from_args().filter(|a| a.len() > 1).unwrap_or_default()
 }
 
 type Masked = (Option<Option<u128>>, Option<(u64, u64)>);

@@ -238,11 +238,10 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
     }
     let controls_refused = since("1.21");
     if target.bytes().any(|c| c == 0 || c == b'\r' || controls_refused && (c < 0x20 || c == 0x7f)) { return Err(400); }
-    let target = target.split('#').next().unwrap_or_default();
     if h2 && !target.starts_with('/') { return Err(400); }
     let path = match (!target.starts_with('/')).then(|| target.split_once("://")).flatten() {
         Some((_, rest)) => {
-            let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+            let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
             *to.host = Some(valid_host(authority).ok_or(400u16)?);
             if path.starts_with('?') && before("1.19") { return Err(400); }
             if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
@@ -250,7 +249,7 @@ fn parse_with(to: Head<'_>, spare: &mut Vec<String>, merges_slashes: impl FnOnce
         _ => target.to_string(),
     };
     if !path.starts_with('/') { return Err(400); }
-    let mut uri = Cow::Borrowed(path.split('?').next().unwrap_or_default());
+    let mut uri = Cow::Borrowed(path.split(['?', '#']).next().unwrap_or_default());
     let marks = |u: &str| u.bytes().fold((false, false, false, 0), |(p, s, d, b), c| (p || c == b'%', s || b == b'/' && c == b'/', d || b == b'/' && c == b'.', c));
     let (percent, mut slashes, mut dot, _) = marks(&uri);
     if percent { uri = decode(&uri).filter(|u| !u.contains('\0')).ok_or(400u16)?.into(); (_, slashes, dot, _) = marks(&uri); }
