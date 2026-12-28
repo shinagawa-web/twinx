@@ -180,6 +180,35 @@ def details(name, nginx_ok, nginx_out, answer):
     return found
 
 
+def outcomes(nginx_rc, first, answer, found, name):
+    nginx = "accepts" if nginx_rc == "0" else "refuses: " + shown(first) if first else f"refuses with no message, exit status {nginx_rc}"
+    error = answer.get("error")
+    twinx = "accepts" if not answer["refused"] else "refuses: " + shown(placed(error, name)) if error else "refuses with no message"
+    for kind, nginx_side, twinx_side in found:
+        if kind == "warnings":
+            nginx += f"; warns: {nginx_side}" if nginx_side != "-" else ""
+            twinx += f"; warns: {twinx_side}" if twinx_side != "-" else ""
+    return nginx, twinx
+
+
+def expected_difference(data, minor):
+    return next(((d["nginx"], d["twinx"]) for d in data.get("differs", []) if minor in d["minors"]), None)
+
+
+def other_difference(expected, nginx, twinx):
+    return f"the difference is not the one in differs\n  nginx: {nginx}\n    expected: {expected[0]}\n  twinx: {twinx}\n    expected: {expected[1]}"
+
+
+def check_differs(path, data):
+    given = data.get("differs", [])
+    if not isinstance(given, list) or not all(isinstance(d, dict) and set(d) == {"minors", "nginx", "twinx"} and isinstance(d["minors"], list) and d["minors"]
+                                              and isinstance(d["nginx"], str) and isinstance(d["twinx"], str) and d["nginx"] != d["twinx"] for d in given):
+        sys.exit(f"{path.name}: differs must be a list of tables with minors, a list, and the different texts nginx and twinx")
+    minors = [m for d in given for m in d["minors"]]
+    if not all(isinstance(m, str) and re.fullmatch(r"1\.\d+", m) for m in minors) or len(set(minors)) != len(minors):
+        sys.exit(f"{path.name}: the minors of differs must be strings such as \"1.30\", each given once")
+
+
 def start_lines(texts):
     copies = collections.defaultdict(list)
     for i, text in enumerate(texts):
@@ -239,6 +268,8 @@ def load(path):
     unknown = set(data) - CASE_KEYS
     if unknown or "conf" not in data:
         sys.exit(f"{path.name}: needs conf, may have {sorted(CASE_KEYS - {'conf'})}; unknown keys {sorted(unknown)}")
+    for part in (data, *data.get("request", []), *data.get("connect", [])):
+        check_differs(path, part)
     for minor, given in data.get("args", {}).items():
         if not re.fullmatch(r"1\.\d+", minor) or not isinstance(given, list) or not given or not all(isinstance(a, str) and ARGUMENT.fullmatch(a) for a in given):
             sys.exit(f"{path.name}: args {minor} must map a minor to a list of nginx arguments, each made of letters, digits and _ . / : -")
@@ -985,10 +1016,12 @@ def main():
             print(f"== start compare at {minor}: {len(start_diffs[minor])} of {len(starts)} started cases differ")
             for name, data in cases.items():
                 nginx_out = (root / name / f"nginx-{minor}.out").read_text()
-                nginx_ok = (root / name / f"nginx-{minor}.rc").read_text().strip() == "0"
+                nginx_rc = (root / name / f"nginx-{minor}.rc").read_text().strip()
+                nginx_ok = nginx_rc == "0"
                 answer = twinx[name]
                 twinx_ok = not answer["refused"]
-                nginx_said = None if nginx_ok else (refusal(logged(nginx_out, name)) or (None,))[0]
+                first = None if nginx_ok else refusal(logged(nginx_out, name))
+                nginx_said = first[0] if first else None
                 twinx_said = (answer.get("error") or {}).get("message")
                 if nginx_ok != twinx_ok:
                     why = f"nginx {'accepts' if nginx_ok else 'refuses'}, twinx {'accepts' if twinx_ok else 'refuses'}"
@@ -996,13 +1029,16 @@ def main():
                     why = "both refuse with different messages"
                 else:
                     why = None
-                expected = minor in data.get("differs", [])
+                found = details(name, nginx_ok, nginx_out, answer)
+                expected = expected_difference(data, minor)
                 if why and not expected:
                     failures.append(f"{name} at {minor} ({image}): {why}\n  nginx: {nginx_said or nginx_out.strip()}\n  twinx: {twinx_said}")
                 elif expected and not why:
                     failures.append(f"{name} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
+                elif expected and (sides := outcomes(nginx_rc, first, answer, found, name)) != expected:
+                    failures.append(f"{name} at {minor} ({image}): {other_difference(expected, *sides)}")
                 if not why:
-                    for kind, nginx_side, twinx_side in details(name, nginx_ok, nginx_out, answer):
+                    for kind, nginx_side, twinx_side in found:
                         beyond.append((kind, name, minor))
                         print(f"BEYOND {kind}  {minor}  {name}\n  nginx: {nginx_side}\n  twinx: {twinx_side}")
                         if strict:
@@ -1038,11 +1074,13 @@ def main():
                     got = send_mail(r) if r.get("scheme") == "mail" else send_connect(r) if "scheme" in r else send_h3(ip, r) if r.get("version") == "3" else send_h2(ip, r) if r.get("version") == "2" else send(ip, request_bytes(r), root / name / r["unix"] if "unix" in r else None, r.get("sni"), r.get("resumed_hostname"))
                     said = mail_answer(answer, data["conf"]) if r.get("scheme") == "mail" else connect_answer(answer, data["conf"]) if "scheme" in r else twinx_answer(answer, data["conf"], r)
                     why = got != said
-                    expected = minor in r.get("differs", [])
+                    expected = expected_difference(r, minor)
                     if why and not expected:
                         failures.append(f"{label} at {minor} ({image}): nginx {got}, twinx {said}")
                     elif expected and not why:
                         failures.append(f"{label} at {minor} ({image}): nginx and twinx agree now; remove {minor} from differs")
+                    elif expected and (got, said) != expected:
+                        failures.append(f"{label} at {minor} ({image}): {other_difference(expected, got, said)}")
                     print(f"{'DIFF' if why else 'same'}{' (expected: ' + r.get('reason', '') + ')' if why and expected else ''}  {minor}  {label}  nginx {got}  twinx {said}")
                 subprocess.run(["docker", "exec", own, "nginx", "-c", conf, "-s", "stop"], check=True, capture_output=True)
                 wait_port(ip, False, port)

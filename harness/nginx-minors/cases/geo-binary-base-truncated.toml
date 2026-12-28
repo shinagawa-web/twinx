@@ -1,4 +1,6 @@
-differs = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29"]
+differs = [
+    { minors = ["1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26", "1.27", "1.28", "1.29"], nginx = 'refuses with no message, exit status 139', twinx = 'accepts; warns: CRC32 mismatch in binary geo range base "/etc/nginx/case/geo-binary-base-truncated/r.conf.bin" in nginx.conf:5' },
+]
 reason = 'before 1.30 nginx walks the base without bounds checks and nginx -t dies with a segmentation fault on this 32-byte base; twinx warns CRC32 mismatch, which nginx also prints for a base one byte short of its fixed part'
 conf = '''
 events { }

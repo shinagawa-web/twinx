@@ -1,4 +1,6 @@
-differs = ["1.18", "1.19", "1.20", "1.21", "1.22"]
+differs = [
+    { minors = ["1.18", "1.19", "1.20", "1.21", "1.22"], nginx = 'refuses: a duplicate listen 127.0.0.1:8080 in nginx.conf:4', twinx = 'accepts' },
+]
 reason = 'nginx refuses with "a duplicate listen 127.0.0.1:8080" because localhost resolves to 127.0.0.1 twice on the runner; twinx accepts'
 conf = '''
 events { }
