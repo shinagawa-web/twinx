@@ -101,10 +101,12 @@ pub struct OnAddress {
     pub by_name: ByName,
 }
 
-pub struct ByAddress<A>(OnceLock<HashMap<A, OnAddress>>);
+type Table<A> = OnceLock<HashMap<A, OnAddress>>;
+
+pub struct ByAddress<A> { tcp: Table<A>, quic: Table<A> }
 
 impl<A> Default for ByAddress<A> {
-    fn default() -> Self { ByAddress(OnceLock::new()) }
+    fn default() -> Self { ByAddress { tcp: OnceLock::new(), quic: OnceLock::new() } }
 }
 
 impl<A> std::fmt::Debug for ByAddress<A> {
@@ -112,26 +114,40 @@ impl<A> std::fmt::Debug for ByAddress<A> {
 }
 
 impl<A: Clone + Eq + Hash> ByAddress<A> {
-    pub fn find<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>], address: &A) -> Option<&OnAddress> {
-        let all = self.all(servers);
+    pub fn find<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>], address: &A, quic: bool) -> Option<&OnAddress> {
+        let all = if quic { self.quic(servers) } else { self.tcp(servers) };
         if all.len() > 4 { return all.get(address) }
         all.iter().find(|(a, _)| *a == address).map(|(_, on)| on)
     }
 
-    pub fn all<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
-        self.0.get_or_init(|| {
-            crate::conf::by_address(servers.iter().map(|s| &s.listen[..])).into_iter().map(|(address, on)| {
-                let default = on.iter().copied().find(|&i| servers[i].defaults.contains(address)).unwrap_or(on[0]);
-                let by_name = ByName::new(on.iter().map(|&i| (i, names_of(&servers[i]))));
-                let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
-                let flags = NameFlags::of(&servers[default].level);
-                let name_flags = on.iter().all(|&i| NameFlags::of(&servers[i].level) == flags).then_some(flags);
-                let merges = servers[default].level.merge_slashes;
-                let merge_slashes = on.iter().all(|&i| servers[i].level.merge_slashes == merges).then_some(merges);
-                (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), name_flags, merge_slashes, by_name })
-            }).collect()
+    pub fn fill<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) {
+        self.tcp(servers);
+        self.quic(servers);
+    }
+
+    fn tcp<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
+        self.tcp.get_or_init(|| table(servers, crate::conf::by_address(servers.iter().map(|s| &s.listen[..])), |s| &s.defaults))
+    }
+
+    fn quic<K: Kind<Addr = A>>(&self, servers: &[ServerOf<K>]) -> &HashMap<A, OnAddress> {
+        self.quic.get_or_init(|| {
+            let on = crate::conf::by_address(servers.iter().map(|s| &s.sockets[..])).into_iter().filter(|(socket, _)| socket.1);
+            table(servers, on.map(|(socket, on)| (&socket.0, on)).collect(), |s| &s.quic_defaults)
         })
     }
+}
+
+fn table<K: Kind<Addr = A>, A: Clone + Eq + Hash>(servers: &[ServerOf<K>], on: Vec<(&A, Vec<usize>)>, defaults: fn(&ServerOf<K>) -> &[A]) -> HashMap<A, OnAddress> {
+    on.into_iter().map(|(address, on)| {
+        let default = on.iter().copied().find(|&i| defaults(&servers[i]).contains(address)).unwrap_or(on[0]);
+        let by_name = ByName::new(on.iter().map(|&i| (i, names_of(&servers[i]))));
+        let any = |marked: fn(&ServerOf<K>) -> &[A]| on.iter().any(|&i| marked(&servers[i]).contains(address));
+        let flags = NameFlags::of(&servers[default].level);
+        let name_flags = on.iter().all(|&i| NameFlags::of(&servers[i].level) == flags).then_some(flags);
+        let merges = servers[default].level.merge_slashes;
+        let merge_slashes = on.iter().all(|&i| servers[i].level.merge_slashes == merges).then_some(merges);
+        (address.clone(), OnAddress { default, ssl: any(|s| &s.ssl), http2: any(|s| &s.http2), proxy_protocol: any(|s| &s.proxy_protocol), name_flags, merge_slashes, by_name })
+    }).collect()
 }
 
 #[cfg(test)]

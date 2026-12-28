@@ -14,22 +14,22 @@ pub type Captures = Vec<(String, String)>;
 
 pub type Found<'a, K> = (&'a str, &'a LevelOf<K>, bool);
 
-pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> (&'a ServerOf<K>, Captures, Option<Failed>) {
-    let Some(on) = on_address(config, listen) else { return (&config.servers[0], Vec::new(), None) };
+pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, quic: bool, host: Option<&str>, steps: &Steps) -> (&'a ServerOf<K>, Captures, Option<Failed>) {
+    let Some(on) = on_address(config, listen, quic) else { return (&config.servers[0], Vec::new(), None) };
     match on.by_name.search(|i| names_of(&config.servers[i]), host, steps) {
         Ok(Some((i, _, captures))) => (&config.servers[i], captures, None),
         found => (&config.servers[on.default], Vec::new(), found.err()),
     }
 }
 
-pub fn on_address<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> Option<&'a OnAddress> {
-    config.by_address.find(&config.servers, listen)
+pub fn on_address<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, quic: bool) -> Option<&'a OnAddress> {
+    config.by_address.find(&config.servers, listen, quic)
 }
 
 pub type Named<'a, K> = Result<Option<(&'a ServerOf<K>, &'a ServerName, Captures)>, Failed>;
 
-pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>, steps: &Steps) -> Named<'a, K> {
-    let Some(on) = on_address(config, listen) else { return Ok(None) };
+pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, quic: bool, host: Option<&str>, steps: &Steps) -> Named<'a, K> {
+    let Some(on) = on_address(config, listen, quic) else { return Ok(None) };
     let found = on.by_name.search(|i| names_of(&config.servers[i]), host, steps)?;
     Ok(found.map(|(i, name, captures)| (&config.servers[i], name, captures)))
 }
@@ -44,8 +44,8 @@ pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])>,
     Ok(by_name.search(|i| on[i].1, host, steps)?.map(|(i, name, captures)| (on[i].0, name, captures)))
 }
 
-pub fn default_server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> &'a ServerOf<K> {
-    &config.servers[on_address(config, listen).map_or(0, |on| on.default)]
+pub fn default_server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, quic: bool) -> &'a ServerOf<K> {
+    &config.servers[on_address(config, listen, quic).map_or(0, |on| on.default)]
 }
 
 pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a LevelOf<K>> {
@@ -192,20 +192,20 @@ mod tests {
     fn a_server_is_chosen_from_what_was_read() {
         let config = read("server { listen 127.0.0.1:80; listen unix:/a.sock; server_name a *.b; }\nserver { listen 127.0.0.1:80 default_server; server_name b.* ~^(?<n>c)\\d$; }");
         let (inet, unix) = (Socket::Inet("127.0.0.1:80".parse().unwrap()), Socket::unix("unix:/a.sock").unwrap());
-        let at = |on: &Socket, host: &str| server(&config, on, Some(host), &Default::default()).0.at.clone();
+        let at = |on: &Socket, host: &str| server(&config, on, false, Some(host), &Default::default()).0.at.clone();
         assert_eq!(["a", "x.b", "b.x", "c1", "other"].map(|h| at(&inet, h)), ["t:3", "t:3", "t:4", "t:4", "t:4"]);
         assert_eq!(at(&unix, "b.x"), "t:3");
-        assert_eq!(server(&config, &inet, Some("c1"), &Default::default()).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
-        assert!(matches!(named(&config, &inet, None, &Default::default()), Ok(None)));
+        assert_eq!(server(&config, &inet, false, Some("c1"), &Default::default()).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
+        assert!(matches!(named(&config, &inet, false, None, &Default::default()), Ok(None)));
     }
 
     #[test]
     fn no_host_takes_the_first_server_with_an_empty_name_and_skips_regexes() {
         let config = read("server { listen 127.0.0.1:80 default_server; }\nserver { listen 127.0.0.1:80; server_name \"\"; }\nserver { listen 127.0.0.1:80; server_name ~^$; }");
         let inet = Socket::Inet("127.0.0.1:80".parse().unwrap());
-        assert_eq!(server(&config, &inet, None, &Default::default()).0.at, "t:3");
+        assert_eq!(server(&config, &inet, false, None, &Default::default()).0.at, "t:3");
         let config = read("server { listen 127.0.0.1:80 default_server; server_name a; }\nserver { listen 127.0.0.1:80; server_name ~^$; }\nserver { listen 127.0.0.1:80; server_name \"\"; }");
-        assert_eq!(server(&config, &inet, None, &Default::default()).0.at, "t:5");
+        assert_eq!(server(&config, &inet, false, None, &Default::default()).0.at, "t:5");
     }
 
     #[test]
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(found(&format!("/p/{bad}")), ("/p/", true));
         assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
         assert_eq!(found("/p/aa"), ("^/p/(a+)+\\1$", false));
-        assert!(server(&config, &inet, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, Some("aa"), &Default::default()).2.is_none());
+        assert!(server(&config, &inet, false, Some(&bad), &Default::default()).2.is_some() && server(&config, &inet, false, Some("aa"), &Default::default()).2.is_none());
     }
 
     #[test]

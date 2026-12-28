@@ -170,7 +170,7 @@ pub fn serve(config: &Arc<Config>, worker: usize) {
 }
 
 fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
-    let default_server = crate::http::default_server(config, addr);
+    let default_server = crate::http::default_of(config, addr, true);
     let tls_of = |s: &crate::conf::Server| s.tls.as_ref().map(|t| (t.quic(alpn(&s.level)), t.named().map(|n| Arc::new(Loads(n.clone(), s.level.error_log.clone())))));
     let tls = tls_of(default_server).or_else(|| config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(tls_of))?;
     let quic = |(tls, loads): (rustls::ServerConfig, Option<Arc<Loads>>)| {
@@ -179,7 +179,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     };
     let default = quic(tls)?;
     let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(quic) };
-    let servers: Vec<Choice> = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
+    let servers: Vec<Choice> = config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).map(choice).collect();
     let level = &default_server.level;
     let id_limit = level.quic_active_connection_id_limit.min(5);
     let crypto = Crypto { default, by_name: by_name(&servers), servers, fallback: Some(choice(default_server)), id_limit };
@@ -708,7 +708,7 @@ impl quinn::crypto::Session for Tracked {
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr) {
     let _busy = Busy::new();
-    let level = &crate::http::default_server(&config, addr).level;
+    let level = &crate::http::default_of(&config, addr, true).level;
     let (retry, expired) = (level.quic_retry, level.keepalive_timeout.is_zero());
     loop {
         let incoming = tokio::select! {
@@ -722,7 +722,7 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
         let seat = match crate::http::seat() {
             Ok(seat) => seat,
             Err(n) => {
-                crate::http::refused(&config, addr, n);
+                crate::http::refused(&config, addr, true, n);
                 incoming.ignore();
                 continue
             }
@@ -833,10 +833,10 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let local = local_of(conn.local_ip());
     let id = crate::tls::new_session_id().iter().map(|b| format!("{b:02x}")).collect();
     let [sigalg, client_sigalg] = conn.handshake_data().and_then(|d| d.downcast::<Handshake>().ok()).map(|d| d.sigalgs).unwrap_or_default();
-    let mut session = crate::tls::Session { id, sigalg, client_sigalg, protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), ..crate::tls::Session::default() };
+    let mut session = crate::tls::Session { id, sigalg, client_sigalg, protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), quic: true, ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
-    let server = crate::http::server(&config, listen, data.server_name.as_deref(), &Default::default()).0;
-    let owner = if server.tls.is_some() { server } else { crate::http::default_server(&config, listen) };
+    let server = crate::http::server(&config, listen, true, data.server_name.as_deref(), &Default::default()).0;
+    let owner = if server.tls.is_some() { server } else { crate::http::default_of(&config, listen, true) };
     if let Some(tls) = &owner.tls {
         if crate::tls::peer(&mut session, chain, tls, owner.level.resolver.as_ref().map(|r| (r, owner.level.resolver_timeout)), (&server.level.error_log, number)).await.is_none() { return }
     }
@@ -1073,7 +1073,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
     let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None, sending: Some(turns.sending.clone()) };
-    let buffer = usize::try_from(crate::http::default_server(&session.config, session.addrs.0).level.http3_stream_buffer_size).unwrap_or(usize::MAX);
+    let buffer = usize::try_from(crate::http::default_of(&session.config, session.addrs.0, true).level.http3_stream_buffer_size).unwrap_or(usize::MAX);
     let (taken, sent) = crate::h2::sending(buffer.saturating_add(crate::h2::PIPE + 1).saturating_sub(crate::h2::WAITING));
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
     let taken_part = || { turns.queued.set(turns.queued.get().saturating_sub(1)); turns.reading.ring(); };
@@ -1195,7 +1195,7 @@ async fn unread((mut send, mut recv): (SendStream, RecvStream), from: (SocketAdd
         session.cancel(recv.id().into());
     }
     let (config, listen, addrs) = (&session.config, session.addrs.0, session.addrs(from));
-    let default = crate::http::default_server(config, listen);
+    let default = crate::http::default_of(config, listen, true);
     if wait.heard == 0 {
         let msg = if broken == Broken::Ended { "client closed connection while" } else { msg };
         return crate::http::log_connection(&default.level.error_log, "info", &format!("{msg} waiting for request"), addrs.2, listen);
@@ -1698,7 +1698,7 @@ impl Session {
         if self.conn.close_reason().is_some() { return }
         let msg = format!("http3 flood detected{action}");
         if let Some((fields, from)) = request { self.log_request(&msg, (fields, true), &self.addrs(from)); } else {
-            crate::http::log_connection(&crate::http::default_server(&self.config, self.addrs.0).level.error_log, "info", &msg, self.addrs.2, self.addrs.0);
+            crate::http::log_connection(&crate::http::default_of(&self.config, self.addrs.0, true).level.error_log, "info", &msg, self.addrs.2, self.addrs.0);
         }
         self.conn.close(NO_ERROR.into(), b"HTTP/3 flood detected");
     }
