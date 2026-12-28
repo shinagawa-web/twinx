@@ -939,12 +939,18 @@ fn certified(chain: Vec<CertificateDer<'static>>, key: Key) -> Result<Arc<rustls
     Ok(Arc::new(rustls::sign::CertifiedKey { key: Arc::new(Told(certified.key.clone())), ..certified }))
 }
 
+pub type Signed = [Option<SignatureScheme>; 2];
+
 tokio::task_local! {
-    static SIGNED: std::cell::Cell<[Option<SignatureScheme>; 2]>;
+    static SIGNED: std::cell::Cell<Signed>;
 }
 
 fn signed(side: usize, scheme: SignatureScheme) {
     let _ = SIGNED.try_with(|s| { let mut both = s.get(); both[side] = Some(scheme); s.set(both) });
+}
+
+pub fn with_signed<T>(so_far: Signed, run: impl FnOnce() -> T) -> (T, Signed) {
+    SIGNED.sync_scope(std::cell::Cell::new(so_far), || (run(), SIGNED.with(std::cell::Cell::get)))
 }
 
 #[derive(Debug)]
@@ -981,7 +987,7 @@ const SIGALGS: &[(u16, &str)] = &[
     (0x0401, "rsa_pkcs1_sha256"), (0x0501, "rsa_pkcs1_sha384"), (0x0601, "rsa_pkcs1_sha512"), (0x0203, "ecdsa_sha1"), (0x0201, "rsa_pkcs1_sha1"),
 ];
 
-fn sigalg(scheme: Option<SignatureScheme>) -> String {
+pub fn sigalg(scheme: Option<SignatureScheme>) -> String {
     scheme.map(u16::from).map_or_else(String::new, |id| SIGALGS.iter().find(|s| s.0 == id).map_or_else(|| format!("0x{id:04x}"), |s| s.1.to_string()))
 }
 
