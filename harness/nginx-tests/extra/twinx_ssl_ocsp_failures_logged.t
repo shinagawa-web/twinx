@@ -71,6 +71,27 @@ http {
         ssl_stapling on;
         ssl_stapling_responder http://127.0.0.1:%%PORT_8081%%/;
     }
+
+    server {
+        listen       127.0.0.1:8447 ssl;
+        server_name  localhost;
+
+        ssl_verify_client on;
+        ssl_client_certificate root.crt;
+        ssl_ocsp leaf;
+        ssl_ocsp_responder http://127.0.0.1:%%PORT_8083%%/;
+
+        add_header X-Verify $ssl_client_verify always;
+    }
+
+    server {
+        listen       127.0.0.1:8448 ssl;
+        server_name  localhost;
+
+        ssl_trusted_certificate root.crt;
+        ssl_stapling on;
+        ssl_stapling_responder http://127.0.0.1:%%PORT_8083%%/;
+    }
 }
 
 END
@@ -125,9 +146,36 @@ system("openssl ca -batch -config $d/ca.conf "
 	. ">>$d/openssl.out 2>&1") == 0
 	or die "Can't sign certificate for end: $!\n";
 
-$t->run_daemon(\&http_daemon, port(8081));
+$t->write_file('emptyindex', '');
+
+system("openssl ocsp -issuer $d/root.crt -cert $d/end.crt "
+	. "-reqout $d/req.der >>$d/openssl.out 2>&1") == 0
+	or die "Can't create OCSP request: $!\n";
+
+system("openssl ocsp -index $d/emptyindex -CA $d/root.crt "
+	. "-rsigner $d/root.crt -rkey $d/root.key "
+	. "-reqin $d/req.der -respout $d/unknown.der -ndays 1 "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create OCSP response: $!\n";
+
+$t->run_daemon(\&http_daemon, port(8081), <<"EOF");
+HTTP/1.1 404 Not Found
+Connection: close
+Content-Type: text/html
+
+not found
+EOF
+
+$t->run_daemon(\&http_daemon, port(8083), <<"EOF" . $t->read_file('unknown.der'));
+HTTP/1.1 200 OK
+Connection: close
+Content-Type: application/ocsp-response
+
+EOF
+
 $t->waitforsocket("127.0.0.1:" . port(8081));
-$t->run()->plan(6);
+$t->waitforsocket("127.0.0.1:" . port(8083));
+$t->run()->plan(9);
 
 my $refused = '\[error\] \S+ (\*\d+ )?recv\(\) failed \(111: .*?\)';
 my $closed = '\[error\] \S+ (\*\d+ )?'
@@ -153,6 +201,18 @@ like(logged($t, 8082, 'certificate: '), qr/$closed${\ context(8082)}$name$/m,
 get($d, 8446);
 like(logged($t, 8081, 'certificate: '), qr/$type${\ context(8081)}$name$/m,
 	'ssl_stapling, 404');
+
+my $r = get($d, 8447);
+like($r, qr!^HTTP/1.1 400 .*^X-Verify: FAILED:certificate status unknown\r$!ms,
+	'ssl_ocsp, unknown');
+like($r, qr/The SSL certificate error/, 'ssl_ocsp, unknown, page');
+
+my $unknown = '\[error\] \S+ (\*\d+ )?'
+	. 'certificate status "unknown" in the OCSP response';
+
+get($d, 8448);
+like(logged($t, 8083, 'certificate: '), qr/$unknown${\ context(8083)}$name$/m,
+	'ssl_stapling, unknown');
 
 sub context {
 	my ($port) = @_;
@@ -190,7 +250,7 @@ sub get {
 }
 
 sub http_daemon {
-	my ($port) = @_;
+	my ($port, $answer) = @_;
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
 		LocalHost => "127.0.0.1:$port",
@@ -208,13 +268,7 @@ sub http_daemon {
 			last if (/^\x0d?\x0a?$/);
 		}
 
-		print $client <<"EOF";
-HTTP/1.1 404 Not Found
-Connection: close
-Content-Type: text/html
-
-not found
-EOF
+		print $client $answer;
 		close $client;
 	}
 }
