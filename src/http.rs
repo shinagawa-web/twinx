@@ -2639,7 +2639,7 @@ fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, kept: impl Fn(&S
     let (vars, geo, rate, steps) = (shared.vars.borrow().clone(), shared.geo.borrow().clone(), shared.limit_rate.get(), shared.steps.left());
     let (internal, rewritten) = (shared.internal.get(), shared.rewritten.get());
     let (mut to, mut s) = (Cow::Borrowed(r), Script::new(level, false));
-    let mut scope = Scope { to: &mut to, level, now: crate::vars::Now::default(), held: Some(Vec::new()) };
+    let mut scope = Scope { to: &mut to, level, now: crate::vars::Now::default(), held: Some(RefCell::default()) };
     let stop = twinx_engine::script::run(&mut scope, &level.script, &mut s, &shared.steps);
     if !matches!(stop, Ran::No | Ran::Yes) || !kept(&s) || unproxied(&s, level) {
         (*shared.vars.borrow_mut(), *shared.geo.borrow_mut()) = (vars, geo);
@@ -2649,7 +2649,7 @@ fn run_held<'a>(server: &Server, level: &'a Level, r: &Request, kept: impl Fn(&S
         shared.rewritten.set(rewritten);
         return None;
     }
-    for (level, severity, msg) in scope.held.take().unwrap_or_default() { log_at(level, r, &severity, &msg, ""); }
+    for (level, severity, msg) in scope.held.take().map(RefCell::into_inner).unwrap_or_default() { log_at(level, r, &severity, &msg, ""); }
     uninitialized_warn(r, server, s.level);
     Some((s, owned(to)))
 }
@@ -6137,7 +6137,7 @@ pub(crate) struct Scope<'l, 'a, 'b, K: Run> {
     pub to: &'a mut Cow<'b, Request>,
     pub level: &'l LevelOf<K>,
     pub now: crate::vars::Now,
-    pub held: Option<Vec<(&'l LevelOf<K>, String, String)>>,
+    pub held: Option<RefCell<Vec<(&'l LevelOf<K>, String, String)>>>,
 }
 
 impl<'l, K: Run> At<'l, K> for Scope<'l, '_, '_, K> {
@@ -6153,6 +6153,15 @@ impl<K: Run> Values for Scope<'_, '_, '_, K> {
 
     fn put(&self, var: &crate::vars::Var, out: &mut String) -> bool {
         crate::vars::put(var, self.to, out)
+    }
+}
+
+impl<K: Run> Scope<'_, '_, '_, K> {
+    fn told(&self, severity: &str, message: &str) {
+        match &self.held {
+            Some(held) => held.borrow_mut().push((self.level, severity.to_string(), message.to_string())),
+            None => K::log_at(self.level, self.to, severity, message),
+        }
     }
 }
 
@@ -6212,15 +6221,20 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     fn file(&self, path: &str, op: char) -> Option<bool> {
         use std::os::unix::fs::PermissionsExt;
         let path = os_path(path);
-        let meta = stated(self.level, self.to, &path);
+        let meta = K::tested(self.level, self.to, &path);
+        if let Err(e) = &meta && e.raw_os_error().is_some_and(|n| !matches!(n, libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG)) {
+            let call = match (walk(self.level, self.to, &path), self.level.open_file_cache_params) {
+                (Some(_), _) => "openat()",
+                (None, Some(_)) => "open()",
+                (None, None) => "stat()",
+            };
+            self.told("crit", &format!("{call} \"{}\" failed {}", path_text(&path), os_error(e)));
+        }
         Some(meta.is_ok_and(|m| match op { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o100 != 0, _ => true }))
     }
 
     fn log(&mut self, severity: &str, message: &str) {
-        match &mut self.held {
-            Some(held) => held.push((self.level, severity.to_string(), message.to_string())),
-            None => K::log_at(self.level, self.to, severity, message),
-        }
+        self.told(severity, message)
     }
 
     fn uri(&self) -> Cow<'_, str> {
