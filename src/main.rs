@@ -347,12 +347,33 @@ fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool
     if ignored { log(&config.crit_logs, "crit", CHANGEBIN_IGNORED) }
 }
 
+#[derive(Clone, Copy)]
+enum Role {
+    Worker(usize),
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self { Role::Worker(_) => "worker process" }
+    }
+}
+
+type Child = (pid_t, Role);
+
+fn roles(config: &conf::Config) -> impl Iterator<Item = Role> + use<> {
+    (0..config.workers).map(Role::Worker)
+}
+
+fn has_worker(started: &[Child]) -> bool {
+    started.iter().any(|&(_, role)| match role { Role::Worker(_) => true })
+}
+
 #[derive(Default)]
 struct Upgrade {
     pid: PathBuf,
     new_binary: pid_t,
     noaccepting: bool,
-    lost: Vec<usize>,
+    lost: Vec<Role>,
 }
 
 #[derive(Default)]
@@ -437,7 +458,7 @@ fn run(a: &Args) -> Result<(), String> {
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
-    let mut workers = spawn_first(&config, &mut listeners, &set)?;
+    let mut children = spawn_first(&config, &mut listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade { pid: config.pid.clone(), ..Upgrade::default() };
     let mut managing = manager_start(&config);
@@ -454,13 +475,13 @@ fn run(a: &Args) -> Result<(), String> {
         received(&config, got, daemonized, ignored);
         if sig == SIGCHLD {
             let noaccepting = up.noaccepting;
-            reap(&config, &mut listeners, &set, &mut workers, &mut old, &mut up);
+            reap(&config, &mut listeners, &set, &mut children, &mut old, &mut up);
             if noaccepting && !up.noaccepting { (managing, loading) = (manager_start(&config), loader_start(&config)) }
             continue
         }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
-            workers.iter().map(|(w, _)| w).chain(&old).for_each(|&w| unsafe { libc::kill(w, SIGUSR1); });
+            children.iter().chain(&old).for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGUSR1); });
             continue
         }
         if sig == SIGUSR2 {
@@ -478,16 +499,16 @@ fn run(a: &Args) -> Result<(), String> {
                 up.noaccepting = true;
                 up.lost.clear();
                 (managing, loading) = (None, None);
-                workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
-                old.extend(workers.drain(..).map(|(w, _)| w));
+                children.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
+                old.append(&mut children);
             }
             continue
         }
         if sig != SIGHUP { break sig }
         if up.new_binary > 0 {
             let started = spawn(&config, &mut listeners, &set, &mut Replaced::default());
-            if started.is_empty() { continue }
-            workers.extend(started);
+            if !has_worker(&started) { continue }
+            children.extend(started);
             up.noaccepting = false;
             (managing, loading) = (manager_start(&config), loader_start(&config));
             continue
@@ -516,7 +537,7 @@ fn run(a: &Args) -> Result<(), String> {
         before.config = Some(std::mem::replace(&mut config, new));
         before.listeners = std::mem::replace(&mut listeners, open);
         let started = spawn(&config, &mut listeners, &set, &mut before);
-        if started.is_empty() {
+        if !has_worker(&started) {
             if let Some(kept) = before.config.take() {
                 go_back(&listeners, &mut before);
                 (config, listeners) = (kept, before.listeners);
@@ -529,15 +550,16 @@ fn run(a: &Args) -> Result<(), String> {
         drop(before);
         shm::taken();
         up.lost.clear();
-        let replaced = std::mem::replace(&mut workers, started);
+        let replaced = std::mem::replace(&mut children, started);
         (managing, loading) = (manager_start(&config), loader_start(&config));
         std::thread::sleep(Duration::from_millis(100));
-        replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
-        old.extend(replaced.into_iter().map(|(w, _)| w));
+        replaced.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, SIGQUIT); });
+        old.extend(replaced);
     };
     let addrs = http::addresses(&listeners);
     if sig == SIGQUIT { listeners.clear() }
-    stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig, daemonized);
+    children.append(&mut old);
+    stop(&config, &children, sig, daemonized);
     if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {
         let _ = std::fs::remove_file(upgrade::oldbin(&up.pid));
@@ -617,26 +639,26 @@ fn daemon() -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_first(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
+fn spawn_first(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t) -> Result<Vec<Child>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
-    for n in 0..config.workers {
-        let w = start(config, listeners, set, n, &mut Replaced::default()).inspect_err(|_| stop(config, &started, SIGTERM, false)).map_err(|e| format!("fork() failed ({e})"))?;
-        started.push(w);
+    for role in roles(config) {
+        let pid = start(config, listeners, set, role, &mut Replaced::default()).inspect_err(|_| stop(config, &started, SIGTERM, false)).map_err(|e| format!("fork() failed ({e})"))?;
+        started.push((pid, role));
     }
-    Ok(started.into_iter().zip(0..).collect())
+    Ok(started)
 }
 
-fn spawn(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, before: &mut Replaced) -> Vec<(pid_t, usize)> {
+fn spawn(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, before: &mut Replaced) -> Vec<Child> {
     log(&config.notice_logs, "notice", "start worker processes");
-    (0..config.workers).filter_map(|n| start(config, listeners, set, n, before).inspect_err(|e| alert(config, &not_forked(e))).ok().map(|w| (w, n))).collect()
+    roles(config).filter_map(|role| start(config, listeners, set, role, before).inspect_err(|e| alert(config, &not_forked(role, e))).ok().map(|pid| (pid, role))).collect()
 }
 
-fn not_forked(e: &std::io::Error) -> String {
-    format!("fork() failed while spawning \"worker process\" {}", http::os_error(e))
+fn not_forked(role: Role, e: &std::io::Error) -> String {
+    format!("fork() failed while spawning \"{}\" {}", role.name(), http::os_error(e))
 }
 
-fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize, before: &mut Replaced) -> std::io::Result<pid_t> {
+fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, role: Role, before: &mut Replaced) -> std::io::Result<pid_t> {
     let mut gate = [-1; 2];
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     let child = unsafe { libc::fork() };
@@ -645,10 +667,10 @@ fn start(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &
         if before.config.is_some() { shm::taken() }
         drop(std::mem::take(before))
     }
-    let w = forked(child, config, listeners, set, n);
-    if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
+    let pid = forked(child, config, listeners, set, role);
+    if let Ok(pid) = &pid { log(&config.notice_logs, "notice", &format!("start {} {pid}", role.name())) }
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
-    w
+    pid
 }
 
 fn wait_for_master([read, write]: [i32; 2]) {
@@ -661,33 +683,34 @@ fn wait_for_master([read, write]: [i32; 2]) {
     }
 }
 
-fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
+fn reap(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, children: &mut Vec<Child>, old: &mut Vec<Child>, up: &mut Upgrade) {
     let mut status = 0;
     while let pid @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
         if pid == up.new_binary {
             exited(config, "new binary process", pid, status);
-            back_from_new_binary(config, listeners, set, workers, up);
+            back_from_new_binary(config, listeners, set, children, up);
             continue
         }
-        exited(config, "worker process", pid, status);
-        old.retain(|&w| w != pid);
-        let Some(slot) = workers.iter().position(|&(w, _)| w == pid) else { continue };
+        let name = children.iter().chain(&*old).find(|c| c.0 == pid).map_or("worker process", |c| c.1.name());
+        exited(config, name, pid, status);
+        old.retain(|c| c.0 != pid);
+        let Some(slot) = children.iter().position(|c| c.0 == pid) else { continue };
         if libc::WEXITSTATUS(status) == 2 {
-            alert(config, &twinx_engine::conf::fatal_exit("worker process", pid));
-            workers.remove(slot);
+            alert(config, &twinx_engine::conf::fatal_exit(name, pid));
+            children.remove(slot);
             continue
         }
-        up.lost.push(workers.remove(slot).1);
+        up.lost.push(children.remove(slot).1);
     }
-    for n in std::mem::take(&mut up.lost) {
-        match start(config, listeners, set, n, &mut Replaced::default()) {
-            Ok(w) => workers.push((w, n)),
-            Err(e) => { alert(config, &not_forked(&e)); alert(config, "could not respawn worker process"); up.lost.push(n) }
+    for role in std::mem::take(&mut up.lost) {
+        match start(config, listeners, set, role, &mut Replaced::default()) {
+            Ok(pid) => children.push((pid, role)),
+            Err(e) => { alert(config, &not_forked(role, &e)); alert(config, &format!("could not respawn {}", role.name())); up.lost.push(role) }
         }
     }
 }
 
-fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
+fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, children: &mut Vec<Child>, up: &mut Upgrade) {
     let old = upgrade::oldbin(&up.pid);
     if let Err(e) = std::fs::rename(&old, &up.pid) {
         let binary = std::env::args().next().unwrap_or_default();
@@ -696,29 +719,29 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &mut Vec<http::Li
     up.new_binary = 0;
     if let Err(e) = bpf::restore(&h3::sockets()) { alert(config, &e) }
     if std::mem::take(&mut up.noaccepting) {
-        workers.extend(spawn(config, listeners, set, &mut Replaced::default()));
+        children.extend(spawn(config, listeners, set, &mut Replaced::default()));
     }
 }
 
-fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int, daemonized: bool) {
-    let send = |left: &[pid_t], sig| left.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
+fn stop(config: &conf::Config, children: &[Child], sig: c_int, daemonized: bool) {
+    let send = |left: &[Child], sig| left.iter().for_each(|&(pid, _)| unsafe { libc::kill(pid, sig); });
     let mut terminating = sig != SIGQUIT;
     let mut delay = Duration::from_millis(50);
     let mut sigio = if terminating { config.workers + 2 } else { 0 };
-    send(workers, if terminating { SIGTERM } else { SIGQUIT });
+    send(children, if terminating { SIGTERM } else { SIGQUIT });
     let mut waiting = signal_set();
     unsafe { libc::sigaddset(&mut waiting, SIGCHLD) };
-    let mut left = workers.to_vec();
+    let mut left = children.to_vec();
     while !left.is_empty() {
         let got = wait_signal_until(&waiting, terminating.then(|| Instant::now() + delay));
         let alarm = got.is_none();
         let got = got.unwrap_or((libc::SIGALRM, 0));
         received(config, got, daemonized, false);
         match got.0 {
-            SIGCHLD => left.retain(|&w| {
+            SIGCHLD => left.retain(|&(pid, role)| {
                 let mut status = 0;
-                let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
-                if done == w { exited(config, "worker process", w, status) }
+                let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if done == pid { exited(config, role.name(), pid, status) }
                 done == 0
             }),
             SIGTERM | SIGINT => terminating = true,
@@ -749,8 +772,10 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 }
 
 #[inline(never)]
-fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, n: usize) -> std::io::Result<pid_t> {
-    if child == 0 { worker(config, std::mem::take(listeners), set, n) }
+fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &mut Vec<http::Listener>, set: &sigset_t, role: Role) -> std::io::Result<pid_t> {
+    if child == 0 {
+        match role { Role::Worker(n) => worker(config, std::mem::take(listeners), set, n) }
+    }
     (child > 0).then_some(child).ok_or_else(std::io::Error::last_os_error)
 }
 
