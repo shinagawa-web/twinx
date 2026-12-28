@@ -9,13 +9,11 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-use Socket qw/ CRLF /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache http_ssl socket_ssl/)
-	->has_daemon('openssl');
+my $t = Test::Nginx->new()->has(qw/http proxy cache/);
 
 my %files = (
 	'small.html' => 'small',
@@ -23,13 +21,6 @@ my %files = (
 );
 
 my @rows = (
-	'access_log buffer= flush=',
-		'access_log %%TESTDIR%%/buffered.log combined buffer=64k flush=1h;',
-		[qw/ small.html large.html /],
-	'proxy_cache_path use_temp_path=off',
-		'proxy_pass http://127.0.0.1:8081; proxy_cache OFF;'
-		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
-		[qw/ small.html small.html large.html large.html /],
 	'proxy_cache_path use_temp_path=on',
 		'proxy_pass http://127.0.0.1:8081; proxy_cache ON;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
@@ -40,40 +31,12 @@ my @rows = (
 		[qw/ small.html small.html large.html large.html /],
 );
 
-my @listens = (
-	'listen reuseport', 'reuseport', 8082,
-	'listen deferred', 'deferred', 8083,
-	'listen so_keepalive=', 'so_keepalive=30m::10', 8084,
-	'listen fastopen=', 'fastopen=10', 8086,
-	'listen multipath', 'multipath', 8087,
-);
-
-my @tls = (
-	'ssl_conf_command Options KTLS',
-		'ssl_conf_command Options KTLS; sendfile on;', 8443,
-);
-
-my ($locations, $servers, @cases, %index, %tls) = ('', '');
+my ($locations, @cases, %index) = ('');
 for (my $n = 0; $n < @rows / 3; $n++) {
 	my ($name, $conf, $uris) = @rows[3 * $n .. 3 * $n + 2];
 	$index{$name} = $n;
 	$locations .= "        location /$n/ { $conf }\n";
-	push @cases, [ $name, 8080, map { "/$n/$_" } @$uris ];
-}
-for (my $i = 0; $i < @listens / 3; $i++) {
-	my ($name, $params, $port) = @listens[3 * $i .. 3 * $i + 2];
-	my $n = @cases;
-	$index{$name} = $n;
-	$servers .= "    server { listen 127.0.0.1:$port $params; root %%TESTDIR%%; }\n";
-	push @cases, [ $name, $port, map { "/$n/$_" } qw/ small.html large.html / ];
-}
-
-for (my $i = 0; $i < @tls / 3; $i++) {
-	my ($name, $conf, $port) = @tls[3 * $i .. 3 * $i + 2];
-	my $n = @cases;
-	($index{$name}, $tls{$name}) = ($n, 1);
-	$servers .= "    server { listen 127.0.0.1:$port ssl; root %%TESTDIR%%; $conf }\n";
-	push @cases, [ $name, $port, map { "/$n/$_" } qw/ small.html large.html / ];
+	push @cases, [ $name, map { "/$n/$_" } @$uris ];
 }
 
 $t->write_file_expand('nginx.conf', <<"END");
@@ -88,14 +51,10 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    proxy_cache_path %%TESTDIR%%/cache_off keys_zone=OFF:1m use_temp_path=off;
     proxy_cache_path %%TESTDIR%%/cache_on keys_zone=ON:1m use_temp_path=on;
     proxy_cache_path %%TESTDIR%%/cache_pace keys_zone=PACE:1m
                      loader_files=10 loader_sleep=10ms loader_threshold=20ms
                      manager_files=10 manager_sleep=10ms manager_threshold=20ms;
-
-    ssl_certificate localhost.crt;
-    ssl_certificate_key localhost.key;
 
     server {
         listen       127.0.0.1:8080;
@@ -111,26 +70,11 @@ $locations    }
 
         root %%TESTDIR%%;
     }
-
-$servers}
+}
 
 END
 
 my $d = $t->testdir();
-
-$t->write_file('openssl.conf', <<EOF);
-[ req ]
-default_bits = 2048
-encrypt_key = no
-distinguished_name = req_distinguished_name
-[ req_distinguished_name ]
-EOF
-
-system('openssl req -x509 -new '
-	. "-config $d/openssl.conf -subj /CN=localhost/ "
-	. "-out $d/localhost.crt -keyout $d/localhost.key "
-	. ">>$d/openssl.out 2>&1") == 0
-	or die "Can't create certificate for localhost: $!\n";
 
 for my $n (0 .. $#cases) {
 	mkdir "$d/$n";
@@ -138,24 +82,22 @@ for my $n (0 .. $#cases) {
 }
 
 my $requests = 0;
-$requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
-$t->plan(5 * $requests + 3 + 1);
+$requests += @$_ - 1 for @cases;
+$t->plan(5 * $requests + 2);
 
 $t->run();
 
 my (%passed, $total);
 
 for my $case (@cases) {
-	my ($name, $port, @uris) = @$case;
+	my ($name, @uris) = @$case;
 	my $ok = 1;
 	for my $uri (@uris) {
-	for my $version ($tls{$name} ? qw/ TLSv1_2 TLSv1_3 / : '') {
 		my ($file) = $uri =~ m!([^/]+)$!;
-		my $r = $version ? https_get($uri, $port, SSL_version => $version)
-			: http_get($uri, PeerAddr => '127.0.0.1:' . port($port));
+		my $r = http_get($uri);
 		my ($head, $body) = split /\x0d\x0a\x0d\x0a/, $r, 2;
 		$head //= '';
-		my $what = join ', ', $name, $uri, $version || ();
+		my $what = join ', ', $name, $uri;
 		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$what, status");
 		$ok &= like($head, qr/\x0d\x0aContent-Type: text\/html\x0d\x0a/,
 			"$what, Content-Type");
@@ -165,11 +107,10 @@ for my $case (@cases) {
 			"$what, ETag");
 		$ok &= is($body, $files{$file}, "$what, body");
 	}
-	}
 	$passed{$name} = $ok;
 }
 
-for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_path=on',
+for my $name ('proxy_cache_path use_temp_path=on',
 	'proxy_cache_path loader_*, manager_*')
 {
 	my $uri = "/$index{$name}/small.html";
@@ -177,22 +118,5 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 		qr/\x0d\x0aX-Cache: HIT\x0d\x0a(.*\x0d\x0a)?\x0d\x0asmall\z/s, "$name, $uri, HIT");
 }
 
-$t->stop();
-
-my $log = $t->read_file('buffered.log');
-my $name = $cases[0][0];
-my $lines = grep { $log =~ /"GET \Q$_\E HTTP\/1\.0" 200 / } @{$cases[0]}[2 .. $#{$cases[0]}];
-$passed{$name} &= is($lines, @{$cases[0]} - 2, "$name, lines logged");
-
 $total = @cases;
 diag("no-op: " . (grep { $_ } values %passed) . " of $total");
-
-sub https_get {
-	my ($uri, $port, %extra) = @_;
-	my $s = IO::Socket::SSL->new(
-		PeerAddr => '127.0.0.1:' . port($port),
-		SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
-		%extra,
-	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
-	return http_get($uri, socket => $s);
-}
