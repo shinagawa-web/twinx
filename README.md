@@ -120,3 +120,4 @@ twinx is built by a loop: Claude Code sessions change the code, and CI compares 
 - [docs/experiment.md](docs/experiment.md): the approach, the judged files and the loop
 - [docs/loop.md](docs/loop.md): how one change reaches main
 - [docs/performance.md](docs/performance.md): twinx measured against nginx under the same load, by hand and outside CI (`perf/`)
+- [SECURITY.md](SECURITY.md): how to report a vulnerability in private, and which release gets the fix
