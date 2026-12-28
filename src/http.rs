@@ -14243,7 +14243,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(!reads_body(&Level::default(), &[]));
         assert!(reads_body(&Level { try_files: Some(Arc::new(TryFiles { files: Vec::new(), fallback: Fallback::Status(404), at: String::new(), written: String::new() })), ..Level::default() }, &[]));
         assert!(reads_body(&Level { post_action: Some("/a".into()), ..Level::default() }, &[]));
-        let returns = Level { script: vec![Op::Return(204, Template::default(), String::new())], ..Level::default() };
+        let returns = Level { script: vec![Op::Return(204, Template::default(), twinx_engine::conf::Written { value: String::new(), at: String::new() })], ..Level::default() };
         assert!(!reads_body(&returns, &[]));
         assert!(reads_body(&returns, &[Op::Break]));
     }

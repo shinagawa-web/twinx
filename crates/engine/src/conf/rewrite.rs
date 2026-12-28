@@ -32,7 +32,7 @@ impl Builder<'_> {
         let Pending { ifs, .. } = p;
         let at = |e: String| crate::units::at(d, e);
         match d.name.as_str() {
-            "return" => level.script.push(ret(&self.names, &d.args).map(|(code, text)| ReadOp::Return(code, text, d.at.clone())).map_err(at)?),
+            "return" => level.script.push(ret(&self.names, &d.args).map(|(code, text)| ReadOp::Return(code, text, Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?),
             "rewrite" => level.script.push(rewrite(&self.names, &d.args).map(|rw| ReadOp::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),
             "break" => level.script.push(ReadOp::Break),
             "set" => level.script.push(set(self, &d.args, &d.at).map_err(at)?),

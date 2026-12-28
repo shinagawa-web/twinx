@@ -118,7 +118,7 @@ use upstream::http_upstream;
 #[derive(Debug, Clone)]
 pub enum OpOf<K: kind::Kind> {
     Rewrite(Rewrite),
-    Return(u16, Template, String),
+    Return(u16, Template, Written),
     Break,
     Set(String, Template),
     If(Condition, Vec<OpOf<K>>, Arc<LevelOf<K>>, Written),

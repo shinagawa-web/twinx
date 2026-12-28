@@ -572,7 +572,7 @@ fn script(level: &ReadLevel) -> Vec<Setting> {
         let (name, value, at) = match op {
             OpOf::Rewrite(rw) => ("rewrite", rw.written.value.clone(), &rw.written.at),
             OpOf::If(_, _, _, w) => ("if", w.value.clone(), &w.at),
-            OpOf::Return(code, _, at) => ("return", code.to_string(), at),
+            OpOf::Return(code, _, w) => ("return", code.to_string(), &w.at),
             OpOf::Set(..) | OpOf::Break => return None,
         };
         Some(Setting { name, value, at: Some(at.clone()) })

@@ -30,7 +30,7 @@ fn a_plain_level_becomes_a_runtime_level() {
         auth_request_set: vec![OpOf::Set("who".into(), Template::parse("$uri").unwrap())],
         script: vec![
             OpOf::Break,
-            OpOf::If(when(), vec![OpOf::Return(204, Template::default(), "t.conf:2".into()), OpOf::If(when(), Vec::new(), Arc::clone(&shared), written("b"))], Arc::clone(&shared), written("a")),
+            OpOf::If(when(), vec![OpOf::Return(204, Template::default(), written("t.conf:2")), OpOf::If(when(), Vec::new(), Arc::clone(&shared), written("b"))], Arc::clone(&shared), written("a")),
             OpOf::If(when(), Vec::new(), own, written("c")),
         ],
         limit_except: Some((vec!["PUT".into()], Arc::clone(&shared), written("PUT"))),
@@ -50,7 +50,7 @@ fn a_plain_level_becomes_a_runtime_level() {
     assert!(matches!(&level.script[..], [Op::Break, Op::If(.., a), Op::If(.., c)] if a.value == "a" && c.value == "c"));
 
     let (body, first) = inner(&level.script[1]);
-    assert!(matches!(&body[0], Op::Return(204, _, at) if at == "t.conf:2"));
+    assert!(matches!(&body[0], Op::Return(204, _, w) if w.value == "t.conf:2" && w.at == "t.conf:1"));
     let (methods, limited, put) = level.limit_except.as_ref().unwrap();
     assert_eq!((methods.as_slice(), put.value.as_str(), first.limit_req_id), (&["PUT".to_string()][..], "PUT", Some(4)));
     assert!(Arc::ptr_eq(first, inner(&body[1]).1) && Arc::ptr_eq(first, limited));
