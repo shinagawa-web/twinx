@@ -208,6 +208,25 @@ the client's was never read. After a reload a new worker gets such packets: the
 CONNECTION_CLOSE of a client whose first packets went to the old worker. They
 then held that worker for up to 75 s at the next reload.
 
+## Change 11: what came before a reset can still be read (#2802)
+
+`src/connection/streams/recv.rs`, `Recv::reset`: the received data is no longer
+cleared when nothing of the stream was read yet and the stream is not stopped,
+so `Chunks::next` gives the contiguous data first and then `ReadError::Reset`.
+The reset still gives the connection's credit for the whole stream at once;
+`Chunks::next` therefore counts nothing it reads from a reset stream, and
+`Recv::stop` gives no credit for one (upstream gave it a second time). The
+comments at these places are changed to say so. The data is held until the
+stream is read, stopped or its reset is asked for, at most one stream window
+for each stream the peer may open.
+
+### Why
+
+nginx (`ngx_quic_recvmsg`) takes one datagram per event, so a request is read
+before the RESET_STREAM in the next datagram and is logged with 400. quinn
+handles all waiting datagrams before a task can read the stream, and upstream
+then dropped the request, so twinx had nothing to log.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -226,6 +245,7 @@ memory and cover the patches instead:
 - `frames_before_between_and_after_runs_of_padding_are_all_read` (change 9)
 - `a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts`
   (change 10)
+- `a_request_received_with_its_reset_is_read_first_and_credited_once` (change 11)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -253,6 +273,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    patch commit of #2438) and the limit for a stream (`git show` the patch
    commit of #2492) and the padding change (`git show` the patch commit of
    #2438 that changes `src/frame.rs`) and the close timer of a first packet
-   (`git show` the patch commit of #2707), each in its own commit,
+   (`git show` the patch commit of #2707) and the data before a reset
+   (`git show` the patch commit of #2802), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.
