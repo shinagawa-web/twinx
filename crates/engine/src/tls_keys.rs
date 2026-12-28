@@ -467,6 +467,7 @@ fn ed25519_public(private: &[u8]) -> Option<Vec<u8>> {
 }
 
 const SECURITY_BITS: usize = 112;
+pub const OPENSSL_3_RSA_BITS: usize = 1963;
 const WEAK_SIGNATURES: [&[u8]; 7] = [
     &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x02],
     &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x03],
@@ -485,9 +486,13 @@ fn modulus_strong(bits: usize) -> bool {
     bits >= 2048
 }
 
+fn rsa_strong(bits: usize) -> bool {
+    if since("1.25") { bits >= OPENSSL_3_RSA_BITS } else { modulus_strong(bits) }
+}
+
 fn key_strong(der: &[u8]) -> Option<bool> {
     Some(match certificate_key(der)?.0 {
-        Public::Rsa(n, _) => modulus_strong(modulus_bits(n)),
+        Public::Rsa(n, _) => rsa_strong(modulus_bits(n)),
         Public::Dsa(_, bits) => modulus_strong(bits),
         Public::Point(EC, point) => {
             let field = match point.first()? { 0x04 => (point.len() - 1) / 2, _ => point.len() - 1 };
@@ -1779,6 +1784,112 @@ uTVqgpAt/O/jPUfy/iaQEUKslkZtougwbttp+w==
         assert_eq!(weak("1.24", RSA_CERT), Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small")));
         assert_eq!(weak("1.25", P224), None);
         assert_eq!(weak("1.25", ED448_CERT), None);
+    }
+
+    const RSA_1962: &str = "-----BEGIN CERTIFICATE-----
+MIIC8TCCAeSgAwIBAgIUB0C3lBpbOG3dJOCNgJPVCmykYwAwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODAxMTUxNloXDTM2MTIy
+NTAxMTUxNlowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBFTANBgkqhkiG9w0BAQEF
+AAOCAQIAMIH+AoH2AvZDu/Sp42zRfW1crKEWTa540HSEXx/ysZdcQ4YhjS60q3S9
+T2BCvTqLnhMJ158QgEfcfrk1HA9xqxlvBEWptTn89020OYLB7tCeLxdoEFLYAKQe
+GWiBYruFMqdCulTyfHXLakWaPLANEQkTuA+Zdx3WBdSwFfQ+C6NvaExPq3YgWd+y
+E5QUnq3vJhosavFHzIuhqtu5HZn/GciVGcNNjAWFSHPrvL1O/ohnh1YTXnsYllU4
+enMFH+Q59Q5LCmIIGLM0ItvSnD7U6MxCm7w3bp+qZ5i4l1NXw8BhHF4DvlQK8qB+
+RPBHLQFId+IpC3k01F2UyeORAgMBAAGjUzBRMB0GA1UdDgQWBBQmleH2+K/ihQtv
+ziM+ovXY4OhfbDAfBgNVHSMEGDAWgBQmleH2+K/ihQtvziM+ovXY4OhfbDAPBgNV
+HRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4H3AACkvKKplqL75c+lnjECOcG5
+ejw6MJM1D/eZPtEbt10mJhf0noOm/NRoKgYwEMvG9tdlt+c4XQucEkhhUgE+xLPd
+hH28BMj6oysSOfH6G3nvFtObOljSfG78IDLFg5ztaOdNfQnztE6Jkh90u490zeVy
+mdXV7G7aRbGrdyFff7qnc0HpS3FAJtrC1p7ovDJgdzReBkNQA93rB6skD22jCLLd
+UNDkKOtcz7r+M65OZoGA4rA7x+4vSzfQEYhHqeW9h4KhJDuKW8uQW0/fBdUfU37c
++bP+JdaoK3VuDe2OC2l7kNs01Rs7LufRLEDRUuD7A2gItEgQkw==
+-----END CERTIFICATE-----
+";
+
+    const RSA_1963: &str = "-----BEGIN CERTIFICATE-----
+MIIC8TCCAeSgAwIBAgIUZQxxmqfoqNtKAG6iiGeBvnwrzSAwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODAxMTUxNloXDTM2MTIy
+NTAxMTUxNlowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBFTANBgkqhkiG9w0BAQEF
+AAOCAQIAMIH+AoH2BiIK1hKDW/qwiqjOTseqiZkQjwlzutMZ/Tgn9me401rRPFrz
+iP2nfzIOvwIuIlagsq+FhljnupXEYSi1SVY64yGch/KsBRHjlD9IEXjF0N24hx+z
+vwqhEd3+MTb1+UMaZAdZB373erjgnD/ykZXSbJKZIPe2S48KQqk9XqkUPFz4Occo
+ZuIH+cKoNvOlplYzG22SjevwzQRlHPq4usbZbIjCeN7IA4FxiU8jev3sUn/DRXx6
+2vdYSPAGxf44WMmulWLJ4cTIIeBbtU8p1OC7MONeLNif0DAzXFfptBgYg9Z1FzqS
+MfvykTHyGmymwp9YbLUWmq4RAgMBAAGjUzBRMB0GA1UdDgQWBBS23Wq3du/Cr19l
+fgVffFVA5AsVbDAfBgNVHSMEGDAWgBS23Wq3du/Cr19lfgVffFVA5AsVbDAPBgNV
+HRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4H3AAGZuPUN4dEssni6xL11Vw21
+3XNBgirKMt9Uj0DuIilOMCtoSG3FcpRa5nvJRo6sEYIpSRBbmAPkEaoIDjXj3LeP
+MLxBdP5bA0ht/JNrPD3sUQvlLCZa36jzbyyrIXKk8svto5z4dDlU3Xb7a6gVCf1S
+BRY9marwGI1BHlzC6+N0kEp7nKph54qHnxuDD0eUgd195Jj+fCPjIl1PiHbqY4hT
+MyNimkx4CWSUFh/oAAGw8lW15scyVFTcnBf0k7LlhWIW05KNJX13Ym8eww+Z1ro/
+5HZxgRtODtCjzUsJd3uKdn+ecX1IiL61YjK+SnjhZqCujcg8+g==
+-----END CERTIFICATE-----
+";
+
+    const RSA_2047: &str = "-----BEGIN CERTIFICATE-----
+MIIDCDCCAfCgAwIBAgIUOF3CndsfnrqqCOZ+pCQwoR7sQM0wDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyODAxMTUxNloXDTM2MTIy
+NTAxMTUxNlowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBITANBgkqhkiG9w0BAQEF
+AAOCAQ4AMIIBCQKCAQBTgN5MNfp6C7AOR0m1f+i44TPlIBbW9w8z5aWyYaVxIXva
+k4AHdgI0b4X3cVCXEn38LWilcikHptynSA4m9xHm2I8v9DinJOy90UN75UK0S7Fs
+spoFmDLdfUYW5Xv5hv6BPNP0fDYAiBQkVd8c1YDFwTn9hecYdGH5bYIBj19oHrx5
+h6JM8fhhMguUqNKdILe77Sf6GgcAIN/bhtM3MouPkqh7BxAaUmu1QrE2i75KWuI9
+UI9GOKL74vH3cvte1IKhqBSVMw+DGzeb2L5un+3UJi/jqf1aNqo+XCooLNq/teCu
+tijxfplfGA+QZ9+F1urD7PcrN7VUfEm/omV5uujnAgMBAAGjUzBRMB0GA1UdDgQW
+BBQr7Ohb/kFLeK0b1OoVP/k3wsqSczAfBgNVHSMEGDAWgBQr7Ohb/kFLeK0b1OoV
+P/k3wsqSczAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQAOsl4i
+uC+VtLmfs/tPeWI4zHV5IzORiHiFApBMyYLYsNS0nh208zbaIz68rtUIWSEpufO6
+BcyRSUmjoyt4XNt3hdMM+fKau/c9+AY24q2OFFdjtsjim4cCM9I8+q2NW+zKUO33
+65yFBw6u2Wjl6AMWBHW46XBe7hskkTamNMSCrl/gLBRRh6YDUN/CxDhbMwPmDcRx
+HrMYBcw7yI4/O7q1k0kROsG10XmpVqtAsxV7zTxz7OEM3o/WHk7FEtf6rZ7HZ56f
+Be+/fl8wXzJtrIlKp4vceZVWvtkrEHO6PThTsaJqAahZDM4+/7wxlRvPRRU/atCf
+Z1JW3SLDPK6dIZgC
+-----END CERTIFICATE-----
+";
+
+    const RSA_1963_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIIEhQIBADANBgkqhkiG9w0BAQEFAASCBG8wggRrAgEAAoH2BiIK1hKDW/qwiqjO
+TseqiZkQjwlzutMZ/Tgn9me401rRPFrziP2nfzIOvwIuIlagsq+FhljnupXEYSi1
+SVY64yGch/KsBRHjlD9IEXjF0N24hx+zvwqhEd3+MTb1+UMaZAdZB373erjgnD/y
+kZXSbJKZIPe2S48KQqk9XqkUPFz4OccoZuIH+cKoNvOlplYzG22SjevwzQRlHPq4
+usbZbIjCeN7IA4FxiU8jev3sUn/DRXx62vdYSPAGxf44WMmulWLJ4cTIIeBbtU8p
+1OC7MONeLNif0DAzXFfptBgYg9Z1FzqSMfvykTHyGmymwp9YbLUWmq4RAgMBAAEC
+gfYC0C7ET62tzWqZ0CEChhg2Ed5EnoNVmWv8eXvrTVy8ppX/54B6wE/Kyr105J0g
+5zfDfzvyimmRbw2ru66cu087zLkuqyQ5FyGbaQO37/xdeLciVGpxIYEM3xWwoZNn
+CV7br3spMxZ2VsPBKJwuJ9lkMELJmpcmRbDhLxxvxV4XYeGJJpEwOWR+F/XaGNDo
+yXme2g1zS2v28VV6YKSk/FwaUQJcAVZiciG/sHtTEz60MviSXJ1wk16lIEI/VeN9
+ytw9d+HKKDSfKXp1/z1RkT0PIR6CC0aZOoyVQAICPqZaA7rGmw73jSGOVyQPqIMV
+S3zCEcsPvFkCezQ/LKcjlSa2nbru9NDQheAfqQ/zqM9+TytWoPJWQm4S41la6Ptb
+4LUfkUEOEDRx4bdykiXJs7zfDNWh3Xxe4TspjRjS0Idp1iWjgBTW/B3z7zVn6S+6
+a8T0F2vOUfpe/BmLVK/1a9zp5ovCtk1X2r44QaakIv0OVF108wJ7HgzuVogU5Ci5
+NkHSfu8RpdkwkiQMXPgIJ7tq6gO3C/tGVh8IaqjqlAtbuD6Uu+cXqnO/nmqApTNg
+YrGKmZ4/yo+zlLoZTeP5w4EyMBqCoSKN2U5bBQHuTvGFtsD3/DROX9Y3ctme4WUu
+Fo/zQXHN3NJJkjEc5cbnjyHrAnsD7Yfu3Nb2vR3oktRm6nZWHis4nsnfJ5DOIkoh
+Tejam6Lp8dK4KvUeyMvDx0nil3kvsHZaTuqrVV2CphOfqQZnyzznU9oHhCZsV/lm
+F6+GlPMz4ab/RpWZjfxAx5cUKpXrWbU5MUs1pYQGl9HayLMSP+p3m7lhqvUevY8C
+ewhfD9JZTICW+6mqwooL7X2nOImtsyf/DL6MzmbsrASRdnGtaXnVHqwpUd7MyEBk
+S0p3vkzSXI4o9tPno7XRyPGUALIQ+dWiCcU165ZM/FEJQDzmQCLv+8RQMjDMJwlC
+RQcbtQywpTsjJaixZ1G282NtzYMFXYiBVaahCwJ7Dl5Ycsgvm+RhNLpXogtEkRe2
+IgKO3YQlYpMScIvQdBOcuLp3sSZ8I7C6qnicSJw7lD8jSFNpmhr75ljY6q+kdlbw
+msRcdjFybIqXZGQism+XEmomZEeG4a/sih8Hs9NwtsjbFzra5GF8Tzqf6honYIkd
+j5Y8Kb2T1o3P
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn an_rsa_key_of_1963_bits_is_strong_from_1_25() {
+        let old = Some(("SSL_CTX_use_certificate", "error:140AB18F:SSL routines:SSL_CTX_use_certificate:ee key too small"));
+        let new = Some(("SSL_CTX_use_certificate", "error:0A00018F:SSL routines::ee key too small"));
+        for (cert, before, from) in [(RSA_1962, old, new), (RSA_1963, old, None), (RSA_2047, old, None), (RSA_2048, None, None)] {
+            assert_eq!(["1.18", "1.24"].map(|minor| weak(minor, cert)), [before; 2]);
+            assert_eq!(["1.25", "1.31"].map(|minor| weak(minor, cert)), [from; 2]);
+        }
+        let chain = format!("{RSA_2048}{RSA_1963}");
+        assert_eq!(weak("1.24", &chain), Some(("SSL_CTX_set0_chain", "error:1415418D:SSL routines:ssl_cert_set0_chain:ca key too small")));
+        assert_eq!(weak("1.25", &chain), None);
+        let pair = (&*format!("data:{RSA_1963}"), &*format!("data:{RSA_1963_KEY}"));
+        assert!(loaded_at("1.24", &[pair], false).is_err());
+        assert_eq!(loaded_at("1.25", &[pair], false), Ok(()));
     }
 
     #[test]
