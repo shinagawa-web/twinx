@@ -21,6 +21,7 @@ my $t = Test::Nginx->new()->has(qw/http fastcgi memcached cache/);
 
 my $whole = qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0axxxxok$/s;
 my $short = qr/^HTTP\/1\.1 200 (?!.*ok$)/s;
+my $open = qr/^HTTP\/1\.1 200 (?=.*^Transfer-Encoding: chunked\x0d\x0a)(?!.*^0\x0d\x0a\x0d\x0a\z)/ms;
 
 my @rows = (
 	[ 'stderr during the body', '/f/stderr', $whole, 0 ],
@@ -29,7 +30,7 @@ my @rows = (
 	[ 'record in slow pieces, unbuffered', '/u/pieces', $whole, 0 ],
 	[ 'stalled body', '/f/stall', $short, 1 ],
 	[ 'stalled body, cached', '/c/stall', $short, 1 ],
-	[ 'stalled body without a length, cached', '/c/stallopen', $short, 1 ],
+	[ 'stalled body without a length, cached', '/c/stallopen', $open, 1 ],
 	[ 'stalled value', '/m/stall', $short, 1 ],
 );
 
@@ -48,7 +49,7 @@ http {
     fastcgi_cache_path %%TESTDIR%%/cache keys_zone=one:1m;
     fastcgi_cache_key $uri;
     fastcgi_cache_valid 1m;
-    fastcgi_param URI $uri;
+    fastcgi_param URI $uri$is_args$args;
     fastcgi_read_timeout 2s;
     memcached_read_timeout 2s;
 
@@ -60,7 +61,7 @@ http {
 
         location /f/ { fastcgi_pass 127.0.0.1:8081; }
         location /u/ { fastcgi_pass 127.0.0.1:8081; fastcgi_buffering off; }
-        location /c/ { fastcgi_pass 127.0.0.1:8081; fastcgi_cache one; }
+        location /c/ { fastcgi_pass 127.0.0.1:8081; fastcgi_cache one; add_header X-Cache $upstream_cache_status; }
         location /m/ { memcached_pass 127.0.0.1:8082; }
     }
 }
@@ -69,12 +70,13 @@ EOC
 
 $t->run_daemon(\&daemon, port(8081), 'fastcgi');
 $t->run_daemon(\&daemon, port(8082), 'memcached');
-$t->plan(2 * @rows)->run();
+$t->plan(2 * @rows + 2)->run();
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8081, 8082;
 
 my @sockets = map { http("GET $_->[1] HTTP/1.1\x0d\x0aHost: localhost\x0d\x0aConnection: close\x0d\x0a\x0d\x0a",
 	start => 1) } @rows;
 my @got = map { http('', socket => $_) } @sockets;
+my @again = map { http_get("$_?whole") } qw(/c/stall /c/stallopen);
 
 $t->stop();
 my $log = $t->read_file('error.log');
@@ -90,6 +92,9 @@ for my $n (0 .. $#rows) {
 		is($line, undef, "$name, log");
 	}
 }
+
+like($again[0], qr/^X-Cache: MISS\x0d\x0a.*ok$/ms, 'stalled body, second request');
+like($again[1], qr/^X-Cache: MISS\x0d\x0a.*ok$/ms, 'stalled body without a length, second request');
 
 sub daemon {
 	my ($port, $kind) = @_;
@@ -129,7 +134,7 @@ sub answer {
 	my ($c, $kind) = @_;
 
 	sysread($c, my $got, 65536) or return;
-	my ($uri) = $got =~ m!(/\w/\w+)! or return;
+	my ($uri) = $got =~ m!(/\w/\w+(?:\?whole)?)! or return;
 
 	if ($kind eq 'memcached') {
 		$c->syswrite("VALUE $uri 0 6\x0d\x0axx");
@@ -138,6 +143,11 @@ sub answer {
 	}
 
 	my $head = ($uri =~ /open/ ? '' : "Content-Length: 6\x0d\x0a") . "X-A: a\x0d\x0a\x0d\x0a";
+	if ($uri =~ /whole/) {
+		$c->syswrite(record(6, $head . 'xxxxok') . record(3, "\0" x 8));
+		return;
+	}
+
 	$c->syswrite(record(6, $head . 'xx'));
 
 	if ($uri =~ /stall/) {
