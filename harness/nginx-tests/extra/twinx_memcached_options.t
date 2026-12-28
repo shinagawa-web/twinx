@@ -11,17 +11,19 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content http_end /;
-use Socket qw/ CRLF inet_aton /;
+use Socket qw/ CRLF SOL_SOCKET SO_RCVBUF inet_aton /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http memcached rewrite/);
 
-my ($ok, $slow, $none1, $none2, $full) =
-	map { '127.0.0.1:' . port($_) } 8081 .. 8085;
+my ($ok, $slow, $none1, $none2, $full, $stop) =
+	map { '127.0.0.1:' . port($_) } 8081 .. 8086;
 
 my $long = 'a' x 1500;
+my $huge = 'set $k aaaaaaaa; ' . 'set $k $k$k$k$k$k$k$k$k$k$k; ' x 6
+	. 'set $memcached_key $k;';
 
 my @rows = (
 	[ 'defaults', '', $ok, 'k', 200, qr/peer=127\.0\.0\.1 ka=0/ ],
@@ -38,8 +40,12 @@ my @rows = (
 	[ 'defaults', '', $slow, 'k', 200, qr/peer=/ ],
 	[ 'memcached_connect_timeout', 'memcached_connect_timeout 1s;', $full,
 		'k', 504 ],
-	[ 'memcached_send_timeout', 'memcached_send_timeout 1s;', $ok, 'k', 200,
-		qr/peer=/ ],
+	[ 'memcached_send_timeout',
+		'memcached_send_timeout 1s; memcached_read_timeout 30s;',
+		$stop, 'huge', 504 ],
+	[ 'memcached_send_timeout',
+		'memcached_send_timeout 30s; memcached_read_timeout 1s;',
+		$stop, 'huge', 502 ],
 	[ 'memcached_next_upstream_tries', 'memcached_next_upstream_tries 2;',
 		"$none1 $none2 $ok", 'k', 502 ],
 	[ 'defaults', '', "$none1 $none2 $ok", 'k', 200, qr/peer=/ ],
@@ -54,14 +60,15 @@ my @rows = (
 
 my ($upstreams, $locations) = ('', '');
 for my $n (0 .. $#rows) {
-	my ($name, $conf, $pass) = @{$rows[$n]};
+	my ($name, $conf, $pass, $path) = @{$rows[$n]};
 	if ($pass =~ / /) {
 		$upstreams .= "    upstream u$n {\n"
 			. join('', map { "        server $_;\n" } split / /, $pass)
 			. "    }\n";
 		$pass = "u$n";
 	}
-	$locations .= "        location /$n/ { set \$memcached_key \$uri;"
+	my $key = $path eq 'huge' ? $huge : 'set $memcached_key $uri;';
+	$locations .= "        location /$n/ { $key"
 		. " memcached_pass $pass; $conf }\n";
 }
 
@@ -90,11 +97,13 @@ END
 $t->run_daemon(\&memcached_fake_daemon, port(8081), 0);
 $t->run_daemon(\&memcached_fake_daemon, port(8082), 2);
 $t->run_daemon(\&full_queue_daemon, port(8085), $t->testdir());
+$t->run_daemon(\&stopped_daemon, port(8086));
 
 $t->plan(scalar @rows)->run();
 
 $t->waitforsocket($ok);
 $t->waitforsocket($slow);
+$t->waitforsocket($stop);
 for (1 .. 50) {
 	last if -e $t->testdir() . '/full';
 	select undef, undef, undef, 0.1;
@@ -174,6 +183,33 @@ sub memcached_fake_daemon {
 		}
 
 		close $client;
+		exit 0;
+	}
+}
+
+sub stopped_daemon {
+	my ($port) = @_;
+
+	my $server = IO::Socket::INET->new(
+		Proto => 'tcp',
+		LocalAddr => "127.0.0.1:$port",
+		Listen => 5,
+		Reuse => 1
+	)
+		or die "Can't create listening socket: $!\n";
+
+	setsockopt($server, SOL_SOCKET, SO_RCVBUF, 4096);
+
+	local $SIG{CHLD} = 'IGNORE';
+
+	while (my $client = $server->accept()) {
+		if (fork() != 0) {
+			close $client;
+			next;
+		}
+
+		sysread($client, my $buf, 1024) or exit 0;
+		select undef, undef, undef, 2;
 		exit 0;
 	}
 }
