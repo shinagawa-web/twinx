@@ -681,7 +681,7 @@ fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<
 }
 
 fn fastcgi_lines(names: &crate::vars::Names, level: &ReadLevel, r: &crate::vars::Request) -> Vec<String> {
-    let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
+    let Some(pass) = level.skipped_inherited("fastcgi_pass").last().filter(|_| level.fastcgi_id.is_some()) else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
     let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| twinx_engine::pattern::Regex::new(s.args.first()?, false).ok());
     let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri, &Default::default()).unwrap_or_default()) {
@@ -1582,6 +1582,25 @@ mod tests {
         let conf = "location ~ \\.php(/|$) {\nfastcgi_split_path_info ^(.+\\.php)(/.*)$;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_param PATH_INFO $fastcgi_path_info;\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/a.php/b/c?q", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: /b/c"]);
         assert_eq!(fastcgi_of(conf, "http://a:8080/a.php", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: "]);
+    }
+
+    #[test]
+    fn says_the_fastcgi_lines_of_an_if_that_applies() {
+        let conf = "root /srv;\nfastcgi_param S server;\nlocation /own/ {\nfastcgi_param D $document_root$fastcgi_script_name;\nfastcgi_index i.php;\nfastcgi_pass 127.0.0.1:9000;\nif ($arg_a) { root /other; }\nif ($arg_b) { fastcgi_pass 127.0.0.1:9001; }\nif ($arg_c) { proxy_pass http://127.0.0.1:9002; }\n}\nlocation /inh/ {\nfastcgi_pass 127.0.0.1:9000;\nif ($arg_a) { }\nlocation /inh/in/ { if ($arg_a) { } }\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/own/?a=1", &[]), ["fastcgi t:9 127.0.0.1:9000", "fastcgi_param t:7 D: /other/own/i.php"]);
+        assert_eq!(fastcgi_of(conf, "http://a:8080/own/x?b=1", &[]), ["fastcgi t:11 127.0.0.1:9001", "fastcgi_param t:7 D: /srv/own/x"]);
+        assert!(fastcgi_of(conf, "http://a:8080/own/x?c=1", &[]).is_empty());
+        assert_eq!(fastcgi_of(conf, "http://a:8080/inh/x?a=1", &[]), ["fastcgi t:15 127.0.0.1:9000", "fastcgi_param t:5 S: server"]);
+        assert!(fastcgi_of(conf, "http://a:8080/inh/in/x?a=1", &[]).is_empty());
+    }
+
+    #[test]
+    fn says_the_fastcgi_lines_of_a_limit_except_that_applies() {
+        let conf = "location / {\nfastcgi_param M $request_method;\nfastcgi_pass 127.0.0.1:9000;\nif ($arg_b) { fastcgi_pass 127.0.0.1:9001; }\nlimit_except GET { allow all; }\n}\nlocation /p/ {\nfastcgi_pass 127.0.0.1:9000;\nlimit_except GET { proxy_pass http://127.0.0.1:9002; }\nlocation /p/in/ { limit_except GET { allow all; } }\n}";
+        let posted = |path: &str| explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "POST", &format!("http://a:8080{path}"), &[]).into_iter().filter(|l| l.starts_with("fastcgi")).collect::<Vec<_>>();
+        assert_eq!(posted("/x?b=1"), ["fastcgi t:6 127.0.0.1:9000", "fastcgi_param t:5 M: POST"]);
+        assert!(posted("/p/x").is_empty());
+        assert!(posted("/p/in/x").is_empty());
     }
 
     #[test]

@@ -1601,6 +1601,19 @@ mod tests {
         assert!(miss.contains(r#"{"name":"add_header","value":"X loc","file":"m","line":7}]"#), "{miss}");
     }
 
+    #[test]
+    fn a_matching_location_if_keeps_the_fastcgi_settings() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation / {\nfastcgi_param A b;\nfastcgi_pass 127.0.0.1:81;\nif ($arg_a) { }\nif ($arg_b) {\nfastcgi_pass 127.0.0.1:82;\n}\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
+        let param = r#"{"name":"fastcgi_param","value":"A b","file":"m","line":6},"#;
+        for path in ["/", "/?a=1"] {
+            let kept = ask(path);
+            assert!(kept.contains(&format!(r#"{param}{{"name":"fastcgi_pass","value":"127.0.0.1:81","file":"m","line":7}}]"#)), "{kept}");
+        }
+        let own = ask("/?b=1");
+        assert!(own.contains(&format!(r#"{param}{{"name":"fastcgi_pass","value":"127.0.0.1:82","file":"m","line":10}}]"#)), "{own}");
+    }
+
     fn read_request(json: &str) -> Result<Ask, String> {
         super::read_request(json).and_then(|r| match r { Request::Http(ask) => Ok(ask), Request::Stream(..) | Request::Mail(_) => Err("not http".into()) })
     }

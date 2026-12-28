@@ -2,6 +2,7 @@ use super::*;
 
 pub trait LevelMethods {
     fn gzip_deflate(&self) -> (u32, u8, u8);
+    #[cfg(test)]
     fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped>;
     fn skipped_inherited<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped>;
 }
@@ -11,6 +12,7 @@ impl<K: kind::Kind> LevelMethods for LevelOf<K> {
         (self.gzip_comp_level.max(1), if self.gzip_window == 0 { 15 } else { self.gzip_window }, if self.gzip_hash == 0 { 8 } else { self.gzip_hash })
     }
 
+    #[cfg(test)]
     fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
         self.skipped[self.skipped.len() - self.skipped_own..].iter().filter(move |s| s.name == name)
     }
