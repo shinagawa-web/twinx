@@ -535,7 +535,7 @@ my @cases = (
 
 TAIL = """);
 
-$t->plan(scalar grep { $_ ne ($serving ? 'refused' : 'unknown') }
+$t->plan(scalar grep { !$serving || $_ ne 'refused' }
 	@cases[map { 4 * $_ + 2 } 0 .. @cases / 4 - 1]);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
@@ -543,7 +543,7 @@ my (%passed, %total, %went);
 
 my @runs;
 while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
-	next if $verdict eq ($serving ? 'refused' : 'unknown');
+	next if $serving && $verdict eq 'refused';
 	push @runs, { name => $name, conf => $conf, verdict => $verdict,
 		text => $text,
 		arg => $verdict eq 'twinx refuses' || $serving ? '' : $text };
@@ -580,7 +580,7 @@ for my $r (@runs) {
 		next;
 	}
 	$total{$verdict}++;
-	if (is($got, $verdict, $name)) {
+	if (is($got, $verdict eq 'unknown' ? 'refused' : $verdict, $name)) {
 		$passed{$verdict}++;
 	} else {
 		note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
@@ -594,7 +594,7 @@ if ($serving) {
 		'unknown', 'refused otherwise', 'timed out');
 	diag("unknown: " . ($passed{unknown} // 0) . " of " . ($total{unknown} // 0));
 } else {
-	for my $verdict (qw/ accepted refused /) {
+	for my $verdict (qw/ accepted refused unknown /) {
 		diag("$verdict: " . ($passed{$verdict} // 0) . " of "
 			. ($total{$verdict} // 0));
 	}
@@ -786,7 +786,7 @@ def main():
         left += [(name, ctx, why) for ctx, why in l]
         refused_cases += cases(name, entries[name], samples)
     unknown_cases = [(f"{name} in HttpLocation", wrap("HttpLocation", directive(name, args, body), name, None),
-                      "unknown", "") for name, args, body in UNKNOWN]
+                      "unknown", f'unknown directive "{name}"') for name, args, body in UNKNOWN]
     all_cases = accepted_cases + refused_cases + unknown_cases
     body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}', {perl_string(t)},\n"
                    for n, c, v, t in all_cases)
