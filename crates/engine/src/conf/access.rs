@@ -88,7 +88,7 @@ impl Builder<'_> {
             "secure_link" => { self.template(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
             "secure_link_md5" => { self.template(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }
             "secure_link_secret" => secure_link[2] = Some(d),
-            "auth_basic" => level.auth_basic = Some(self.template(&d.args[0]).map_err(at)?),
+            "auth_basic" => (level.auth_basic, level.auth_basic_at) = (Some(self.template(&d.args[0]).map_err(at)?), d.at.clone()),
             "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
             "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
             "auth_request_set" => auth_sets.get_or_insert_default().push(set(self, &d.args, &d.at).map_err(at)?),
@@ -129,6 +129,7 @@ impl Builder<'_> {
 
 macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub auth_basic: Option<Template>,
+    pub auth_basic_at: String,
     pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,

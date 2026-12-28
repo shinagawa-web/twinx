@@ -417,7 +417,7 @@ fn tried<K: Kind>(level: &LevelOf<K>, env: &mut impl Env, going: &mut Going, sai
     let tf = level.try_files.as_deref()?;
     if going.explained {
         going.accessed = true;
-        said.extend(env.access().map(Step::Said));
+        said.extend(env.access().into_iter().map(Step::Said));
     }
     let mut say = |line: String| if going.explained { said.push(Step::Said(line)) };
     if crate::try_files::alias_refused(level, !going.valid) {
