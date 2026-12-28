@@ -131,6 +131,7 @@ jobs:
   build:
     needs: release-tag
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -191,6 +192,10 @@ jobs:
         with:
           name: dist-${{ matrix.arch }}
           path: dist/
+
+      - name: Refuse a binary that fails a test nginx passes
+        if: needs.release-tag.outputs.new == 'true'
+        run: python3 main/harness/release_counts.py dist "$ARCH"
 
   engine-wasm:
     needs: release-tag

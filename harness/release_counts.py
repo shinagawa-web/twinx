@@ -58,12 +58,25 @@ def count(reference, results):
     }
 
 
+def of_arch(dist, arch):
+    reference, results = (json.loads((dist / f"nginx-tests-{target}-{arch}.json").read_text())["files"]
+                          for target in ("nginx", "twinx"))
+    return count(reference, results)
+
+
+def check(dist, arch):
+    failing = of_arch(dist, arch)["failing"]
+    if failing:
+        sys.exit(f"release: {len(failing)} files fail on {arch}: {', '.join(failing)}")
+    print(f"release: every file passes on {arch}")
+
+
 def main():
     dist = Path(sys.argv[1])
+    if len(sys.argv) > 2:
+        return check(dist, sys.argv[2])
     for arch in ("x86_64", "aarch64"):
-        reference, results = (json.loads((dist / f"nginx-tests-{target}-{arch}.json").read_text())["files"]
-                              for target in ("nginx", "twinx"))
-        c = count(reference, results)
+        c = of_arch(dist, arch)
         print(f"- {arch} Linux: {c['expected'] - len(c['failing'])} of {c['expected']} files pass "
               f"({c['ran']} files ran), {c['subtests_passing']} of {c['subtests']} subtests")
         print(f"{arch} failing: {', '.join(c['failing']) or 'none'}", file=sys.stderr)
