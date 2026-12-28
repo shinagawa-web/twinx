@@ -289,8 +289,9 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
                 let first = words.remove(0);
                 let as_nginx = line_of == LineOf::LastToken || named_at_its_end(&first.0) || toks.as_slice().is_empty() && nginx_refusal(&first.0, None, words.len(), None) == Some(Refusal::Arguments);
                 let here = at(if as_nginx { line } else { first.1 });
-                let in_geo = match stack.len() { 1 => geo, n => stack[n - 2].last().is_some_and(|d| d.name == "geo") };
-                if first.0 == "include" {
+                let parent = stack.len().checked_sub(2).and_then(|n| stack[n].last()).map(|d| d.name.as_str());
+                let in_geo = parent.map_or(geo, |name| name == "geo");
+                if first.0 == "include" && !matches!(parent, Some("split_clients" | "charset_map")) {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
                     include(&words.pop().unwrap().0, depth + stack.len() - 1, in_geo, dir, &here, files, line_of, stack.last_mut().unwrap(), read, notes)?;
