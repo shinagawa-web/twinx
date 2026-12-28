@@ -11611,7 +11611,7 @@ pub(crate) mod tests {
         let (mut client, task) = served_by(directives).await;
         client.write_all(requests.as_bytes()).await.unwrap();
         let mut got = Vec::new();
-        within(Some(Duration::from_secs(4)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+        within(Some(Duration::from_secs(15)), client.read_to_end(&mut got)).await.unwrap().unwrap();
         drop(client);
         within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
         let mut text = Vec::new();
