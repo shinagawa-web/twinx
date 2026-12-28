@@ -289,7 +289,7 @@ fn host_keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
     (Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &reset)), Arc::new(derive(b"av_token_key")))
 }
 
-const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
+const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::new(3, 999_999_999);
 
 fn new_token(retry: bool) -> quinn_proto::ValidationTokenConfig {
     let mut tokens = quinn_proto::ValidationTokenConfig::default();
