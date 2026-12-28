@@ -205,7 +205,7 @@ pub const TIMEFMT: &str = "%A, %d-%b-%Y %H:%M:%S %Z";
 pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
     let now = crate::clock::seconds() as libc::time_t;
     if format == "%s" { return Some(now.to_string().into_bytes()) }
-    let format = std::ffi::CString::new(format).ok()?;
+    let format = std::ffi::CString::new(crate::vars::bytes(format)).ok()?;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let mut buf = [0u8; 2048];
     let len = unsafe {

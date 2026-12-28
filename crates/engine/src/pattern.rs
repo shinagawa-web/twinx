@@ -287,7 +287,7 @@ fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
 
 impl BytesRegex {
     pub fn as_written(p: &str) -> Result<BytesRegex, String> {
-        choose(classes(p, "$").and_then(|p| new_bytes(&p)), p, false, BytesRegex::Back)
+        choose(classes(p, "$").and_then(|p| new_bytes(&format!("(?-u){}", properties(&p, false)))), p, false, BytesRegex::Back)
     }
 
     pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
