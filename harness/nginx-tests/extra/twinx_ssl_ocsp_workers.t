@@ -125,7 +125,7 @@ system("openssl ocsp -index $d/certindex -CA $d/root.crt "
 
 $t->run_daemon(\&http_daemon, $t, port(8081));
 $t->run_daemon(\&http_daemon, $t, port(8082));
-$t->run()->plan(6);
+$t->run()->plan(7);
 
 $t->waitforsocket("127.0.0.1:" . port(8081));
 $t->waitforsocket("127.0.0.1:" . port(8082));
@@ -138,6 +138,7 @@ is(asked(8081), 1, 'shared OCSP cache, the responder asked once');
 
 my ($nc) = connections(8444);
 
+cmp_ok($nc, '>', 0, 'no OCSP cache, new connections verified');
 is(asked(8082), $nc, 'no OCSP cache, the responder asked for each');
 
 $t->reload();
