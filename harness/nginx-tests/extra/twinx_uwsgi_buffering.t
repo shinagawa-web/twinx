@@ -33,12 +33,6 @@ my @rows = (
 	[ 'uwsgi_max_temp_file_size',
 		'uwsgi_buffers 4 4k; uwsgi_max_temp_file_size 0;',
 		"b=$big", 200, 0 ],
-	[ 'uwsgi_temp_file_write_size',
-		'uwsgi_buffers 4 4k; uwsgi_temp_file_write_size 64k;',
-		"b=$big", 200, 1 ],
-	[ 'uwsgi_busy_buffers_size',
-		'uwsgi_buffers 4 4k; uwsgi_busy_buffers_size 8k;',
-		"b=$big", 200, 1 ],
 	[ 'uwsgi_limit_rate', 'uwsgi_limit_rate 40k;', 'b=100000', 200,
 		undef, 1 ],
 	[ 'uwsgi_limit_rate', '', 'b=100000', 200, undef, 0 ],
@@ -81,7 +75,7 @@ for my $r (@rows) {
 	$tests++ if defined $r->[4];
 	$tests++ if defined $r->[5];
 }
-$t->plan($tests + 2 * @early + @conf);
+$t->plan($tests + 2 * @early + @conf + 5);
 
 my @fine = map { $_->[1] } grep { $_->[2] eq 'accepted' } @conf;
 my $together = @fine ? start($t, port(8082), conf(@fine)) : '';
@@ -93,7 +87,21 @@ for my $c (@conf) {
 	is($got, $expect, $name);
 }
 
-my $locations = '';
+my %sized = (
+	small => 'uwsgi_busy_buffers_size 128k;',
+	large => 'uwsgi_busy_buffers_size 128k; uwsgi_temp_file_write_size 128k;',
+	busy => 'uwsgi_busy_buffers_size 32k; uwsgi_max_temp_file_size 0;',
+);
+
+my ($locations, $sized) = ('', '');
+for my $name (sort keys %sized) {
+	$sized .= "        location /$name/ {\n"
+		. "            uwsgi_pass 127.0.0.1:%%PORT_8081%%;\n"
+		. "            uwsgi_param QUERY_STRING \$query_string;\n"
+		. "            uwsgi_buffers 64 4k;\n"
+		. "            $sized{$name}\n"
+		. "        }\n";
+}
 for my $n (0 .. $#rows) {
 	$locations .= "        location /$n/ {\n"
 		. "            uwsgi_pass 127.0.0.1:%%PORT_8081%%;\n"
@@ -128,6 +136,12 @@ http {
         server_name  localhost;
 
 $locations    }
+
+    server {
+        listen       127.0.0.1:8083 sndbuf=256k;
+        server_name  localhost;
+
+$sized    }
 }
 
 END
@@ -206,7 +220,67 @@ for my $n (0 .. $#early) {
 		"$what: answer");
 }
 
+my ($small, $body) = writes($t, 'small');
+is(difference($body, $numbers . 'END'), 'none',
+	'uwsgi_temp_file_write_size: not set, body');
+(my $large, $body) = writes($t, 'large');
+is(difference($body, $numbers . 'END'), 'none',
+	'uwsgi_temp_file_write_size: 128k, body');
+cmp_ok($large, '<', $small / 2,
+	'uwsgi_temp_file_write_size: 128k, fewer writes');
+
+(my $busy, $body) = chunks(http("GET /busy/?b=$big HTTP/1.1\x0d\x0a"
+	. "Host: localhost\x0d\x0aConnection: close\x0d\x0a\x0d\x0a",
+	socket => client()));
+is(difference($body, $numbers . 'END'), 'none',
+	'uwsgi_busy_buffers_size: 32k, body');
+cmp_ok($busy, '>=', 100, 'uwsgi_busy_buffers_size: 32k, chunks above 16k');
+
 undef $t;
+
+sub client {
+	return IO::Socket::INET->new(
+		Proto => 'tcp',
+		PeerAddr => '127.0.0.1:' . port(8083),
+	) || die "Can't connect to nginx: $!\n";
+}
+
+sub writes {
+	my ($t, $name) = @_;
+	my $before = write_calls($t);
+	my $s = http_get("/$name/?b=$big&s=$name", start => 1,
+		socket => client());
+	$t->waitforfile($t->testdir() . "/sent_$name");
+	my $calls = write_calls($t) - $before;
+	my $r = http_end($s) // '';
+	return ($calls, $r =~ /\x0d\x0a\x0d\x0a(.*)\z/s ? $1 : '');
+}
+
+sub write_calls {
+	my ($t) = @_;
+	my $master = $t->read_file('nginx.pid') + 0;
+	open my $f, '<', "/proc/$master/task/$master/children"
+		or die "children: $!\n";
+	my $calls = 0;
+	for my $pid (split ' ', <$f> // '') {
+		open my $io, '<', "/proc/$pid/io" or die "io: $!\n";
+		$calls += join('', <$io>) =~ /^syscw: (\d+)/m ? $1 : 0;
+	}
+	return $calls;
+}
+
+sub chunks {
+	my ($r) = @_;
+	my $at = index($r, "\x0d\x0a\x0d\x0a") + 4;
+	my ($body, $count) = ('', 0);
+	while (substr($r, $at, 20) =~ /^([0-9a-f]+)\x0d\x0a/) {
+		my $size = hex $1 or last;
+		$body .= substr($r, $at + length($1) + 2, $size);
+		$at += length($1) + 4 + $size;
+		$count++ if $size > 16384 && $size <= 32768;
+	}
+	return ($count, $body);
+}
 
 sub difference {
 	my ($got, $expected) = @_;
@@ -329,6 +403,7 @@ sub uwsgi_daemon {
 
 		print $client $r;
 		close $client;
+		$t->write_file("sent_$q{s}", '') if $q{s};
 	}
 }
 
