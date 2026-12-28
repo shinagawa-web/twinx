@@ -230,9 +230,14 @@ pub fn read_up_to_error(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &P
     read_lines(text.as_ref(), file, dir, files, LineOf::LastToken, &mut Notes::default())
 }
 
+pub fn read_up_to_error_by_first_word(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
+    read_lines(text.as_ref(), file, dir, files, LineOf::FirstWordUpToError, &mut Notes::default())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum LineOf {
     FirstWord,
+    FirstWordUpToError,
     LastToken,
 }
 
@@ -293,7 +298,9 @@ fn fill(text: &[u8], limit: usize, depth: usize, geo: bool, file: &Path, dir: &P
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
                 if parameter && tok == Tok::Open { return Err(format!("block directives are not supported in -g option in {COMMAND_LINE}")); }
                 let first = words.remove(0);
-                let as_nginx = line_of == LineOf::LastToken || named_at_its_end(&first.0) || toks.as_slice().is_empty() && nginx_refusal(&first.0, None, words.len(), None) == Some(Refusal::Arguments);
+                let open_lua = line_of == LineOf::FirstWordUpToError && tok == Tok::Open && words.is_empty() && first.0.ends_with("_by_lua_block");
+                let ends_file = toks.as_slice().is_empty() && split.is_ok() && stack.len() == 1;
+                let as_nginx = line_of == LineOf::LastToken || open_lua || named_at_its_end(&first.0) || ends_file && nginx_refusal(&first.0, None, words.len(), None) == Some(Refusal::Arguments);
                 let here = at(if as_nginx { line } else { first.1 });
                 let parent = stack.len().checked_sub(2).and_then(|n| stack[n].last()).map(|d| d.name.as_str());
                 let in_geo = parent.map_or(geo, |name| name == "geo");

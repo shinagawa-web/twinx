@@ -16,7 +16,7 @@ nginx resolves a relative `root`, `alias`, `load_module`, `xslt_stylesheet`, `pi
 
 ## What it reports
 
-It stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`, or, for a key it cannot read, `twinx: cannot load certificate key "/etc/ssl/site.key": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen(/etc/ssl/site.key, r) error:10080002:BIO routines::system lib)`, which has no line, as nginx gives none. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
+It stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`, or, for a key it cannot read, `twinx: cannot load certificate key "/etc/ssl/site.key": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen(/etc/ssl/site.key, r) error:10080002:BIO routines::system lib)`, which has no line, as nginx gives none. A directive written over several lines is reported at the line of its first word, where nginx names the line of its `;` or `{`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
 
 - directives nginx has that twinx does not implement (`"image_filter" directive is not supported by twinx: it needs libgd`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`), which makes the exit status 1, as `nginx -t` refuses it
