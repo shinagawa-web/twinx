@@ -9,7 +9,7 @@ const NGINX_STATE: usize = 8192 + 16 + (1 << 17) + 131072 + (5 << 14);
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::rc::Rc<crate::vars::Shared>> }
 
 #[derive(Debug)]
-enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>), Chain(Box<Chain>) }
+enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>), Ssi(Box<crate::ssi::Leading>), Chain(Box<Chain>) }
 
 #[derive(Debug)]
 struct Chain { first: Coder, second: Coder, all: Option<bool> }
@@ -123,6 +123,10 @@ impl Coder {
         Coder::new(Coding::Sub(Box::new(streaming)), Vec::new())
     }
 
+    pub fn ssi(held: crate::ssi::Held) -> Coder {
+        Coder::new(Coding::Ssi(Box::new(crate::ssi::Leading::new(held))), Vec::new())
+    }
+
     pub fn then(self, second: Coder) -> Coder {
         Coder::new(Coding::Chain(Box::new(Chain { first: self, second, all: None })), Vec::new())
     }
@@ -167,6 +171,11 @@ impl Coder {
                 self.ready = self.out.len();
                 true
             }
+            Coding::Ssi(leading) => {
+                leading.push(data, &mut self.out);
+                self.ready = self.out.len();
+                true
+            }
             Coding::Chain(chain) => {
                 let all = chain.code(&mut self.out, data, flush, cut)?;
                 self.ready = self.out.len();
@@ -189,6 +198,7 @@ impl Coder {
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
             Coding::Recode(_) => {}
             Coding::Sub(streaming) => streaming.end(&mut self.out),
+            Coding::Ssi(leading) => leading.end(&mut self.out),
             Coding::Chain(chain) => chain.end(&mut self.out)?,
         }
         self.ready = self.out.len();

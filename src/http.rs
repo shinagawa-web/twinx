@@ -2322,10 +2322,14 @@ fn buffering<'a>(level: &'a Level, resp: &Response) -> Buffering<'a> {
 }
 
 fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
-    let (buffers, max, ..) = buffering(level, resp);
+    let (buffers, ..) = buffering(level, resp);
     let wait = match (resp.fastcgi, level.scgi) { (true, _) => level.fastcgi_read_timeout, (_, true) => level.scgi_timeouts[1], _ if level.uwsgi => level.uwsgi_timeouts[1], _ => level.proxy_read_timeout };
     let memory = buffers.0 * buffers.1;
-    (level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && !resp.from_cache && resp.cut.is_none() && max == 0 && resp.bytes().len() > memory).then_some((wait, memory))
+    (may_hold_up(level, resp) && resp.cut.is_none() && resp.bytes().len() > memory).then_some((wait, memory))
+}
+
+fn may_hold_up(level: &Level, resp: &Response) -> bool {
+    level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && !resp.from_cache && buffering(level, resp).1 == 0
 }
 
 fn note(resp: &mut Response, rest: &mut Rest, read: usize) {
@@ -3090,12 +3094,13 @@ fn ssis(level: &Level, resp: &Response) -> bool {
     level.ssi && !bodiless(resp) && typed(&level.ssi_types, resp)
 }
 
-async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, flow: &Passings<'a>) {
+async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Response, held: Option<&crate::ssi::Held>, flow: &Passings<'a>) {
     let kept = |name: &str| !["content-length", "accept-ranges"].iter().chain(if level.ssi_last_modified { &[][..] } else { &["last-modified", "etag"][..] }).any(|n| name.eq_ignore_ascii_case(n));
     resp.headers.retain(|h| kept(&h.0));
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
+    if let Some(held) = held { return code_with(resp, Coder::ssi(held.clone())) }
     let url = resp.rest.as_ref().map(|rest| rest.url());
     finish(resp, (level, r)).await;
     load(r, level, resp);
@@ -3106,13 +3111,16 @@ async fn ssi<'a>(server: &'a Server, level: &Level, r: &Request, resp: &mut Resp
         resp.cut = Some(Box::new(Cut { length: None, malformed: false, failed: None }));
     }
     let body = resp.bytes().to_vec();
-    match ssi_answered(server, (level, r), resp, body, &RefCell::default(), flow).await {
-        Ok(body) => (resp.body, resp.cached) = (body, None),
-        Err(why) => {
-            if let Some(why) = why { log_at(level, r, "error", &format!("{why} while sending to client"), ""); }
-            *resp = special(444);
-        }
+    match ssi_page(server, (level, r), resp, body, flow).await {
+        Some(body) => (resp.body, resp.cached) = (body, None),
+        None => *resp = special(444),
     }
+}
+
+async fn ssi_page<'a>(server: &'a Server, (level, r): (&Level, &Request), resp: &mut Response, body: Vec<u8>, flow: &Passings<'a>) -> Option<Vec<u8>> {
+    let got = ssi_answered(server, (level, r), resp, body, &RefCell::default(), flow).await;
+    if let Err(Some(why)) = &got { log_at(level, r, "error", &format!("{why} while sending to client"), ""); }
+    got.ok()
 }
 
 type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, Failure>> + 'a>>;
@@ -4709,7 +4717,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         h.1 = format!("{scheme}://{host}{port}{}", h.1).into();
     }
     let (adding, subbing, including) = (adds(level, &resp) && !resp.aborted, subs(level, &resp), ssis(level, &resp));
-    let encoded = subbing && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    let encoded = (subbing || including) && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t)).filter(|to| charset_from(level, r, t, to).is_some())).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let piecewise = [200, 206].contains(&resp.status) && !adding && !subbing && !including && !(level.gunzip && gzipped(&resp));
@@ -4720,7 +4728,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
     let streamed_sub = subbing && !including && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp);
     let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
-    if (adding && !streamed_add || subbing && !streamed_sub || including) && r.method != "HEAD" {
+    let streamed_ssi = including && !adding && !subbing && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp) && !may_hold_up(level, &resp);
+    if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -4744,12 +4753,13 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     };
     let copy = |resp: &Response| Response { status: resp.status, ctype: resp.ctype.clone(), headers: resp.headers.clone(), upstream: resp.upstream.clone(), upstream_addr: resp.upstream_addr.clone(), upstream_status: resp.upstream_status.clone(), upstream_time: resp.upstream_time.clone(), upstream_bytes: resp.upstream_bytes.clone(), proxy_host: resp.proxy_host.clone(), ..Response::default() };
     header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
-    let flow = (adding || including).then(Box::<(Passings, std::cell::OnceCell<Box<crate::vars::Shared>>)>::default);
+    let mut flow = (adding || including).then(Box::<(Passings, std::cell::OnceCell<Box<crate::vars::Shared>>, Option<crate::ssi::Held>)>::default);
     let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, &flow.0)).await.map(Box::new), _ => None };
-    if let Some((flow, kept)) = flow.as_deref().filter(|_| including) {
+    if let Some(flow) = flow.as_mut().filter(|_| streamed_ssi) { flow.2 = Some(Default::default()); }
+    if let Some((flow, kept, held)) = flow.as_deref().filter(|_| including) {
         if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
         if !level.add_trailer.is_empty() { kept.get_or_init(Box::default).copy_vars(&r.shared); }
-        Box::pin(ssi(server, level, r, &mut resp, flow)).await;
+        Box::pin(ssi(server, level, r, &mut resp, held.as_ref(), flow)).await;
     }
     if resp.status == 304 && resp.told.is_none() { resp.told = resp.rest.as_ref().map(|rest| rest.length); }
     if !streams { finish(&mut resp, (level, r)).await; }
@@ -4803,6 +4813,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let silent = [408, 444, 499].contains(&status);
     let mut cut = (resp.cut.is_some() || resp.aborted) && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
     let silent = silent || cut && resp.cut.as_ref().is_some_and(|c| c.malformed);
+    if let Some(flow) = flow.as_mut().filter(|_| silent) { flow.2 = None; }
     let whole = || resp.cut.as_ref().filter(|_| cut).map_or(Some(resp.len()), |c| c.length);
     let length = resp.told.unwrap_or_else(|| resp.rest.as_ref().map_or_else(whole, |rest| rest.length)).filter(|_| !resp.unknown_length);
     let unknown = length.is_none() && r.method != "HEAD" && ![204, 304].contains(&status);
@@ -4899,7 +4910,8 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         in_chunk(chunked, lead, &mut size, &mut tail);
         out.extend([&size[..], &before[..], &tail].concat());
     }
-    let ended = |resp: &Response, to: &mut Vec<u8>| if before.is_some() { Vec::new() } else { ending(resp, to) };
+    let later = before.is_some() || flow.as_ref().is_some_and(|flow| flow.2.is_some());
+    let ended = |resp: &Response, to: &mut Vec<u8>| if later { Vec::new() } else { ending(resp, to) };
     let mut after_pace = pace.clone();
     if let Some(rest) = resp.rest.take() {
         (written, (bytes, data), trailers) = if !chunked && rest.all_here() {
@@ -4935,15 +4947,15 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             }
         }
     }
-    if before.is_some() {
+    if later {
         data += lead.min(body);
-        if written && !cut {
-            let after = match &flow { Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
+        if written && (!cut || before.is_none() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
+            let after = match &flow { Some(flow) if let Some(held) = &flow.2 => Box::pin(ssi_page(server, (level, r), &mut resp, held.take(), &flow.0)).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
             if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(&flow.0, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
                 in_chunk(chunked, after.len(), &mut size, &mut tail);
-                if chunked { trailers = ending(&resp, &mut tail); }
+                if chunked && !cut { trailers = ending(&resp, &mut tail); }
                 after_pace.sent = bytes;
                 if size.len() + after.len() + tail.len() > 0 { written = send_watched(stream, &[&size, &after, &tail], &mut after_pace, send_timeout(level)).await; }
                 let sent = after_pace.sent - bytes;
