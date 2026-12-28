@@ -128,6 +128,13 @@ sub duration {
 	return $atom;
 }
 
+sub trak {
+	my ($tkhd, $mdhd, $hdlr, $header, $stbl) = @_;
+	return atom('trak', $tkhd
+		. atom('mdia', $mdhd . $hdlr
+			. atom('minf', $header . $dinf . $stbl)));
+}
+
 sub co64_moov {
 	my ($headers, $from, $to, $stsc, @offsets) = @_;
 	my ($mvhd, $tkhd, $mdhd) = map { duration($_, $from, $to) } @$headers;
@@ -138,10 +145,7 @@ sub co64_moov {
 		. full('stsc', pack('N*', @$stsc / 3, @$stsc))
 		. full('stsz', pack('NN', 0, $count) . pack('N', 100) x $count)
 		. full('co64', pack('NQ>*', scalar @offsets, @offsets)));
-	return atom('moov', $mvhd
-		. atom('trak', $tkhd
-			. atom('mdia', $mdhd . $hdlr
-				. atom('minf', $vmhd . $dinf . $stbl))));
+	return atom('moov', $mvhd . trak($tkhd, $mdhd, $hdlr, $vmhd, $stbl));
 }
 
 sub co64_cut {
@@ -166,6 +170,66 @@ sub write_co64 {
 }
 
 my $headers32 = [$mvhd, $tkhd, $mdhd];
+my $sound_tkhd = full('tkhd', pack('NNNNN', 0, 0, 2, 0, 10000) . "\0" x 12
+	. pack('nn', 0x100, 0) . "\0" x 44, 3);
+my $sound_hdlr = full('hdlr', "\0" x 4 . 'soun' . "\0" x 12 . "S\0");
+my $smhd = full('smhd', "\0" x 4);
+my $av_media = join '', map {
+	my $chunk = $_;
+	join('', map { chr(65 + $chunk * 2 + $_) x 100 } 0 .. 1)
+		. join('', map { chr(97 + $chunk * 4 + $_) x 30 } 0 .. 3)
+} 0 .. 4;
+
+sub picture_at {
+	my ($sample) = @_;
+	return int($sample / 2) * 320 + $sample % 2 * 100;
+}
+
+sub sound_at {
+	my ($sample) = @_;
+	return int($sample / 4) * 320 + 200 + $sample % 4 * 30;
+}
+
+sub av_stbl {
+	my ($format, $count, $delta, $size, $stsc, @offsets) = @_;
+	return atom('stbl',
+		full('stsd', pack('N', 1) . atom($format, "\0" x 8))
+		. full('stts', pack('NNN', 1, $count, $delta))
+		. full('stsc', pack('N*', @$stsc / 3, @$stsc))
+		. full('stsz', pack('NN', 0, $count) . pack('N', $size) x $count)
+		. full('stco', pack('N*', scalar @offsets, @offsets)));
+}
+
+sub av_moov {
+	my ($base, $from, $to, $stsc, @starts) = @_;
+	my $count = $to - $from;
+	my @sound_stsc = map { $_ % 3 == 1 ? $$stsc[$_] * 2 : $$stsc[$_] }
+		0 .. $#$stsc;
+	my $sound_mdhd = full('mdhd', pack('NNNNnn', 0, 0, 8000, $count * 8000,
+		0x55c4, 0));
+	return atom('moov', duration($mvhd, $from, $to)
+		. trak(duration($tkhd, $from, $to), duration($mdhd, $from, $to),
+			$hdlr, $vmhd, av_stbl('mp4v', $count, 1000, 100, $stsc,
+				map { $base + picture_at($_) } @starts))
+		. trak(duration($sound_tkhd, $from, $to), $sound_mdhd,
+			$sound_hdlr, $smhd, av_stbl('mp4a', $count * 2, 4000, 30,
+				\@sound_stsc,
+				map { $base + sound_at($_ * 2) } @starts)));
+}
+
+sub av_cut {
+	my ($from, $to, $stsc, @starts) = @_;
+	my $first = picture_at($from);
+	my $last = sound_at($to * 2 - 1) + 30;
+	my $head = length($ftyp) + 8
+		+ length(av_moov(0, $from, $to, $stsc, @starts));
+	return $ftyp . av_moov($head - $first, $from, $to, $stsc, @starts)
+		. atom('mdat', substr($av_media, $first, $last - $first));
+}
+
+$t->write_file('av.mp4', $ftyp . atom('mdat', $av_media)
+	. av_moov(length($ftyp) + 8, 0, 10, [1, 2, 1], 0, 2, 4, 6, 8));
+
 my %co64 = (
 	'co64.mp4' => [1024, $headers32],
 	'co64_4g.mp4' => [2 ** 32, $headers32],
@@ -181,7 +245,7 @@ my @cuts = (
 	['?start=3&end=7', 3, 7, [1, 1, 1, 2, 2, 1, 3, 1, 1], 3, 4, 6],
 );
 
-$t->plan(@browser * 2 + @autoindex * 2 + keys(%co64) * @cuts * 2)->run();
+$t->plan(@browser * 2 + @autoindex * 2 + (keys(%co64) + 1) * @cuts * 2)->run();
 
 for my $n (0 .. $#browser) {
 	my ($name, $conf, $ua, $body) = @{$browser[$n]};
@@ -210,4 +274,12 @@ for my $name (sort keys %co64) {
 			unpack('H*', co64_cut($co64{$name}[1], @cut)),
 			"$name$q atoms, offsets and media");
 	}
+}
+
+for (@cuts) {
+	my ($q, @cut) = @$_;
+	my $r = http_get("/mp4/av.mp4$q");
+	like($r, qr/^HTTP\/1\.1 200 /, "picture and sound, av.mp4$q cut");
+	is(unpack('H*', http_content($r)), unpack('H*', av_cut(@cut)),
+		"picture and sound, av.mp4$q atoms, offsets and media");
 }
