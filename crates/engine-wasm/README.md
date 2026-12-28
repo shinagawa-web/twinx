@@ -75,7 +75,7 @@ const timed = check(files, "nginx.conf", undefined, true, { mtimes: { "r.conf": 
 
 `error` and the entries of the lists have `message`, `file` and `line`. `file` and `line` are `null` when the message has no place.
 
-The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
+The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. TLS files, such as certificates and keys, are checked when they are in `files`: a broken certificate, or a key of another certificate, is an error, as for `nginx -t`. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
 
 Some things can be missing only because the file that has them was not given. They are an error in a main file, and a note when `wrapped` is `true` or an `include` that was not read could hold them:
 
