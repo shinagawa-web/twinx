@@ -1227,7 +1227,7 @@ impl Connection {
     }
 }
 
-pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, addrs: Addrs, _busy: Option<Busy>) {
+pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mut addrs: Addrs, _busy: Option<Busy>) {
     let level = &crate::http::server_when_read(&config, addrs.0, addrs.3.as_deref(), None).level;
     let first_timeout = crate::http::default_server(&config, addrs.0).level.client_header_timeout;
     let (limits, keepalive) = (level.large_header_buffers, (level.keepalive_requests, level.keepalive_timeout, level.keepalive_time));
@@ -1292,6 +1292,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
         if reads && failed.is_none() && !c.paused && (1..WAITING).contains(&c.out.len()) && let Some(n) = at_once(lend(&mut stream, &mut buf, usize::MAX)).await {
             match n { Ok(n) if n > 0 => c.received += n as u64, _ => return }
+            crate::tls::past_early(&mut addrs.3);
             continue;
         }
         reads = false;
@@ -1306,7 +1307,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
         let unasked = c.streams.is_empty() && (partial.is_none() || refused);
         idle = unasked.then(|| idle.filter(|i| i.0 == c.requests).unwrap_or_else(|| (c.requests, Instant::now())));
         tokio::select! {
-            n = lend(&mut stream, &mut buf, usize::MAX), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => { c.received += n as u64; reads = true; } _ => return },
+            n = lend(&mut stream, &mut buf, usize::MAX), if failed.is_none() && !c.paused => match n { Ok(n) if n > 0 => { c.received += n as u64; reads = true; crate::tls::past_early(&mut addrs.3); } _ => return },
             Some(told) = rx.recv() => {
                 c.out = buffer();
                 c.hold(told);

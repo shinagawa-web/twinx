@@ -1054,7 +1054,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
         };
-        let (mut came, mut ends) = (false, Ends::default());
+        let (mut came, mut read_on, mut ends) = (false, false, Ends::default());
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room, gone) = loop {
@@ -1124,12 +1124,14 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                 if requests > 1 { log_kept(between.as_ref().map_or(&[], |b| &b.logs), left, peer, listen) } else { log_waiting(&server_when_read(config, listen, ssl.as_deref(), None).level.error_log, left, peer, listen) }
                 return;
             }
+            read_on = true;
             if first { started = crate::clock::Stamp::now(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
         drop(known);
+        if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between };
         let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase };
         lend_timer(&mut timer);
@@ -1257,7 +1259,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                 Ok(None) if matches!(dechunk(&buf, level.max_body), Ok(None)) => buf.len().saturating_add(buffer),
                 _ => 0,
             };
-            while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } }
+            while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } if !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut r.ssl); } }
         }
         let limited = framing.is_ok_and(|n| expect || matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &mut r, &stream, origin.is_none()).await;
         if expect && !limited && r.shared.limited.borrow().as_ref().is_none_or(|resp| error_page_for(&r.shared.scripted.get().map_or(level, |(at, _)| if_level(level, at)).error_page, resp.status, true).is_some_and(|p| matches!(p.status, Some(0 | 200)))) {
@@ -1344,6 +1346,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         r.shared.timedout.set(true);
                         break Err(408);
                     }
+                    if !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut r.ssl); }
                 }
             }
         };

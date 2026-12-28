@@ -1135,6 +1135,10 @@ pub struct Session {
     pub early: bool,
 }
 
+pub fn past_early(ssl: &mut Option<Arc<Session>>) {
+    if let Some(s) = ssl.as_mut().filter(|s| s.early) { Arc::make_mut(s).early = false; }
+}
+
 const ATTRIBUTES: &[(&str, &str)] = &[
     ("2.5.4.3", "CN"), ("2.5.4.4", "SN"), ("2.5.4.5", "serialNumber"), ("2.5.4.6", "C"), ("2.5.4.7", "L"), ("2.5.4.8", "ST"),
     ("2.5.4.9", "street"), ("2.5.4.10", "O"), ("2.5.4.11", "OU"), ("2.5.4.12", "title"), ("2.5.4.17", "postalCode"),
