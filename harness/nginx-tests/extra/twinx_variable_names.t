@@ -738,40 +738,38 @@ my @cases = (
 		'read to the end',
 	'$nope in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $nope; } }',
-		'stopped',
+		'unknown "nope" variable',
 	'$request_uri in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $request_uri; } }',
-		'stopped',
+		'unknown "request_uri" variable',
 	'$host in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $host; } }',
-		'stopped',
+		'unknown "host" variable',
 	'$uri in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $uri; } }',
-		'stopped',
+		'unknown "uri" variable',
 	'$arg_a in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $arg_a; } }',
-		'stopped',
+		'unknown "arg_a" variable',
 	'$http_x_a in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $http_x_a; } }',
-		'stopped',
+		'unknown "http_x_a" variable',
 	'$cookie_a in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $cookie_a; } }',
-		'stopped',
+		'unknown "cookie_a" variable',
 	'$upstream_http_x_a in stream, unknown there',
 		'events { } stream { server { listen 127.0.0.1:8090; return $upstream_http_x_a; } }',
-		'stopped',
+		'unknown "upstream_http_x_a" variable',
 );
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
-my $said;
 my %right = ('read to the end' => 0, 'stopped' => 0);
 my %total = ('read to the end' => 0, 'stopped' => 0);
 
 while (my ($name, $conf, $expected) = splice @cases, 0, 3) {
-	$total{$expected}++;
-	is(check($t, $conf), $expected, $name)
-		? $right{$expected}++
-		: $twinx && note("twinx: " . ($said // "read to the end"));
+	my $end = $expected eq 'read to the end' ? $expected : 'stopped';
+	$total{$end}++;
+	$right{$end}++ if is(check($t, $conf), $expected, $name);
 }
 
 note("$right{'read to the end'} of $total{'read to the end'} read to the end");
@@ -783,7 +781,6 @@ sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
 
-	$said = undef;
 	$t->write_file_expand('nginx.conf', "%%TEST_GLOBALS%%\ndaemon off;\n$conf\n");
 
 	my $pid = fork();
@@ -791,7 +788,7 @@ sub check {
 
 	if ($pid == 0) {
 		open STDOUT, '>', '/dev/null';
-		open STDERR, '>', $twinx ? "$d/check.err" : '/dev/null';
+		open STDERR, '>', "$d/check.err";
 		chdir $d;
 		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx;
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log',
@@ -802,12 +799,12 @@ sub check {
 	for (1 .. 1000) {
 		if (waitpid($pid, WNOHANG) == $pid) {
 			my $status = $?;
-			if ($twinx && $status != 0) {
-				($said) = split /\n/, $t->read_file('check.err');
-				$said //= 'exit status ' . ($status >> 8);
-				$said =~ s/\Q$d\E/<testdir>/g;
-			}
-			return $status == 0 ? 'read to the end' : 'stopped';
+			return 'read to the end' if $status == 0;
+			my ($said) = split /\n/, $t->read_file('check.err');
+			$said //= 'exit status ' . ($status >> 8);
+			$said =~ s/\Q$d\E/<testdir>/g;
+			$said =~ s/^(nginx: \[emerg\]|twinx:) //;
+			return $said;
 		}
 		select undef, undef, undef, 0.01;
 	}
