@@ -151,6 +151,16 @@ struct Cache {
     crowded: Option<Instant>,
 }
 
+impl Cache {
+    fn sweep(&mut self, waker: &Waker) -> Option<Option<Instant>> {
+        let now = Instant::now();
+        self.idle.retain(|i| i.fresh(now) && i.conn.register(waker));
+        let first = self.idle.back().map(|i| i.until);
+        self.waker = first.map(|_| waker.clone());
+        first
+    }
+}
+
 impl Drop for Cache {
     fn drop(&mut self) {
         if let Some(w) = self.waker.take() { w.wake() }
@@ -159,7 +169,7 @@ impl Drop for Cache {
 
 thread_local! {
     static CLOSING: Cell<bool> = const { Cell::new(false) };
-    static CACHES: RefCell<Vec<Weak<Upstream>>> = const { RefCell::new(Vec::new()) };
+    static CACHES: RefCell<Vec<Weak<Mutex<Cache>>>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -170,9 +180,9 @@ thread_local! {
 
 pub fn close_idle() {
     CLOSING.set(true);
-    let caches: Vec<Arc<Upstream>> = CACHES.with_borrow(|c| c.iter().filter_map(Weak::upgrade).collect());
-    for u in caches {
-        let mut cache = u.cache.lock().unwrap();
+    let caches: Vec<Arc<Mutex<Cache>>> = CACHES.with_borrow(|c| c.iter().filter_map(Weak::upgrade).collect());
+    for shared in caches {
+        let mut cache = shared.lock().unwrap();
         cache.idle.clear();
         let waker = cache.waker.clone();
         drop(cache);
@@ -180,19 +190,19 @@ pub fn close_idle() {
     }
 }
 
-async fn watch(upstream: Weak<Upstream>) {
+async fn watch(cache: Weak<Mutex<Cache>>) {
     let mut sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     std::future::poll_fn(|cx| {
         #[cfg(test)]
         POLLS.set(POLLS.get() + 1);
         loop {
-            let Some(until) = upstream.upgrade().and_then(|u| u.sweep(cx.waker())) else { return Poll::Ready(()) };
+            let Some(until) = cache.upgrade().and_then(|c| c.lock().unwrap().sweep(cx.waker())) else { return Poll::Ready(()) };
             let Some(until) = until else { return Poll::Pending };
             sleep.as_mut().reset(until.into());
             std::task::ready!(sleep.as_mut().poll(cx));
         }
     }).await;
-    CACHES.with_borrow_mut(|c| c.retain(|u| !u.ptr_eq(&upstream)));
+    CACHES.with_borrow_mut(|c| c.retain(|w| !w.ptr_eq(&cache)));
 }
 
 #[derive(Debug)]
@@ -210,7 +220,7 @@ pub struct Upstream {
     addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Shared,
-    cache: Mutex<Cache>,
+    cache: Arc<Mutex<Cache>>,
     out: AtomicUsize,
 }
 
@@ -301,7 +311,7 @@ impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = Shared::new(peers.iter().map(|p| p.weight));
         let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
-        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, cache: Mutex::default() }
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, cache: Arc::default() }
     }
 
     pub fn addr_text(&self, i: usize) -> &str {
@@ -324,6 +334,7 @@ impl Upstream {
         }
         let mut up = Upstream::new(peers);
         (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
+        up.cache = self.cache.clone();
         up.balance = match &self.balance {
             Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap_or_default()),
             b => b.clone(),
@@ -646,7 +657,7 @@ impl Upstream {
             && self.cache.lock().unwrap().crowded.is_some_and(|at| crate::clock::since(at) < CROWDED)
     }
 
-    pub fn put(self: &Arc<Self>, mut conn: Conn, addr: Addr, tag: usize) {
+    pub fn put(&self, mut conn: Conn, addr: Addr, tag: usize) {
         let Some(keepalive) = &self.keepalive else { return };
         let now = crate::clock::tick_instant();
         if u64::from(conn.requests) >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
@@ -661,16 +672,8 @@ impl Upstream {
         if cache.waker.is_some() { return }
         cache.waker = Some(Waker::noop().clone());
         drop(cache);
-        CACHES.with_borrow_mut(|c| c.push(Arc::downgrade(self)));
-        crate::clock::spawn_local(watch(Arc::downgrade(self)));
-    }
-
-    fn sweep(&self, waker: &Waker) -> Option<Option<Instant>> {
-        let (mut cache, now) = (self.cache.lock().unwrap(), Instant::now());
-        cache.idle.retain(|i| i.fresh(now) && i.conn.register(waker));
-        let first = cache.idle.back().map(|i| i.until);
-        cache.waker = first.map(|_| waker.clone());
-        first
+        CACHES.with_borrow_mut(|c| c.push(Arc::downgrade(&self.cache)));
+        crate::clock::spawn_local(watch(Arc::downgrade(&self.cache)));
     }
 }
 
@@ -1108,7 +1111,7 @@ mod tests {
     }
 
     fn tasks(u: &Arc<Upstream>) -> usize {
-        CACHES.with_borrow(|c| c.iter().filter(|w| w.ptr_eq(&Arc::downgrade(u))).count())
+        CACHES.with_borrow(|c| c.iter().filter(|w| w.ptr_eq(&Arc::downgrade(&u.cache))).count())
     }
 
     async fn wait(done: impl Fn() -> bool) {
@@ -1353,7 +1356,7 @@ mod tests {
                 let (c, c_other, _) = open(&l).await;
                 u.put(c, addr.into(), 0);
                 if ms > 0 { run(ms).await }
-                let weak = Arc::downgrade(&u);
+                let weak = Arc::downgrade(&u.cache);
                 drop(u);
                 assert!(weak.upgrade().is_none() && closed(&c_other));
                 wait(|| CACHES.with_borrow(|c| !c.iter().any(|w| w.ptr_eq(&weak)))).await;
