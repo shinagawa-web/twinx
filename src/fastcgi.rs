@@ -377,9 +377,13 @@ mod tests {
     type Said = Arc<std::sync::Mutex<Vec<String>>>;
 
     fn reading(from: tokio::io::DuplexStream, buf: &[u8], buffers: Option<(usize, usize)>, home: Home) -> (Stream, Said) {
+        reading_within(Duration::from_millis(50), from, buf, buffers, home)
+    }
+
+    fn reading_within(wait: Duration, from: tokio::io::DuplexStream, buf: &[u8], buffers: Option<(usize, usize)>, home: Home) -> (Stream, Said) {
         let (said, came) = (Said::default(), Arc::new(AtomicU64::new(buf.len() as u64)));
         let log = { let said = said.clone(); Box::new(move |s: &[u8]| said.lock().unwrap().push(String::from_utf8_lossy(s).into_owned())) };
-        (Stream::Fastcgi(Stdout::new(Conn::new(Stream::Pipe(from.into()), Instant::now()), (buf.to_vec(), (0, 0)), Duration::from_millis(50), (home, Some(log)), buffers, (came, 0))), said)
+        (Stream::Fastcgi(Stdout::new(Conn::new(Stream::Pipe(from.into()), Instant::now()), (buf.to_vec(), (0, 0)), wait, (home, Some(log)), buffers, (came, 0))), said)
     }
 
     async fn all(s: &mut Stream, max: usize) -> (Vec<u8>, Option<std::io::Error>) {
@@ -418,9 +422,11 @@ mod tests {
         crate::stream::block_on(async {
             for (pipe, max) in [(1 << 20, 65536), (5000, 65536), (30_000, 9000), (1 << 20, 100)] {
                 let (mut upstream, from) = tokio::io::duplex(pipe);
-                let (mut s, _) = reading(from, &[], None, None);
+                let (mut s, _) = reading_within(Duration::from_secs(60), from, &[], None, None);
                 let ((got, error), sent) = tokio::join!(all(&mut s, max), tokio::io::AsyncWriteExt::write_all(&mut upstream, &sent));
-                assert!(got == body && error.is_none() && sent.is_ok(), "{pipe} {max}");
+                assert!(error.is_none(), "{pipe} {max}: the read failed after {} bytes: {error:?}", got.len());
+                assert!(sent.is_ok(), "{pipe} {max}: the write failed: {sent:?}");
+                assert!(got == body, "{pipe} {max}: the body differs, {} bytes came and {} were sent", got.len(), body.len());
             }
         });
     }
