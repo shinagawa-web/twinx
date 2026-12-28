@@ -1124,7 +1124,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
                 Some(Ok(_)) => {}
                 Some(Err(Broken::Reset)) => {
                     session.cancel(sid);
-                    return turns.reset.set(Some(NO_ERROR));
+                    return turns.reset.set(Some(INTERNAL_ERROR));
                 }
                 Some(Err(Broken::Field(code))) => {
                     turns.reading.until(|| turns.timing.get().is_some() || turns.answered.get()).await;
@@ -2619,7 +2619,7 @@ mod tests {
         });
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!((got.borrow().clone(), logged.as_str()), (Some((Some("200".to_string()), Some(u64::from(NO_ERROR)))), "/large:200:\n/put:400:\n"));
+        assert_eq!((got.borrow().clone(), logged.as_str()), (Some((Some("200".to_string()), Some(u64::from(INTERNAL_ERROR)))), "/large:200:\n/put:400:\n"));
     }
 
     #[test]
