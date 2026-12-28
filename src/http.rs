@@ -1259,8 +1259,8 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             };
             while let Some(left) = want.checked_sub(buf.len()).filter(|&n| n > 0) { if crate::stream::read_ready(&mut stream, &mut buf, left) == 0 { break } }
         }
-        let limited = framing.is_ok_and(|n| expect || matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &mut r, &stream).await;
-        if expect && !limited && r.shared.limited.borrow().as_ref().is_none_or(|resp| error_page_for(&level.error_page, resp.status, true).is_some_and(|p| matches!(p.status, Some(0 | 200)))) {
+        let limited = framing.is_ok_and(|n| expect || matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &mut r, &stream, origin.is_none()).await;
+        if expect && !limited && r.shared.limited.borrow().as_ref().is_none_or(|resp| error_page_for(&r.shared.scripted.get().map_or(level, |(at, _)| if_level(level, at)).error_page, resp.status, true).is_some_and(|p| matches!(p.status, Some(0 | 200)))) {
             write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await;
         }
         if framing.is_ok() && !discarded && !limited && let Some(heard) = origin.as_ref().and_then(|o| o.received.clone()) { let _ = r.shared.heard.set(heard); }
@@ -2560,7 +2560,7 @@ pub(crate) enum Stop<'a> {
 
 pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
     let (level, shared) = (s.level, to.shared.clone());
-    let stop = twinx_engine::script::run(&mut Scope { to, level, now: crate::vars::Now::default() }, ops, s, &shared.steps);
+    let stop = twinx_engine::script::run(&mut Scope { to, level, now: crate::vars::Now::default(), held: None }, ops, s, &shared.steps);
     match stop {
         Ran::No => Stop::No,
         Ran::Yes => Stop::Yes,
@@ -2587,9 +2587,38 @@ fn keep_break(r: &Request, s: &Script<'_, Runtime>) {
     if s.moved && !s.changed { r.shared.prefix_lost.set(true); }
 }
 
+fn unproxied(s: &Script<'_, Runtime>, level: &Level) -> bool {
+    s.proxied && s.level.proxy.is_none() && (s.level.fastcgi_id, s.level.memcached_id) == (level.fastcgi_id, level.memcached_id)
+}
+
+fn if_level(level: &Level, at: Option<usize>) -> &Level {
+    match at.and_then(|at| level.script.get(at)) { Some(Op::If(_, _, inner, _)) => inner, _ => level }
+}
+
+fn run_ahead<'a>(server: &Server, level: &'a Level, r: &Request) -> Option<&'a Level> {
+    if level.script.is_empty() { return Some(level) }
+    let shared = &r.shared;
+    let (vars, geo, rate, steps) = (shared.vars.borrow().clone(), shared.geo.borrow().clone(), shared.limit_rate.get(), shared.steps.left());
+    let (mut to, mut s) = (Cow::Borrowed(r), Script::new(level, false));
+    let mut scope = Scope { to: &mut to, level, now: crate::vars::Now::default(), held: Some(Vec::new()) };
+    let stop = twinx_engine::script::run(&mut scope, &level.script, &mut s, &shared.steps);
+    if !matches!(stop, Ran::No | Ran::Yes) || s.moved || unproxied(&s, level) {
+        (*shared.vars.borrow_mut(), *shared.geo.borrow_mut()) = (vars, geo);
+        shared.limit_rate.set(rate.unwrap_or(u64::MAX));
+        shared.steps.set(steps);
+        return None;
+    }
+    for (level, severity, msg) in scope.held.take().unwrap_or_default() { log_at(level, r, &severity, &msg, ""); }
+    let at = level.script.iter().position(|op| matches!(op, Op::If(_, _, inner, _) if std::ptr::eq::<Level>(&**inner, s.level)));
+    shared.scripted.set(Some((at, s.proxied)));
+    uninitialized_warn(r, server, s.level);
+    Some(s.level)
+}
+
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     let unlocated = r.shared.unlocated.replace(false);
     let decided = r.shared.accessed.take().then(|| r.shared.limited.take());
+    let ran = r.shared.scripted.take();
     match parsed {
         Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
         Err(LEFT) => return (Box::new(Response { status: LEFT, logged: Some(if r.line.ends_with(" HTTP/2.0") { LEFT } else { 400 }), ..Response::default() }), level, None),
@@ -2604,12 +2633,16 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let mut to = Cow::Borrowed(r);
     let mut s = Script::new(level, false);
     let scripted = !level.script.is_empty();
-    let stop = if scripted { script(&mut to, &level.script, &mut s) } else { Stop::No };
-    let other = (s.level.fastcgi_id, s.level.memcached_id) != (level.fastcgi_id, level.memcached_id);
+    let stop = match ran {
+        Some((at, proxied)) => { (s.level, s.proxied) = (if_level(level, at), proxied); Stop::No }
+        None if scripted => script(&mut to, &level.script, &mut s),
+        None => Stop::No,
+    };
+    let unproxied = unproxied(&s, level);
     keep_break(r, &s);
     let (level, moved) = (s.level, r.shared.prefix_lost.get());
     if scripted { uninitialized_warn(r, server, level); }
-    if s.proxied && level.proxy.is_none() && !other { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
+    if unproxied { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, stop) { return (resp, level, owned(to)); }
     if s.changed {
         let mut to = to.into_owned();
@@ -2680,10 +2713,11 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
-async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Request, client: &Stream) -> bool {
+async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Request, client: &Stream, http1: bool) -> bool {
     let checked = !(level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none());
-    if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    if auto || !checked && level.limit_req.is_empty() && level.limit_conn.is_empty() || level.internal && !r.internal() || !http1 && !level.script.is_empty() || !server.level.script.is_empty() { return false }
     prepare(server, level, prefix, r);
+    let Some(level) = run_ahead(server, level, r) else { return false };
     realip(level, r);
     let mut refused = limit_req(level, r, Some(client)).await.or_else(|| limit_conn(level, r));
     if refused.is_none() && checked {
@@ -2827,9 +2861,9 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
         let mut done = Cow::Borrowed(&*done);
         for op in &level.auth_request_set {
             if let Op::Set(name, value) = op {
-                let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default() });
+                let value = render(value, &Scope { to: &mut done, level, now: crate::vars::Now::default(), held: None });
                 to.shared.trade_vars(&done.shared);
-                store(&mut Scope { to, level, now: crate::vars::Now::default() }, name, value);
+                store(&mut Scope { to, level, now: crate::vars::Now::default(), held: None }, name, value);
                 to.shared.trade_vars(&done.shared);
             }
         }
@@ -5848,6 +5882,7 @@ pub(crate) struct Scope<'l, 'a, 'b, K: Run> {
     pub to: &'a mut Cow<'b, Request>,
     pub level: &'l LevelOf<K>,
     pub now: crate::vars::Now,
+    pub held: Option<Vec<(&'l LevelOf<K>, String, String)>>,
 }
 
 impl<'l, K: Run> At<'l, K> for Scope<'l, '_, '_, K> {
@@ -5900,6 +5935,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 
     fn redirect(&mut self, uri: String, target: String) {
+        if self.held.is_some() { return }
         match self.to {
             Cow::Borrowed(r) => *self.to = Cow::Owned(r.redirected(uri, target)),
             Cow::Owned(to) => to.redirect(uri, target),
@@ -5911,6 +5947,7 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 
     fn set_internal(&mut self) {
+        if self.held.is_some() { return }
         self.to.set_internal();
         self.to.shared.rewritten.set(true);
     }
@@ -5927,7 +5964,10 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
     }
 
     fn log(&mut self, severity: &str, message: &str) {
-        K::log_at(self.level, self.to, severity, message);
+        match &mut self.held {
+            Some(held) => held.push((self.level, severity.to_string(), message.to_string())),
+            None => K::log_at(self.level, self.to, severity, message),
+        }
     }
 
     fn uri(&self) -> Cow<'_, str> {
