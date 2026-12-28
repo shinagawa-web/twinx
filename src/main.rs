@@ -790,6 +790,9 @@ fn prepare(config: &conf::Config, worker: Option<usize>) {
     if let Some(n) = config.rlimit_core { set_limit(config, libc::RLIMIT_CORE, "RLIMIT_CORE", n) }
     if let Some(u) = &config.user { switch_user(config, u) }
     if let Some(cpus) = worker.and_then(|n| config.worker_cpus(n)) { set_affinity(config, &cpus) }
+    if let Err(e) = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::Dumpable) {
+        alert(config, &format!("prctl(PR_SET_DUMPABLE) failed {}", http::os_error(&e.into())));
+    }
     if !enter_working_directory(config) { std::process::exit(2) }
 }
 
