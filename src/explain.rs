@@ -127,8 +127,15 @@ the request:
 
   grpc|uwsgi|scgi FILE:LINE[ unevaluated] ADDRESS
 
+then, when the location has stub_status or empty_gif, which answer with the
+status page or a picture and read no file, the directive and the status, 200
+for GET and HEAD and 405 for another method (an If-Modified-Since can turn the
+200 of empty_gif into 304), or \"unevaluated\" when try_files is:
+
+  stub_status|empty_gif FILE:LINE status=200|status=405|unevaluated
+
 then, when the location serves files (no proxy_pass, fastcgi_pass, grpc_pass,
-uwsgi_pass, scgi_pass, return or try_files), the root or alias in effect, inherited as nginx inherits it, with
+uwsgi_pass, scgi_pass, stub_status, empty_gif, return or try_files), the root or alias in effect, inherited as nginx inherits it, with
 FILE:LINE the directive (\"root default PATH\" for nginx's default), and the
 file the URI maps to: root and the URI, or alias in place of the part the
 location matched, or for a regex location the alias with its captures, with
@@ -485,7 +492,7 @@ pub fn explain(Accepted { config, passes, .. }: &Accepted, ask: &Ask) -> Result<
     if !denied {
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(passes, l, level, r, !going.valid, going.tried || going.limited)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r, going.limited)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r, going.limited, going.tried)));
     }
     lines.extend(header_lines(followed.level, r));
     Ok(lines)
@@ -630,8 +637,14 @@ fn backend_line(p: Pass<'_>, w: &Written, level: &ReadLevel, r: &crate::vars::Re
     format!("{name} {} {scheme}{address}", w.at)
 }
 
-fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, limited: bool) -> Vec<String> {
-    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() || level.try_files.is_some() && !limited { return Vec::new() }
+fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, limited: bool, tried: bool) -> Vec<String> {
+    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() { return Vec::new() }
+    let untried = level.try_files.is_some() && !limited;
+    if let Some((name, at)) = [("stub_status", level.stub_status, &level.stub_status_at), ("empty_gif", level.empty_gif, &level.empty_gif_at)].into_iter().find(|(_, on, _)| *on).map(|(name, _, at)| (name, at)) {
+        let status = if untried && !tried { "unevaluated" } else if matches!(r.method.as_str(), "GET" | "HEAD") { "status=200" } else { "status=405" };
+        return vec![format!("{name} {at} {status}")];
+    }
+    if untried { return Vec::new() }
     let mut lines = vec![match &level.root_written {
         Some((name, w)) => format!("{name} {} {}", w.at, w.value),
         None => format!("root default {}", level.root.display()),
@@ -1918,6 +1931,29 @@ mod tests {
         assert_eq!(files_of(conf, "PUT", "http://a:8080/static/a"), ["root t:7 /var/www", "file status=405"]);
         let default = explained("server { listen 127.0.0.1:8080;\nlocation / { }\n}", "GET", "http://a:8080/a", &[]);
         assert_eq!(default[2..], [format!("root default {}", std::env::temp_dir().join("html").display()), format!("file {}", std::env::temp_dir().join("html/a").display())]);
+    }
+
+    #[test]
+    fn says_stub_status_and_empty_gif_in_place_of_a_file() {
+        let conf = "server { listen 127.0.0.1:8080;\nroot /srv;\nlocation /s/ {\nstub_status;\n}\nlocation /g/ {\nempty_gif;\n}\nlocation /s/in/ { }\n}";
+        for (path, line) in [("/s/", "stub_status t:6"), ("/s/x", "stub_status t:6"), ("/g/", "empty_gif t:9"), ("/g/x", "empty_gif t:9")] {
+            for (method, status) in [("GET", 200), ("HEAD", 200), ("POST", 405), ("PUT", 405), ("DELETE", 405)] {
+                assert_eq!(explained(conf, method, &format!("http://a:8080{path}"), &[])[2..], [format!("{line} status={status}")], "{method} {path}");
+            }
+        }
+        assert_eq!(explained(conf, "GET", "http://a:8080/s/in/x", &[])[2..], ["root t:4 /srv", "file /srv/s/in/x"]);
+    }
+
+    #[test]
+    fn says_stub_status_after_try_files_and_not_where_a_pass_or_a_return_answers() {
+        let said = |body: &str| explained(&format!("server {{ listen 127.0.0.1:8080;\nlocation / {{ {body} }}\n}}"), "GET", "http://a:8080/x", &[]).into_iter().filter(|l| ["stub_status ", "empty_gif ", "root ", "file "].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>();
+        assert_eq!(said("stub_status; try_files /$request_id =404;"), ["stub_status t:4 unevaluated"]);
+        let root = std::env::temp_dir();
+        assert!(said(&format!("root {}; stub_status; try_files /twinx-explain-none =404;", root.display())).is_empty());
+        assert_eq!(said(&format!("root {}; stub_status; try_files / =404;", root.parent().unwrap().display())).len(), 1);
+        assert!(said("stub_status; proxy_pass http://127.0.0.1:9000;").is_empty());
+        assert!(said("empty_gif; return 204;").is_empty());
+        assert!(said("empty_gif; deny all;").is_empty());
     }
 
     #[test]
