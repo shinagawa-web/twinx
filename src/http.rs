@@ -4202,6 +4202,10 @@ fn choose_server(up: &Upstream, (tried, hashed): (&mut [bool], &mut Hashed), (le
     Err(if timed && !left { 504 } else { 502 })
 }
 
+fn mark_server(up: &Upstream, i: usize, failed: bool, action: &str, (level, r): (&Level, &Request), url: impl FnOnce() -> String) {
+    if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {action}"), &url()); }
+}
+
 fn fastcgi_fields(lines: &crate::vars::Lines) -> Vec<Field> {
     let kept = |name: &str| !["status", "content-type", "content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|n| name.eq_ignore_ascii_case(n));
     let (mut shared, mut fields) = (None, Vec::new());
@@ -4293,7 +4297,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (url, _held) = (|| url_of(i), up.held(i));
         seen.begin(up.addr_text(i));
         tries -= 1;
-        let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url()) };
+        let disabled = |failed| mark_server(up, i, failed, READING_HEAD, (level, r), url);
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
         let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
@@ -4620,7 +4624,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         let url = format!("memcached://{}", addr.with_uri(""));
         tries -= 1;
         let more = tries > 0;
-        let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
+        let disabled = |failed| mark_server(&up, i, failed, READING_HEAD, (level, r), || url.clone());
         let taken = up.take_for(&addr, tag, false);
         let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
@@ -7249,7 +7253,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
                 times.push(time);
                 bytes.push(counted);
                 listed(&mut statuses, "-");
-                up.done(i, false);
+                mark_server(up, i, false, READING_HEAD, (level, r), || url(&addr, &uri));
                 return Response { upstream_addr: Some(addrs), upstream_status: Some(statuses), upstream_time: Some(times), upstream_bytes: Some(bytes), ..broken_body(r, status) };
             }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
@@ -7291,10 +7295,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             (rest.started, rest.trailers, rest.to) = (start, trailers, Some((scheme.to_string(), addr.clone(), if named { std::mem::take(&mut uri) } else { String::new() })));
             (rest.slot, rest.home, rest.held) = (slot, pooled(level).then(|| (up.clone(), addr.clone(), tag)), held.take());
         }
-        if up.done(i, answer.is_none() || timed_out || again && !matches!(status, Some(403 | 404))) {
-            let action = why.rsplit_once(" while ").map_or(READING_HEAD, |w| w.1);
-            log_at(level, r, "warn", &format!("upstream server temporarily disabled while {action}"), &url(&addr, &uri));
-        }
+        let action = why.rsplit_once(" while ").map_or(READING_HEAD, |w| w.1);
+        mark_server(up, i, answer.is_none() || timed_out || again && !matches!(status, Some(403 | 404)), action, (level, r), || url(&addr, &uri));
         if !again || tries == 0 { break answer }
     };
     let answer = got;
