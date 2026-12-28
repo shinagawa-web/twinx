@@ -115,10 +115,10 @@ for my $name (sort keys %server) {
 }
 for my $name (sort keys %client) {
 	for my $module (sort keys %pass) {
-		my $directives = $client{$name} =~ s/P_/${module}_/gr;
+		my $directives = $client{$name} =~ s/(?:^| )\KP_/${module}_/gr;
 		accepted($t, "${module}_$name", "server { listen 127.0.0.1:8080; location / { $pass{$module}; $directives } }");
 	}
-	my $directives = $client{$name} =~ s/P_/proxy_/gr;
+	my $directives = $client{$name} =~ s/(?:^| )\KP_/proxy_/gr;
 	accepted($t, "stream proxy_$name", '', "stream { server { listen 127.0.0.1:8080; proxy_pass 127.0.0.1:8081; proxy_ssl on; $directives } }");
 }
 accepted($t, 'quic_host_key', "server { listen 127.0.0.1:%%PORT_8980_UDP%% quic; $pair quic_host_key host.key; }");
