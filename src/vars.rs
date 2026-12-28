@@ -591,8 +591,13 @@ impl Request {
     pub fn request_uri(&self) -> &str { self.shared.unparsed.get().unwrap_or(&self.target) }
 
     pub fn args_at(&self) -> Option<usize> {
-        let after = self.shared.unparsed.get().and(self.target.strip_prefix(self.uri.as_str()));
-        match after { Some(a) if a.is_empty() || a.starts_with('?') => (!a.is_empty()).then_some(self.uri.len()), _ => self.target.find('?') }
+        if self.shared.unparsed.get().is_none() { return twinx_engine::script::raw_args(&self.target).map(|a| a.start) }
+        match self.target.strip_prefix(self.uri.as_str()) { Some(a) if a.is_empty() || a.starts_with('?') => (!a.is_empty()).then_some(self.uri.len()), _ => self.target.find('?') }
+    }
+
+    pub fn from_args(&self) -> Option<&str> {
+        if self.shared.unparsed.get().is_none() { return self.target.get(twinx_engine::script::raw_args(&self.target)?) }
+        self.target.get(self.args_at()?..)
     }
 
     pub fn client(&self, var: &Var) -> SocketAddr {
@@ -967,11 +972,11 @@ pub(crate) fn into_bytes(value: String) -> Vec<u8> {
 }
 
 fn args(r: &Request) -> Option<&str> {
-    r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())
+    r.from_args()?.get(1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())
 }
 
 fn arg<'r>(r: &'r Request, name: &str) -> Option<&'r str> {
-    let args = r.target.get(r.args_at()? + 1..)?.split('&');
+    let args = r.from_args()?.get(1..)?.split('&');
     Some(args.filter_map(|a| a.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name))?.1)
 }
 

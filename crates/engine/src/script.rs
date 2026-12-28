@@ -251,7 +251,7 @@ pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
 }
 
 pub fn replacement(rw: &Rewrite, request_uri: &str, put: impl Fn(&Var, &mut String)) -> (String, Option<usize>) {
-    let quoted = request_uri.split('?').next().unwrap_or_default().contains(['%', '+']);
+    let quoted = request_uri.split(['?', '#']).next().unwrap_or_default().contains(['%', '+']);
     let (mut target, mut at) = (String::new(), None);
     for part in &rw.url.0 {
         match part {
@@ -272,12 +272,17 @@ pub fn replacement(rw: &Rewrite, request_uri: &str, put: impl Fn(&Var, &mut Stri
     (target, at)
 }
 
+pub fn raw_args(target: &str) -> Option<core::ops::Range<usize>> {
+    let end = target.find('#').unwrap_or(target.len());
+    Some(target[..end].find('?')?..end)
+}
+
 fn is_capture(v: &Var) -> bool {
     matches!(v, Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 pub fn stale_args(t: &Template, env: &impl Env) -> Rendered {
-    let quoted = env.request_uri().split('?').next().unwrap_or_default().contains(['%', '+']);
+    let quoted = env.request_uri().split(['?', '#']).next().unwrap_or_default().contains(['%', '+']);
     let plain = render(t, env);
     if !quoted || !plain.unknown.is_empty() || !t.0.iter().any(|p| matches!(p, Part::Var(v) if is_capture(v))) { return plain }
     let escaped: String = t.0.iter().map(|p| {
@@ -390,12 +395,17 @@ const DEPTH: u8 = 100;
 
 impl Asked {
     fn args_at(&self) -> Option<usize> {
-        let after = self.unparsed.as_ref().and(self.target.strip_prefix(self.uri.as_str()));
-        match after { Some(a) if a.is_empty() || a.starts_with('?') => (!a.is_empty()).then_some(self.uri.len()), _ => self.target.find('?') }
+        if self.unparsed.is_none() { return raw_args(&self.target).map(|a| a.start) }
+        match self.target.strip_prefix(self.uri.as_str()) { Some(a) if a.is_empty() || a.starts_with('?') => (!a.is_empty()).then_some(self.uri.len()), _ => self.target.find('?') }
+    }
+
+    fn from_args(&self) -> Option<&str> {
+        if self.unparsed.is_none() { return self.target.get(raw_args(&self.target)?) }
+        self.target.get(self.args_at()?..)
     }
 
     fn args(&self) -> Option<&str> {
-        self.target.get(self.args_at()? + 1..).filter(|a| !a.is_empty() || self.unparsed.is_some())
+        self.from_args()?.get(1..).filter(|a| !a.is_empty() || self.unparsed.is_some())
     }
 
     fn set(&self, name: &str) -> Option<Value> {
@@ -464,7 +474,7 @@ impl Values for Asked {
             Var::Uri => known(&self.uri),
             Var::RequestMethod => known(&self.method),
             Var::Args => found(self.args().map(str::to_string)),
-            Var::Arg(name) => found(self.args_at().and_then(|i| self.target.get(i + 1..))
+            Var::Arg(name) => found(self.from_args().and_then(|a| a.get(1..))
                 .and_then(|a| a.split('&').filter_map(|a| a.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.to_string()))),
             Var::IsArgs => known(if self.args().is_some_and(|a| !a.is_empty()) { "?" } else { "" }),
             Var::RequestUri => found(Some(self.unparsed.clone().unwrap_or_else(|| self.target.clone())).filter(|u| !u.is_empty())),
@@ -565,7 +575,7 @@ impl Env for Asked {
     }
 
     fn args(&self) -> Cow<'_, str> {
-        self.args_at().map(|i| &self.target[i..]).filter(|a| a.len() > 1).unwrap_or_default().into()
+        self.from_args().filter(|a| a.len() > 1).unwrap_or_default().into()
     }
 }
 
