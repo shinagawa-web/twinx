@@ -227,6 +227,7 @@ pub struct Zone {
     pub use_temp: bool,
     pub tag: &'static str,
     entries: Mutex<Recent>,
+    shared: OnceLock<(String, u64)>,
     keys: OnceLock<Keys>,
     bsize: OnceLock<u64>,
 }
@@ -448,6 +449,12 @@ impl Drop for Refreshed {
     }
 }
 
+pub fn moved(old: &[Arc<Zone>], new: &[Arc<Zone>]) -> Option<String> {
+    let mut new: Vec<&Arc<Zone>> = new.iter().collect();
+    new.sort_by_key(|z| z.shared.get());
+    new.into_iter().find_map(|z| old.iter().find_map(|o| z.moved_from(o)))
+}
+
 impl Zone {
     pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Result<Zone, String> {
         let zone = Zone::unshared(dir, levels, inactive, limits, (manager, loader, use_temp));
@@ -456,13 +463,23 @@ impl Zone {
     }
 
     pub fn unshared(dir: std::path::PathBuf, levels: &[usize], inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Zone {
-        Zone { keys: OnceLock::new(), bsize: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, tag: "", entries: Mutex::default() }
+        Zone { shared: OnceLock::new(), keys: OnceLock::new(), bsize: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, tag: "", entries: Mutex::default() }
     }
 
     pub fn share(&self, name: &str, size: u64) -> Result<(), String> {
         let keys = Keys::shared(self.dir.as_deref().unwrap_or(std::path::Path::new("")), name, size)?;
         let _ = self.keys.set(keys);
+        let _ = self.shared.set((name.to_string(), size));
         Ok(())
+    }
+
+    fn moved_from(&self, old: &Zone) -> Option<String> {
+        let (name, _) = self.shared.get().filter(|s| old.shared.get() == Some(s) && old.tag == self.tag)?;
+        let (new, was) = (self.dir.as_deref()?, old.dir.as_deref()?);
+        if new.as_os_str() != was.as_os_str() {
+            return Some(format!("cache \"{name}\" uses the \"{}\" cache path while previously it used the \"{}\" cache path", new.display(), was.display()))
+        }
+        (self.levels != old.levels).then(|| format!("cache \"{name}\" had previously different levels"))
     }
 
     fn keys(&self) -> Keys {
@@ -1024,7 +1041,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new("test", 1 << 20).unwrap()), bsize: OnceLock::new() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), shared: OnceLock::new(), keys: OnceLock::from(Keys::new("test", 1 << 20).unwrap()), bsize: OnceLock::new() }
         }
     }
 
