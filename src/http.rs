@@ -5077,7 +5077,10 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let mut to = HeadLines { out: &mut out, fields: &mut fields };
         let passed = if level.grpc { &level.grpc_pass_header } else { &level.proxy_pass_header };
         let cgi = if level.scgi { Some((&level.scgi_hide_header, &level.scgi_pass_header)) } else if level.uwsgi { Some((&level.uwsgi_hide_header, &level.uwsgi_pass_header)) } else { None };
-        let (server, date) = if let Some((hide, pass)) = cgi.filter(|_| resp.proxied) {
+        let (server, date) = if resp.fastcgi || resp.refused && resp.status == 416 && level.fastcgi.is_some() {
+            let own = |name: &str| fastcgi_hidden(level, name) || resp.upstream.named(name).next().is_none();
+            (own("server"), own("date"))
+        } else if let Some((hide, pass)) = cgi.filter(|_| resp.proxied) {
             let own = |name: &str| hidden(CGI_HIDDEN, hide, pass, name) || resp.upstream.named(name).next().is_none();
             (own("server"), own("date"))
         } else if !resp.proxied || passed.is_empty() { (true, true) } else {
