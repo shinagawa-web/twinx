@@ -196,6 +196,10 @@ impl Group {
         self.state.share(&self.name)
     }
 
+    pub fn share_placed(&self, memory: Arc<crate::shm::Zone>) -> Result<(), String> {
+        self.state.share_placed(&self.name, memory)
+    }
+
     pub fn key(&self) -> Option<&[Piece]> {
         match &self.balance { Balance::RoundRobin | Balance::LeastConn => None, Balance::Random(_) => Some(&[]), Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
     }

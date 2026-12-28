@@ -22,8 +22,9 @@ pub(super) fn run(load: Load, groups: &BuiltUpstreams) -> Result<(), String> {
         Load::Zone { group, at } => groups.get(&group).map_or(Ok(()), |up| up.share().map_err(|m| format!("{m} in {at}"))),
         Load::Resolve { group, zone, size } => {
             let Some(up) = groups.get(&group) else { return Ok(()) };
-            let _ = up.memory.set(crate::shm::zone(&format!("http upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
-            Ok(())
+            let made = |kind: &str| crate::shm::zone(&format!("http {kind} {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""));
+            let _ = up.memory.set(made("upstream")?);
+            up.share_placed(made("counts")?).map_err(|m| format!("{m} for zone \"{zone}\""))
         }
         Load::Learn { group, at } => {
             let Some(learn) = groups.get(&group).and_then(|up| up.sticky_learn.as_ref()) else { return Ok(()) };
