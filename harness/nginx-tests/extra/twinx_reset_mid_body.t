@@ -14,6 +14,8 @@ use Test::Nginx::HTTP3;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
+plan(skip_all => 'no /proc/net/tcp') unless -r '/proc/net/tcp';
+
 my $t = Test::Nginx->new()->has(qw/http http_v3 proxy cryptx/)
 	->has_daemon('openssl')->write_file_expand('nginx.conf', <<'EOF');
 
@@ -128,7 +130,7 @@ sub h3 {
 	my $sid = $s->new_stream({ body_more => 1,
 		headers => fields($path, $length) });
 	$s->h3_body($sent, $sid, { body_more => 1 }) if $sent;
-	select undef, undef, undef, 0.1;
+	acknowledged($s, $s->{pn}[0][3]);
 	$s->reset_stream($sid, 0x010c);
 	$s->read(all => [{ type => 'RESET_STREAM' }], wait => 0.5);
 }
@@ -141,6 +143,28 @@ sub h1 {
 			. ($sent ? "3\r\nabc\r\n" : ''));
 	$lengths{$path} = length($request);
 	my $s = http($request, start => 1);
-	select undef, undef, undef, 0.1;
+	taken($s->sockport(), port(8080));
 	close $s;
+}
+
+sub acknowledged {
+	my ($s, $packet) = @_;
+	for (1 .. 20) {
+		my $frames = $s->read(all => [{ type => 'ACK' }], wait => 5);
+		return if grep { $_->{type} eq 'ACK' && $_->{largest} >= $packet }
+			@$frames;
+		last unless @$frames;
+	}
+	die "packet $packet was not acknowledged\n";
+}
+
+sub taken {
+	my ($client, $server) = @_;
+	my $socket = sprintf '0100007F:%04X 0100007F:%04X', $server, $client;
+	for (1 .. 500) {
+		open my $fh, '<', '/proc/net/tcp' or die "Can't open /proc/net/tcp: $!\n";
+		return if grep { /: $socket 01 [0-9A-F]+:0{8} / } <$fh>;
+		select undef, undef, undef, 0.01;
+	}
+	die "the request from port $client was not read\n";
 }
