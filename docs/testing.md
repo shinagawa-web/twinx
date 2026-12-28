@@ -14,6 +14,15 @@ What a configuration means (which server and location a request gets, what a lev
 
 The BPF program of `quic_bpf` (`src/bpf.rs`) is not 1.30.6's. It is the one in `src/event/quic/ngx_event_quic_bpf_code.c` of nginx commit 63af971a1ec5, first released in 1.31.7; its C source is `src/event/quic/bpf/ngx_quic_reuseport_helper.c`. That commit reworked how packets reach the workers, for reload and binary upgrade. One result differs from 1.30.6: a packet too short to hold the connection ID the program reads is dropped, where 1.30.6 passes it to a worker.
 
+## Other nginx versions
+
+nginx-tests judges the twinx server against nginx 1.30.6 only. `.github/workflows/nginx-minors.yml` (`harness/nginx-minors/run.py`) runs the configurations in `harness/nginx-minors/cases/` on one nginx release of each minor from 1.18 to 1.31, once a day and before a release. It compares two things with nginx:
+
+- `twinx check`: whether the configuration is accepted, with which errors and warnings, and the warnings and errors nginx logs when it starts.
+- `twinx explain`: the status, redirect or text nginx answers the requests and connections of a case with. Other response headers are not compared.
+
+twinx's side is the code behind these two commands. The twinx server is never started, so a green run says nothing about what it does with a request: a fault there needs a test in `harness/nginx-tests/extra/`.
+
 ## What CI checks
 
 How a change reaches main is in [loop.md](loop.md). Whoever makes a change does not decide whether it is good; CI does. main's ruleset (`main requires ci`) accepts a merge only through a pull request whose `ci` check passed, with no exceptions, the owner included. It does not ask for a branch that is up to date with main: CI tests the pull request's head commit, and a branch is updated only when it conflicts with main. So two pull requests that pass apart can still break main together.
