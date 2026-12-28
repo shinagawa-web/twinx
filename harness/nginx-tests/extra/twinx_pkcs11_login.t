@@ -156,7 +156,19 @@ sub reload {
 		select undef, undef, undef, 0.1;
 	}
 
+	wait_old_worker($t) if $line eq 'second';
+
 	return $line;
+}
+
+sub wait_old_worker {
+	my ($t) = @_;
+
+	for (1 .. 100) {
+		last if $t->read_file('error.log')
+			=~ /worker process \d+ exited with code 0/;
+		select undef, undef, undef, 0.05;
+	}
 }
 
 sub tls_line {
