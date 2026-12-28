@@ -13,7 +13,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/stream stream_return/)->plan(9);
+my $t = Test::Nginx->new()->has(qw/stream stream_return/)->plan(12);
 
 my $d = $t->testdir();
 
@@ -111,10 +111,13 @@ is(join("\n", @$warned),
 	'worker_rlimit_nofile below worker_connections');
 
 ($code, $out, $warned) = tested($d, 'raised', 1024);
+is($code, 0, 'worker_rlimit_nofile above worker_connections does not refuse');
 is(join("\n", @$warned), '', 'worker_rlimit_nofile above worker_connections');
 
 ($code, $out, $warned) = tested($d, 'under', 1024);
+is($code, 0, 'worker_connections within the limit do not refuse');
 is(join("\n", @$warned), '', 'worker_connections within the limit');
 
 ($code, $out, $warned) = tested($d, 'quiet', 1024);
+is($code, 0, 'error_log at error does not refuse');
 is(join("\n", @$warned), '', 'error_log at error hides the warning');
