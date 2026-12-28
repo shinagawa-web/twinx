@@ -190,8 +190,8 @@ received when proxy_pass has no URI part, else its URI part in place of the
 part the location matched. When proxy_pass uses a variable that request
 processing gives later, both lines say \"unevaluated\" and the upstream line
 gives the URL as written. After a rewrite, the URI is the rewritten one, sent
-whole as serving sends it. When try_files is \"unevaluated\", the URI is \"unevaluated\"; when it is, the URI is the
-one it sets.
+whole as serving sends it. When try_files is \"unevaluated\", the URI is too;
+otherwise the URI is the one try_files sets.
 When the URL is invalid, the upstream line says \"status=500\" and why.
 
 The proxy_header lines are the request headers sent upstream, in order: one
