@@ -772,7 +772,7 @@ impl Builder<'_> {
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {} to be in shared memory", d.args[0], d.at)) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
-                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| crate::units::at(r, m))).transpose()?,
+                    None => block.iter().rfind(|r| r.name == "resolver").map(|r| self.resolver(r).map_err(|m| crate::units::at(r, m))).transpose()?,
                 };
                 let mut resolver_timeout = plain.resolver_timeout.unwrap_or(Duration::from_secs(30));
                 if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| crate::units::at(t, m))? }
@@ -1025,7 +1025,6 @@ impl Builder<'_> {
                 "proxy_ssl_ciphers" => { p.proxy_tls.ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" | "variables_hash_bucket_size" | "variables_hash_max_size"
                 | "map_hash_bucket_size" | "map_hash_max_size" => {}
-                "resolver" if d.args == ["off"] => p.resolver = None,
                 "resolver" => p.resolver = Some(self.resolver(d).map_err(at)?),
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut p.proxy_tls.verify;

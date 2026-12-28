@@ -171,5 +171,14 @@ mod tests {
             let r = crate::report::check_loading(format!("events {{ }}\n{block}").as_bytes(), std::path::Path::new("t.conf"), &files, &Literals, &mut |_: crate::conf::ssl::Load, _: &str| Ok(()));
             assert_eq!(r.error.map(|e| (e.message, e.at.map(|a| a.1))), Some(("host not found in resolver \"nosuch.invalid\"".into(), Some(3))), "{block}");
         }
+        for (block, line) in [
+            ("resolver off;\nserver {\nlisten 8080;\nreturn x;\n}", 3),
+            ("server {\nlisten 8080;\nreturn x;\nresolver off;\n}", 6),
+            ("upstream u {\nserver 127.0.0.1:1;\nresolver off;\n}", 5),
+            ("resolver off;\nupstream u {\nzone u 1m;\nserver example.com:1 resolve;\n}", 3),
+        ] {
+            let r = crate::report::check_loading(format!("events {{ }}\nstream {{\n{block}\n}}\n").as_bytes(), std::path::Path::new("t.conf"), &files, &Literals, &mut |_: crate::conf::ssl::Load, _: &str| Ok(()));
+            assert_eq!(r.error.map(|e| (e.message, e.at.map(|a| a.1))), Some(("host not found in resolver \"off\"".into(), Some(line))), "{block}");
+        }
     }
 }

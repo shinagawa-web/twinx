@@ -253,7 +253,7 @@ fn inheriting_levels_share_one_resolver() {
 
 #[test]
 fn resolvers_are_read_as_parameters_and_built_once_per_directive() {
-    let text = "events { } http { resolver 127.0.0.1:5353 valid=5s ipv6=off; upstream u { zone d6c_u 1m; server example.net:80 resolve; } upstream own { zone d6c_own 1m; resolver 127.0.0.1:5353 valid=5s ipv6=off; server example.net:80 resolve; } server { listen 127.0.0.1:8080; location /v { proxy_pass http://$host; } } } stream { resolver 127.0.0.1:5354; upstream s { zone d6c_s 1m; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass s; } server { listen 127.0.0.1:9001; proxy_pass s; resolver 127.0.0.1:5354; } server { listen 127.0.0.1:9002; proxy_pass s; resolver off; } } mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5355; server { listen 127.0.0.1:8025; protocol smtp; } server { listen 127.0.0.1:8026; protocol smtp; } }";
+    let text = "events { } http { resolver 127.0.0.1:5353 valid=5s ipv6=off; upstream u { zone d6c_u 1m; server example.net:80 resolve; } upstream own { zone d6c_own 1m; resolver 127.0.0.1:5353 valid=5s ipv6=off; server example.net:80 resolve; } server { listen 127.0.0.1:8080; location /v { proxy_pass http://$host; } } } stream { resolver 127.0.0.1:5354; upstream s { zone d6c_s 1m; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass s; } server { listen 127.0.0.1:9001; proxy_pass s; resolver 127.0.0.1:5354; } } mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5355; server { listen 127.0.0.1:8025; protocol smtp; } server { listen 127.0.0.1:8026; protocol smtp; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -266,9 +266,9 @@ fn resolvers_are_read_as_parameters_and_built_once_per_directive() {
     assert_ne!(group("own"), level);
     for id in [level, group("own")] { assert_eq!(read.resolvers[&id], params(&["127.0.0.1:5353", "valid=5s", "ipv6=off"])) }
     let stream: Vec<_> = read.stream.iter().map(|s| s.level.resolver).collect();
-    assert_eq!((stream[0], stream[2]), (read.stream_groups[0].resolver.map(|r| r.0), None));
+    assert_eq!(stream[0], read.stream_groups[0].resolver.map(|r| r.0));
     assert_ne!(stream[0], stream[1]);
-    for id in &stream[..2] { assert_eq!(read.resolvers[&id.unwrap()], params(&["127.0.0.1:5354"])) }
+    for id in &stream { assert_eq!(read.resolvers[&id.unwrap()], params(&["127.0.0.1:5354"])) }
     assert_eq!(read.mail[0].server.resolver, read.mail[1].server.resolver);
     assert_eq!(read.resolvers[&read.mail[0].server.resolver.unwrap()], params(&["127.0.0.1:5355"]));
     assert_eq!(read.resolvers.len(), 5);
@@ -279,7 +279,7 @@ fn resolvers_are_read_as_parameters_and_built_once_per_directive() {
     assert!(!Arc::ptr_eq(http, group("own")));
     let (server, own) = (c.stream[0].resolver.as_ref().unwrap(), c.stream[1].resolver.as_ref().unwrap());
     assert!(Arc::ptr_eq(server, &c.stream[0].group.as_ref().unwrap().resolver.as_ref().unwrap().0));
-    assert!(!Arc::ptr_eq(server, own) && c.stream[2].resolver.is_none());
+    assert!(!Arc::ptr_eq(server, own));
     assert!(Arc::ptr_eq(&c.mail[0].resolver.as_ref().unwrap().0, &c.mail[1].resolver.as_ref().unwrap().0));
 }
 
