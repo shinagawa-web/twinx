@@ -605,10 +605,11 @@ pub struct ServerTls {
     #[allow(dead_code)]
     pub(crate) ktls: bool,
     pub(crate) warnings: Vec<String>,
-    pub(crate) main_logs: MainLogs,
+    pub(crate) surroundings: Surroundings,
 }
 
-type MainLogs = Arc<std::sync::OnceLock<Vec<(Arc<crate::log::Log>, usize)>>>;
+type Resolving = Option<(Arc<crate::resolver::Resolver>, Duration)>;
+type Surroundings = Arc<std::sync::OnceLock<(Vec<(Arc<crate::log::Log>, usize)>, Resolving)>>;
 
 pub use crate::conf::{BUILTIN, Stapling};
 
@@ -838,14 +839,15 @@ const LONGEST_STAPLE: usize = 0xffff - 8;
 #[derive(Debug)]
 struct Staple {
     source: Option<crate::ocsp::Source>,
+    named: bool,
     verify: bool,
     certificate: String,
-    logs: MainLogs,
+    around: Surroundings,
     state: Mutex<(Option<(Arc<rustls::sign::CertifiedKey>, i64)>, i64, bool)>,
 }
 
 impl Staple {
-    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>, logs: &MainLogs) -> Result<Option<Arc<Staple>>, String> {
+    fn new(key: &rustls::sign::CertifiedKey, stapling: &Stapling, trusted: &[CertificateDer<'static>], name: &Path, warnings: &mut Vec<String>, around: &Surroundings) -> Result<Option<Arc<Staple>>, String> {
         if let Some(file) = &stapling.file {
             let mut response = std::fs::read(file).map_err(|e| match fopen_failed_in(file, "rb", &e) {
                 Some(ssl) => format!("BIO_new_file(\"{}\") failed (SSL: {ssl})", file.display()),
@@ -854,13 +856,14 @@ impl Staple {
             if let Some(length) = crate::ocsp::length(&response) { response.truncate(length) }
             if response.len() > LONGEST_STAPLE { return Ok(None) }
             let stapled = Arc::new(rustls::sign::CertifiedKey { ocsp: Some(response), ..key.clone() });
-            return Ok(Some(Arc::new(Staple { source: None, verify: false, certificate: shown(name), logs: logs.clone(), state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
+            return Ok(Some(Arc::new(Staple { source: None, named: false, verify: false, certificate: shown(name), around: around.clone(), state: Mutex::new((Some((stapled, i64::MAX)), i64::MAX, false)) })));
         }
         let source = crate::ocsp::stapled(&key.cert, trusted, stapling.responder.as_deref(), &crate::host::Os).unwrap_or_else(|e| {
             warnings.push(format!("\"ssl_stapling\" ignored, {e} \"{}\"", shown(name)));
             None
         });
-        Ok(source.map(|source| Arc::new(Staple { source: Some(source), verify: stapling.verify, certificate: shown(name), logs: logs.clone(), state: Mutex::new((None, 0, false)) })))
+        let named = stapling.responder.as_deref().is_none_or(str::is_empty);
+        Ok(source.map(|source| Arc::new(Staple { source: Some(source), named, verify: stapling.verify, certificate: shown(name), around: around.clone(), state: Mutex::new((None, 0, false)) })))
     }
 
     fn key(self: &Arc<Self>, key: &Arc<rustls::sign::CertifiedKey>) -> Arc<rustls::sign::CertifiedKey> {
@@ -869,7 +872,11 @@ impl Staple {
         if now >= state.1 && !state.2 {
             state.2 = true;
             let (staple, key) = (self.clone(), key.clone());
-            std::thread::spawn(move || staple.refresh(&key));
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            std::thread::spawn(move || {
+                let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                staple.refresh(&key);
+            });
         }
         state.0.as_ref().filter(|s| s.1 >= now).map_or_else(|| key.clone(), |s| s.0.clone())
     }
@@ -877,8 +884,12 @@ impl Staple {
     fn refresh(&self, key: &rustls::sign::CertifiedKey) {
         let now = chrono::Utc::now().timestamp();
         let mut lines = Vec::new();
-        let fetched = self.source.as_ref().and_then(|(url, addrs, request, id, issuer)| crate::ocsp::staple((url, addrs), (request, id, issuer), self.verify, now, &mut lines));
-        crate::ocsp::log((self.logs.get().map_or(&[], Vec::as_slice), 0), &lines, Some(&self.certificate));
+        let (logs, resolver) = self.around.get().map_or((&[][..], None), |(logs, resolver)| (logs.as_slice(), resolver.as_ref()));
+        let fetched = self.source.as_ref().and_then(|(url, addrs, request, id, issuer)| {
+            let addrs = if self.named { crate::ocsp::relocated(url, addrs, resolver.map(|(r, timeout)| (r, *timeout)), &mut lines)? } else { addrs.clone() };
+            crate::ocsp::staple((url, &addrs), (request, id, issuer), self.verify, now, &mut lines)
+        });
+        crate::ocsp::log((logs, 0), &lines, Some(&self.certificate));
         let mut state = self.state.lock().unwrap();
         state.2 = false;
         let Some((response, next)) = fetched else { state.1 = now + 300; return };
@@ -1028,9 +1039,9 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Arc<Passwords>>), 
     let cas = if options.verify { ca_names(options.client_ca.as_deref())? } else { Vec::new() };
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
     let mut warnings = Vec::new();
-    let main_logs = MainLogs::default();
+    let surroundings = Surroundings::default();
     let staples = match &options.stapling {
-        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings, &main_logs)).collect::<Result<_, _>>()?,
+        Some(stapling) => loaded.iter().zip(files).map(|(k, (cert, _))| Staple::new(k, stapling, &trusted, cert, &mut warnings, &surroundings)).collect::<Result<_, _>>()?,
         None => Vec::new(),
     };
     let fixed = Fixed::stapled(fixed, staples);
@@ -1058,7 +1069,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Arc<Passwords>>), 
         crate::ktls::ask();
         config.key_log = Arc::new(crate::ktls::TrafficLog);
     }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, no_version, tls12_ticketer, ocsp: options.ocsp, ktls: options.ktls, warnings, main_logs })
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, no_version, tls12_ticketer, ocsp: options.ocsp, ktls: options.ktls, warnings, surroundings })
 }
 
 impl ServerTls {
@@ -2845,20 +2856,20 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let key = certified(vec![der(CERT)], Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap())).unwrap();
         let stapling = |file: Option<&str>, responder: Option<&str>| Stapling { verify: false, responder: responder.map(str::to_string), file: file.map(|f| dir.join(f)) };
         let mut warnings = Vec::new();
-        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap().unwrap();
+        let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[], Path::new("c.crt"), &mut warnings, &Surroundings::default()).unwrap().unwrap();
         let fixed = Fixed(vec![key.clone()], vec![Some(filed)]);
         assert_eq!(fixed.choose(&[]).unwrap().ocsp.as_deref(), Some(&b"response"[..]));
         let answer = |content: usize| [&[0x30, 0x83][..], &(content as u32).to_be_bytes()[1..], &vec![0; content]].concat();
         for (content, added, stapled) in [(65522, 0, true), (65522, 1 << 20, true), (65523, 0, false)] {
             std::fs::write(dir.join("long.der"), [answer(content), vec![0; added]].concat()).unwrap();
-            let long = Staple::new(&key, &stapling(Some("long.der"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap();
+            let long = Staple::new(&key, &stapling(Some("long.der"), None), &[], Path::new("c.crt"), &mut warnings, &Surroundings::default()).unwrap();
             assert_eq!(long.and_then(|s| s.key(&key).ocsp.clone()), stapled.then(|| answer(content)), "{content} {added}");
         }
-        assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings, &MainLogs::default()).unwrap_err().starts_with("BIO_new_file("));
+        assert!(Staple::new(&key, &stapling(Some("none"), None), &[], Path::new("c.crt"), &mut warnings, &Surroundings::default()).unwrap_err().starts_with("BIO_new_file("));
         assert!(warnings.is_empty());
-        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings, &MainLogs::default()).unwrap().is_none());
+        assert!(Staple::new(&key, &stapling(None, Some("http://127.0.0.1:1/")), &[], Path::new("/p/c.crt"), &mut warnings, &Surroundings::default()).unwrap().is_none());
         assert_eq!(warnings, ["\"ssl_stapling\" ignored, issuer certificate not found for certificate \"/p/c.crt\""]);
-        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new(), Vec::new())), verify: false, certificate: String::new(), logs: MainLogs::default(), state: Mutex::new((None, 0, false)) });
+        let fetched = Arc::new(Staple { source: Some(("http://127.0.0.1:1/".into(), Vec::new(), Vec::new(), Vec::new(), Vec::new())), named: true, verify: false, certificate: String::new(), around: Surroundings::default(), state: Mutex::new((None, 0, false)) });
         assert!(fetched.key(&key).ocsp.is_none());
         while fetched.state.lock().unwrap().2 { std::thread::yield_now(); }
         assert!(fetched.state.lock().unwrap().1 > chrono::Utc::now().timestamp());

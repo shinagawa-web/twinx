@@ -183,8 +183,9 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     let (filled, mut built) = journal_build::replay_names(journal, error, &names, ssl_build::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files).with_many_workers(config.master_process && config.workers > 1), &zones, (&groups, &stream_groups));
     let mut stapled = built.take_warnings();
     built.install(&mut config);
-    let stream_tls = config.stream.iter().filter_map(|s| s.tls.as_deref());
-    for tls in config.servers.iter().filter_map(|s| s.tls.as_ref()).chain(stream_tls) { let _ = tls.main_logs.set(main_errors.clone()); }
+    let stream_tls = config.stream.iter().filter_map(|s| Some((s.tls.as_deref()?, s.resolver.clone().map(|r| (r, s.resolver_timeout)))));
+    let http_tls = config.servers.iter().filter_map(|s| Some((s.tls.as_ref()?, s.level.resolver.clone().map(|r| (r, s.level.resolver_timeout)))));
+    for (tls, resolver) in http_tls.chain(stream_tls) { let _ = tls.surroundings.set((main_errors.clone(), resolver)); }
     match filled {
         Ok(()) => {
             config.warnings.append(&mut stapled);
