@@ -10962,7 +10962,8 @@ sub finish {
 		$r->{said} = $said;
 	}
 	$r->{got} = $status == 0 ? 'accepted'
-		: !$twinx && $r->{arg} ne '' && index($err, $r->{arg}) < 0
+		: $status != 1 << 8 ? 'ended with wait status ' . $status
+		: $r->{arg} ne '' && index($err, $r->{arg}) < 0
 			? 'refused for another reason'
 		: 'refused';
 }
