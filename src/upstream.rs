@@ -219,12 +219,15 @@ pub struct Upstream {
     pub memory: OnceLock<&'static crate::shm::Zone>,
     addrs: Vec<Box<str>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
-    state: Shared,
+    state: Arc<Shared>,
+    slots: Mutex<Vec<Weak<usize>>>,
+    placed: Option<Vec<Placed>>,
     cache: Arc<Mutex<Cache>>,
     out: AtomicUsize,
 }
 
 type Found = (SocketAddr, i64, bool);
+type Placed = (usize, Found, Arc<usize>);
 
 fn same(a: &[Found], b: &[Found]) -> bool {
     let (mut a, mut b) = (a.to_vec(), b.to_vec());
@@ -253,6 +256,7 @@ unsafe impl Sync for Zone {}
 pub struct Shared {
     state: Mutex<Vec<State>>,
     zone: OnceLock<Zone>,
+    fixed: usize,
 }
 
 pub struct Locked<'a>(&'a Shared, #[expect(dead_code)] Option<crate::shm::Locked<'a>>, MutexGuard<'a, Vec<State>>);
@@ -269,7 +273,7 @@ impl std::ops::DerefMut for Locked<'_> {
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
         let Some(Zone(_, states, _)) = self.0.zone.get() else { return };
-        unsafe { std::ptr::copy_nonoverlapping(self.2.as_ptr(), *states, self.2.len()) }
+        unsafe { std::ptr::copy_nonoverlapping(self.2.as_ptr(), *states, self.0.fixed) }
     }
 }
 
@@ -279,7 +283,8 @@ pub fn now() -> u64 {
 
 impl Shared {
     pub fn new(weights: impl Iterator<Item = i64>) -> Shared {
-        Shared { state: Mutex::new(weights.map(|effective| State { effective, ..State::default() }).collect()), zone: OnceLock::new() }
+        let state: Vec<State> = weights.map(|effective| State { effective, ..State::default() }).collect();
+        Shared { fixed: state.len(), state: Mutex::new(state), zone: OnceLock::new() }
     }
 
     pub fn share(&self, name: &str) -> Result<(), String> {
@@ -300,7 +305,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         let held = self.zone.get().map(|Zone(lock, states, _)| {
             let held = lock.lock();
-            unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
+            unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), self.fixed) }
             held
         });
         Locked(self, held, state)
@@ -309,9 +314,9 @@ impl Shared {
 
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
-        let state = Shared::new(peers.iter().map(|p| p.weight));
+        let state = Arc::new(Shared::new(peers.iter().map(|p| p.weight)));
         let addrs = peers.iter().map(|p| p.addr.to_string().into()).collect();
-        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, cache: Arc::default() }
+        Upstream { addrs, name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: OnceLock::new(), resolved: RwLock::default(), out: AtomicUsize::new(0), state, slots: Mutex::default(), placed: None, cache: Arc::default() }
     }
 
     pub fn addr_text(&self, i: usize) -> &str {
@@ -335,11 +340,40 @@ impl Upstream {
         let mut up = Upstream::new(peers);
         (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
         up.cache = self.cache.clone();
+        up.state = self.state.clone();
+        up.placed = Some(self.place(resolved));
         up.balance = match &self.balance {
             Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap_or_default()),
             b => b.clone(),
         };
         up
+    }
+
+    fn place(&self, resolved: &[Vec<Found>]) -> Vec<Placed> {
+        let previous = self.renewed();
+        let mut left = previous.as_ref().and_then(|u| u.placed.clone()).unwrap_or_default();
+        let (mut state, mut slots) = (self.lock(), self.slots.lock().unwrap());
+        let found = resolved.iter().enumerate().flat_map(|(r, found)| found.iter().map(move |&f| (r, f)));
+        found.map(|(r, f)| {
+            if let Some(at) = left.iter().position(|p| (p.0, p.1) == (r, f)) { return left.swap_remove(at) }
+            let free = slots.iter().position(|s| s.strong_count() == 0).unwrap_or(slots.len());
+            let slot = Arc::new(self.state.fixed + free);
+            let fresh = State { effective: f.1, ..State::default() };
+            if free == slots.len() {
+                slots.push(Arc::downgrade(&slot));
+                state.push(fresh);
+            } else {
+                (slots[free], state[*slot]) = (Arc::downgrade(&slot), fresh);
+            }
+            (r, f, slot)
+        }).collect()
+    }
+
+    fn slot(&self, i: usize) -> usize {
+        match &self.placed {
+            Some(placed) if i >= self.state.fixed => *placed[i - self.state.fixed].2,
+            _ => i,
+        }
     }
 
     pub fn keep_resolved(self: &Arc<Self>, log: bool) -> Vec<tokio::task::JoinHandle<()>> {
@@ -438,14 +472,14 @@ impl Upstream {
         let single = self.peers.len() == 1;
         let now = now();
         [false, true].into_iter().find_map(|backup| {
-            let stuck = hint.and_then(|h| self.peers.iter().position(|p| p.backup == backup && sticky_id(p) == h)).filter(|&i| !tried[i] && self.stickable(i, &state[i], now));
+            let stuck = hint.and_then(|h| self.peers.iter().position(|p| p.backup == backup && sticky_id(p) == h)).filter(|&i| !tried[i] && self.stickable(i, &state[self.slot(i)], now));
             if let Some(i) = stuck {
                 let weights: i64 = self.peers.iter().filter(|p| p.backup == backup).map(|p| p.weight).sum();
-                if single || state[i].current <= self.peers[i].weight - weights { return self.chosen(i, &mut state, tried, now) }
+                if single || state[self.slot(i)].current <= self.peers[i].weight - weights { return self.chosen(i, &mut state, tried, now) }
             }
             let (mut best, mut total): (Option<(usize, i64)>, i64) = (None, 0);
             for (i, p) in self.peers.iter().enumerate().filter(|(i, p)| p.backup == backup && !p.down && (single || !tried[*i])) {
-                let s = &mut state[i];
+                let s = &mut state[self.slot(i)];
                 if !single && p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout { continue; }
                 if p.max_conns > 0 && s.conns >= p.max_conns { continue; }
                 s.current += s.effective;
@@ -454,8 +488,8 @@ impl Upstream {
                 if best.is_none_or(|(_, current)| s.current > current) { best = Some((i, s.current)); }
             }
             let b = stuck.or(best.map(|b| b.0))?;
-            (state[b].current, state[b].conns) = (state[b].current - total, state[b].conns + 1);
-            if now.saturating_sub(state[b].checked) > self.peers[b].fail_timeout { state[b].checked = now; }
+            (state[self.slot(b)].current, state[self.slot(b)].conns) = (state[self.slot(b)].current - total, state[self.slot(b)].conns + 1);
+            if now.saturating_sub(state[self.slot(b)].checked) > self.peers[b].fail_timeout { state[self.slot(b)].checked = now; }
             tried[b] = true;
             Some(b)
         })
@@ -490,7 +524,7 @@ impl Upstream {
             if matches!(self.balance, Balance::RoundRobin) { return self.pick_stuck(tried, Some(hint)) }
             let found = self.peers.iter().position(|p| !p.backup && sticky_id(p) == hint);
             let (mut state, now) = (self.lock(), now());
-            if let Some(i) = found.filter(|&i| !tried[i] && !self.peers[i].backup && self.stickable(i, &state[i], now)) { return self.chosen(i, &mut state, tried, now) }
+            if let Some(i) = found.filter(|&i| !tried[i] && !self.peers[i].backup && self.stickable(i, &state[self.slot(i)], now)) { return self.chosen(i, &mut state, tried, now) }
         }
         match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Random(two) => self.random(tried, hashed, two), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
     }
@@ -506,8 +540,8 @@ impl Upstream {
     }
 
     fn chosen(&self, i: usize, state: &mut [State], tried: &mut [bool], now: u64) -> Option<usize> {
-        state[i].conns += 1;
-        if now.saturating_sub(state[i].checked) > self.peers[i].fail_timeout { state[i].checked = now; }
+        state[self.slot(i)].conns += 1;
+        if now.saturating_sub(state[self.slot(i)].checked) > self.peers[i].fail_timeout { state[self.slot(i)].checked = now; }
         tried[i] = true;
         Some(i)
     }
@@ -520,7 +554,7 @@ impl Upstream {
             if h.tries > 20 { drop(state); return self.pick(tried) } h.hash = h.addr.iter().fold(h.hash, |hash, b| (hash * 113 + u64::from(*b)) % 6271);
             let mut w = (h.hash % total) as i64;
             let i = primary.iter().copied().find(|i| { w -= self.peers[*i].weight; w < 0 }).unwrap_or(primary[0]);
-            if !tried[i] && self.usable(i, &state[i], now) { return self.chosen(i, &mut state, tried, now) } h.tries += 1;
+            if !tried[i] && self.usable(i, &state[self.slot(i)], now) { return self.chosen(i, &mut state, tried, now) } h.tries += 1;
         }
     }
 
@@ -535,13 +569,13 @@ impl Upstream {
                     let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
                     let (mut best, mut sum): (Option<(usize, i64)>, i64) = (None, 0);
                     for &i in primary.iter().filter(|&&i| !tried[i] && self.peers[i].name == *name) {
-                        if !self.usable(i, &state[i], now) { continue }
-                        let (p, s) = (&self.peers[i], &mut state[i]);
+                        if !self.usable(i, &state[self.slot(i)], now) { continue }
+                        let (p, s) = (&self.peers[i], &mut state[self.slot(i)]);
                         (s.current, sum) = (s.current + s.effective, sum + s.effective);
                         s.effective += (s.effective < p.weight) as i64;
                         if best.is_none_or(|(_, current)| s.current > current) { best = Some((i, s.current)) }
                     }
-                    if let Some((b, _)) = best { state[b].current -= sum; return self.chosen(b, &mut state, tried, now) }
+                    if let Some((b, _)) = best { state[self.slot(b)].current -= sum; return self.chosen(b, &mut state, tried, now) }
                     h.hash = h.hash.wrapping_add(1);
                 }
                 _ => {
@@ -552,7 +586,7 @@ impl Upstream {
                     h.rehash += 1;
                     let mut w = (h.hash % total) as i64;
                     let i = primary.iter().copied().find(|i| { w -= self.peers[*i].weight; w < 0 }).unwrap_or(primary[0]);
-                    if !tried[i] && self.usable(i, &state[i], now) { return self.chosen(i, &mut state, tried, now) }
+                    if !tried[i] && self.usable(i, &state[self.slot(i)], now) { return self.chosen(i, &mut state, tried, now) }
                 }
             }
             h.tries += 1;
@@ -570,10 +604,10 @@ impl Upstream {
             let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
             let mut w = (u64::from(u32::from_le_bytes(random)) % total) as i64;
             let i = (0..self.peers.len()).find(|&i| { w -= self.peers[i].weight; w < 0 }).unwrap_or(0);
-            if !tried[i] && self.usable(i, &state[i], now) && prev != Some(i) {
+            if !tried[i] && self.usable(i, &state[self.slot(i)], now) && prev != Some(i) {
                 match prev {
                     None if two => prev = Some(i),
-                    Some(q) if i128::from(state[i].conns as i64) * i128::from(self.peers[q].weight) > i128::from(state[q].conns as i64) * i128::from(self.peers[i].weight) => return self.chosen(q, &mut state, tried, now),
+                    Some(q) if i128::from(state[self.slot(i)].conns as i64) * i128::from(self.peers[q].weight) > i128::from(state[self.slot(q)].conns as i64) * i128::from(self.peers[i].weight) => return self.chosen(q, &mut state, tried, now),
                     _ => return self.chosen(i, &mut state, tried, now),
                 }
             }
@@ -585,18 +619,18 @@ impl Upstream {
     fn least_conn(&self, tried: &mut [bool]) -> Option<usize> {
         if self.peers.len() == 1 { return self.pick(tried) } let (mut state, now) = (self.lock(), now());
         [false, true].into_iter().find_map(|backup| {
-            let candidates: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried[i] && self.usable(i, &state[i], now)).collect();
-            let load = |i: usize, of: usize| state[i].conns as i64 * self.peers[of].weight;
+            let candidates: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried[i] && self.usable(i, &state[self.slot(i)], now)).collect();
+            let load = |i: usize, of: usize| state[self.slot(i)].conns as i64 * self.peers[of].weight;
             let first = *candidates.iter().min_by(|&&a, &&b| load(a, b).cmp(&load(b, a)))?;
             let ties: Vec<usize> = candidates.into_iter().filter(|&i| load(i, first) == load(first, i)).collect();
             let (mut best, mut total) = (first, 0);
             for &i in ties.iter().filter(|_| ties.len() > 1) {
-                let (p, s) = (&self.peers[i], &mut state[i]);
+                let (p, s) = (&self.peers[i], &mut state[self.slot(i)]);
                 (s.current, total) = (s.current + s.effective, total + s.effective);
                 s.effective += (s.effective < p.weight) as i64;
-                if state[i].current > state[best].current { best = i; }
+                if state[self.slot(i)].current > state[self.slot(best)].current { best = i; }
             }
-            state[best].current -= total;
+            state[self.slot(best)].current -= total;
             self.chosen(best, &mut state, tried, now)
         })
     }
@@ -614,9 +648,13 @@ impl Upstream {
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
+        if self.peers.len() == 1 && (self.placed.is_some() || !self.resolving.is_empty()) {
+            self.lock()[self.slot(i)].fails = 0;
+            return false
+        }
         if !failed && self.lone() { return false }
         let mut state = self.lock();
-        let (p, s) = (&self.peers[i], &mut state[i]);
+        let (p, s) = (&self.peers[i], &mut state[self.slot(i)]);
         if !failed {
             if s.accessed < s.checked { s.fails = 0; }
             return false;
@@ -700,7 +738,7 @@ pub struct Held(Arc<Upstream>, usize, Option<(String, bool, String)>);
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.out.fetch_sub(1, Ordering::Relaxed);
-        if !self.0.uncounted() { self.0.lock()[self.1].conns -= 1; }
+        if !self.0.uncounted() { self.0.lock()[self.0.slot(self.1)].conns -= 1; }
         if let (Some(l), Some((id, create, sid))) = (&self.0.sticky_learn, self.2.take()) { l.learn(&id, create, &sid) }
     }
 }
