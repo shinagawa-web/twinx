@@ -57,6 +57,7 @@ END
 
 my $d = $t->testdir();
 my $count = 0;
+my $probe = qr/GET \/off\/probe .*?\x0d\x0a\x0d\x0a/s;
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
@@ -80,7 +81,7 @@ is($r{body}, 'abcd', 'length, part of the body, body passed on');
 is($r{client}, 'closed', 'length, rest after the answer, client connection');
 is($r{body}, 'abcd', 'length, rest after the answer, body passed on');
 
-%r = ask('/off/', $length . 'abcdefghij');
+%r = ask('/off/', $length . 'abcdefghij', undef, 'open');
 is($r{answer}, '200 SEEN', 'length, whole body, answer');
 is($r{client}, 'open', 'length, whole body, client connection');
 is("$r{server} $r{body}", 'open abcdefghij', 'length, whole body, server connection');
@@ -94,7 +95,7 @@ is($r{body}, "4\r\nabcd\r\n", 'chunked, part of the body, body passed on');
 %r = ask('/off/', $chunked . "4\r\nabcd\r\n", "2\r\nef\r\n0\r\n\r\n");
 is($r{body}, "4\r\nabcd\r\n", 'chunked, rest after the answer, body passed on');
 
-%r = ask('/off/', $chunked . "4\r\nabcd\r\n0\r\n\r\n");
+%r = ask('/off/', $chunked . "4\r\nabcd\r\n0\r\n\r\n", undef, 'open');
 is($r{client}, 'open', 'chunked, whole body, client connection');
 is("$r{server} $r{body}", 'open abcd', 'chunked, whole body, server connection');
 
@@ -106,12 +107,13 @@ is($r{server}, 'closed', 'error, part of the body, server connection');
 is($r{answer}, '', 'buffering, part of the body, no answer');
 is($r{server}, 'none', 'buffering, part of the body, no server connection');
 
-%r = ask('/on/', $length . 'abcd', 'efghij');
+%r = ask('/on/', $length . 'abcd', 'efghij', 'open');
 is($r{answer}, '200 SEEN', 'buffering, rest sent, answer');
 is($r{client}, 'open', 'buffering, rest sent, client connection');
 is("$r{server} $r{body}", 'open abcdefghij', 'buffering, rest sent, server connection');
 
-%r = ask('/on/', $chunked . "4\r\nabcd\r\n", "2\r\nef\r\n0\r\n\r\n");
+%r = ask('/on/', $chunked . "4\r\nabcd\r\n", "2\r\nef\r\n0\r\n\r\n",
+	'open');
 is("$r{server} $r{body}", 'open abcdef', 'buffering, chunked, server connection');
 
 undef $t;
@@ -120,26 +122,41 @@ sub ask {
 	my ($uri, $first, $rest, $expect) = @_;
 	my $n = ++$count;
 
+	$expect = 'closed' unless defined $expect;
+
 	local $SIG{PIPE} = 'IGNORE';
 
-	my $s = IO::Socket::INET->new(
-		Proto => 'tcp',
-		PeerAddr => '127.0.0.1:' . port(8080)
-	)
+	my $s = connect_to(port(8080))
 		or return (answer => '', client => 'none', server => 'none', body => '');
 
 	$s->syswrite("POST $uri?$n HTTP/1.1\r\nHost: localhost\r\n$first");
 
 	my ($got, $client) = ('', 'open');
 
-	read_some($s, \$got, \$client, 0.4);
+	if ($expect eq 'closed') {
+		read_some($s, \$got, \$client, 10);
 
-	if (defined $rest) {
-		$s->syswrite($rest);
+	} elsif ($expect eq 'none' || defined $rest) {
 		read_some($s, \$got, \$client, 0.4);
 	}
 
-	my $tries = defined $expect && $expect eq 'none' ? 40 : 500;
+	if (defined $rest) {
+		$s->syswrite($rest);
+	}
+
+	if ($expect eq 'open') {
+		read_some($s, \$got, \$client, 10, qr/SEEN$/);
+
+		my $next = '';
+		probe($s, \$next, \$client) if $client eq 'open';
+	}
+
+	if ($client eq 'closed' && (my $c = connect_to(port(8080)))) {
+		my ($next, $state) = ('', 'open');
+		probe($c, \$next, \$state);
+	}
+
+	my $tries = $expect eq 'none' ? 40 : 500;
 
 	for (1 .. $tries) {
 		last if -s "$d/state$n";
@@ -155,10 +172,29 @@ sub ask {
 		client => $client, server => $server, body => $body);
 }
 
-sub read_some {
-	my ($s, $got, $client, $time) = @_;
+sub connect_to {
+	my ($port) = @_;
 
-	while ($$client eq 'open' && IO::Select->new($s)->can_read($time)) {
+	return IO::Socket::INET->new(
+		Proto => 'tcp',
+		PeerAddr => "127.0.0.1:$port"
+	);
+}
+
+sub probe {
+	my ($s, $got, $client) = @_;
+
+	$s->syswrite("GET /off/probe HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	read_some($s, $got, $client, 10, qr/PROBED$/);
+	$$client = 'no answer' if $$client eq 'open' && $$got !~ /PROBED$/;
+}
+
+sub read_some {
+	my ($s, $got, $client, $time, $end) = @_;
+
+	while ($$client eq 'open' && !(defined $end && $$got =~ $end)
+		&& IO::Select->new($s)->can_read($time))
+	{
 		$s->sysread(my $buf, 4096) or $$client = 'closed';
 		$$got .= $buf if defined $buf;
 	}
@@ -202,21 +238,31 @@ sub answer {
 		$r .= $buf;
 	}
 
+	return probed($client) if $r =~ $probe;
+
 	$r =~ /^\S+ \S*?(404)?\?(\d+) .*?\x0d\x0a\x0d\x0a(.*)$/s or return;
 
 	my ($code, $n, $body) = ($1 ? '404 Not Found' : '200 OK', $2, $3);
 
 	$client->syswrite("HTTP/1.1 $code\r\nContent-Length: 4\r\n\r\nSEEN");
 
-	while ($state eq 'open' && IO::Select->new($client)->can_read(0.7)) {
+	while ($state eq 'open' && $body !~ $probe) {
 		$client->sysread(my $buf, 4096) or $state = 'closed';
 		$body .= $buf if defined $buf;
 	}
 
+	probed($client) if $body =~ s/$probe//;
 	close $client;
 
 	open my $fh, '>', "$d/state$n.new";
 	print $fh "$state $body";
 	close $fh;
 	rename "$d/state$n.new", "$d/state$n";
+}
+
+sub probed {
+	my ($client) = @_;
+
+	$client->syswrite("HTTP/1.1 200 OK\r\nConnection: close\r\n"
+		. "Content-Length: 6\r\n\r\nPROBED");
 }
