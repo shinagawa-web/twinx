@@ -246,6 +246,9 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     let host = host::Prefixed(host::Os, disk::Configured(dir));
     let refused = |main: &[config::Directive], error: String| twinx_engine::check::refusal_noting(main, nginx_directives::Context::Main, Some((&host, &a.prefix)), &mut Vec::new()).unwrap_or(error);
     let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
+    let names = |read: &[(PathBuf, Vec<u8>)]| read.iter().map(|(f, _)| f).chain([&file]).map(|f| f.display().to_string()).collect::<std::collections::BTreeSet<_>>();
+    let mut named = names(&globals.read);
+    let _globals = twinx_engine::place::among(named.clone());
     if let Some(e) = error { return Err(refused(&globals.directives, e)) }
     let (text, _) = disk::configuration(&file).map_err(|e| conf::command_line_error(&globals.directives, &a.prefix, &host).unwrap_or(e))?;
     #[cfg(test)]
@@ -255,6 +258,8 @@ fn load_unguarded(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), S
     }
     let mut main = globals.directives;
     let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
+    named.extend(names(&parsed.read));
+    let _among = twinx_engine::place::among(named);
     main.extend(parsed.directives);
     if let Some(e) = error { return Err(refused(&main, e)) }
     parsed.warnings.iter().for_each(|w| report(config::level(w), w, Some(&a.log())));
@@ -1698,6 +1703,35 @@ mod tests {
         std::fs::write(&file, "working_directory under;\nevents { }\n").unwrap();
         assert_eq!([status(&["-p", p]), status(&["-p", beside])], [0, 1]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_error_is_named_by_nginx_text_when_a_path_holds_in() {
+        let root = std::env::temp_dir().join(format!("twinx-path-in-{}", std::process::id()));
+        let dir = root.join("sites in use");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, inner) = (dir.join("nginx.conf"), dir.join("a in b.conf"));
+        let (main, included) = (file.display(), inner.display());
+        let two = "server {\nlisten 127.0.0.1:8080;\ngzip maybe;\nkeepalive_timeout x;\n";
+        let unknown = "server {\nlisten 127.0.0.1:8080;\nreturn 200 $nosuch;\n}\n";
+        let include = "include \"a in b.conf\";\n";
+        let gzip = "invalid value \"maybe\" in \"gzip\" directive, it must be \"on\" or \"off\"";
+        for (http, text, globals, error) in [
+            (format!("{unknown}}}\n"), "", "", "unknown \"nosuch\" variable".to_string()),
+            (format!("{two}}}\n}}\n"), "", "", format!("{gzip} in {main}:5")),
+            (two.to_string(), "", "", format!("{gzip} in {main}:5")),
+            (format!("{include}}}\n"), unknown, "", "unknown \"nosuch\" variable".to_string()),
+            (format!("{include}keepalive_timeout x;\n}}\n"), "gzip maybe;\n", "", format!("{gzip} in {included}:1")),
+            ("}\n".to_string(), "worker_priority x;\nfoo;\n", "include \"a in b.conf\"; bar;", format!("\"worker_priority\" directive invalid number in {included}:1")),
+        ] {
+            std::fs::write(&file, format!("events {{ }}\nhttp {{\n{http}")).unwrap();
+            std::fs::write(&inner, text).unwrap();
+            let given = args(&strings(&["-p", dir.to_str().unwrap(), "-c", "nginx.conf", "-e", "error.log", "-g", globals])).unwrap();
+            assert_eq!(load(&given).err(), Some(error.clone()), "load {http} {text}");
+            let asked = explained(&strings(&[file.to_str().unwrap(), "GET", "http://127.0.0.1:8080/", "-g", globals]));
+            assert_eq!(asked, Err((1, error)), "explain {http} {text}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
