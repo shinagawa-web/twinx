@@ -235,6 +235,8 @@ sub start {
 		select undef, undef, undef, 0.01;
 	}
 
+	my $started = -s "$d/nginx.pid";
+
 	for (1 .. 500) {
 		kill 'TERM', $pid;
 		last if waitpid($pid, WNOHANG) != 0;
@@ -242,5 +244,5 @@ sub start {
 	}
 
 	unlink "$d/nginx.pid";
-	return 'accepted';
+	return $started ? 'accepted' : 'no pid file';
 }
