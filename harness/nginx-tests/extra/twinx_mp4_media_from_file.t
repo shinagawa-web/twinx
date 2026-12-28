@@ -43,6 +43,20 @@ http {
             sendfile on;
         }
 
+        location /below/ {
+            alias %%TESTDIR%%/;
+            mp4;
+            mp4_buffer_size 1k;
+            mp4_max_buffer_size 2228;
+        }
+
+        location /equal/ {
+            alias %%TESTDIR%%/;
+            mp4;
+            mp4_buffer_size 1k;
+            mp4_max_buffer_size 2229;
+        }
+
         location /pid {
             return 200 $pid;
         }
@@ -69,7 +83,7 @@ print $f $moov;
 close $f or die "Can't write v.mp4: $!";
 my $mtime = (stat($path))[9];
 
-$t->try_run('no mp4')->plan(56);
+$t->try_run('no mp4')->plan(61);
 
 for my $dir ('off', 'on') {
 	for (['start=298', 298, 2], ['end=2', 0, 2], ['start=3&end=5', 3, 2]) {
@@ -121,6 +135,19 @@ for my $dir ('off', 'on') {
 		close $s;
 	}
 }
+
+my $uri = 'v.mp4?start=298';
+is(length($moov) - 8, 2229, 'moov size');
+like(request('GET', "/below/$uri"), qr/^HTTP\/1.1 500 /,
+	'moov over mp4_max_buffer_size refused');
+my $r = request('GET', "/equal/$uri");
+like($r, qr/^HTTP\/1.1 200 /, 'moov of mp4_max_buffer_size taken');
+ok(substr(http_content($r), -2 * $mb) eq media(298, 2),
+	'moov of mp4_max_buffer_size media');
+my @large = grep { /moov atom is too large/ }
+	split /\n/, $t->read_file('error.log');
+like(join("\n", @large), qr/^[^\n]* \[error\] [^\n]*"\Q$path\E" mp4 moov atom is too large:2229, you may want to increase mp4_max_buffer_size, client: [^\n]* "GET \/below\/[^\n]*$/,
+	'only the refused moov logged as too large');
 
 sub request {
 	my ($method, $uri, @fields) = @_;
