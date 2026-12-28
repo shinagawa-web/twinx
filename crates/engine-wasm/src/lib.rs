@@ -238,9 +238,46 @@ const NOT_EXPLAIN_HOST: &str = "host must be an object with perhaps mtimes, an o
 
 const NOT_FILES: &str = "files must be an object that maps paths to text or bytes";
 
+fn plain(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => { parts.pop(); }
+            ".." if rooted => {}
+            _ => parts.push(part),
+        }
+    }
+    let end = if !parts.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) { "/" } else { "" };
+    format!("{}{}{end}", if rooted { "/" } else { "" }, parts.join("/"))
+}
+
+struct Named<T> {
+    given: BTreeMap<String, T>,
+    plain: BTreeMap<String, String>,
+}
+
+impl<T> Named<T> {
+    fn new(given: BTreeMap<String, T>) -> Named<T> {
+        let mut names = BTreeMap::new();
+        for key in given.keys() { names.entry(plain(key)).or_insert_with(|| key.clone()); }
+        Named { given, plain: names }
+    }
+
+    fn get(&self, path: &str) -> Option<&T> {
+        self.given.get(path).or_else(|| self.given.get(self.plain.get(&plain(path))?))
+    }
+
+    fn under(&self, dir: &str) -> impl Iterator<Item = &str> {
+        let dir = plain(dir);
+        self.plain.range(dir.clone()..).map_while(move |(k, _)| k.strip_prefix(&dir).map(|rest| (dir.is_empty(), rest))).filter(|(top, rest)| !(*top && rest.starts_with('/'))).map(|(_, rest)| rest)
+    }
+}
+
 pub struct MapFiles {
-    files: BTreeMap<String, Vec<u8>>,
-    mtimes: BTreeMap<String, i64>,
+    files: Named<Vec<u8>>,
+    mtimes: Named<i64>,
     whole: bool,
     arch: Option<String>,
     open: Cell<usize>,
@@ -249,7 +286,7 @@ pub struct MapFiles {
 
 impl MapFiles {
     pub fn new(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
-        MapFiles { files, mtimes: BTreeMap::new(), whole: false, arch: None, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
+        MapFiles { files: Named::new(files), mtimes: Named::new(BTreeMap::new()), whole: false, arch: None, open: Cell::new(0), left: Cell::new(MAX_TEXT) }
     }
 
     pub fn whole(files: BTreeMap<String, Vec<u8>>) -> MapFiles {
@@ -257,7 +294,7 @@ impl MapFiles {
     }
 
     pub fn timed(self, mtimes: BTreeMap<String, i64>) -> MapFiles {
-        MapFiles { mtimes, ..self }
+        MapFiles { mtimes: Named::new(mtimes), ..self }
     }
 
     pub fn arched(self, arch: Option<String>) -> MapFiles {
@@ -285,7 +322,7 @@ impl Files for MapFiles {
     fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
         let key = path.to_string_lossy();
         let open = OpenFile::open(&self.open).ok_or_else(|| format!("open() \"{key}\" {}", config::TOO_MANY_OPEN))?;
-        match self.files.get(key.as_ref()) {
+        match self.files.get(&key) {
             Some(text) => {
                 let left = self.left.get().checked_sub(text.len().saturating_add(READ_COST)).ok_or_else(|| format!("the configuration with \"{key}\" {}", config::TOO_LARGE))?;
                 self.left.set(left);
@@ -297,19 +334,38 @@ impl Files for MapFiles {
 
     fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, config::Unread> {
         let _open = OpenFile::open(&self.open).ok_or_else(|| config::Unread::Open(24, "Too many open files".into()))?;
-        let text = self.files.get(path.to_string_lossy().as_ref()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ => config::Unread::NotGiven })?;
+        let text = self.files.get(&path.to_string_lossy()).ok_or_else(|| match self.is_dir(path) { Ok(true) => config::Unread::Read(21, "Is a directory".into()), _ => config::Unread::NotGiven })?;
         Ok(config::first(text.clone(), limit))
     }
 
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
         let pattern = pattern.to_str()?;
-        Some(self.files.keys().filter(|p| glob_match(pattern, p)).map(PathBuf::from).collect())
+        let last = pattern.split('/').count() - 1;
+        let mut found = vec![String::new()];
+        for (i, part) in pattern.split('/').enumerate() {
+            let end = if i == last { "" } else { "/" };
+            if !part.contains(['*', '?', '[', '\\']) {
+                for name in &mut found { name.push_str(part); name.push_str(end); }
+                continue;
+            }
+            found = found.iter().flat_map(|name| {
+                let mut matched: Vec<&str> = self.files.under(name).filter_map(|rest| match rest.split_once('/') {
+                    Some((dir, _)) if i < last => Some(dir),
+                    None if i == last => Some(rest),
+                    _ => None,
+                }).filter(|n| glob_match(part, n)).collect();
+                matched.dedup();
+                matched.into_iter().map(move |n| format!("{name}{n}{end}"))
+            }).collect();
+        }
+        found.retain(|name| self.files.get(name).is_some());
+        found.sort();
+        Some(found.into_iter().map(PathBuf::from).collect())
     }
 
     fn is_dir(&self, path: &Path) -> Result<bool, config::Unread> {
         let key = path.to_string_lossy();
-        let under = format!("{}/", key.trim_end_matches('/'));
-        if self.files.contains_key(key.as_ref()) { Ok(false) } else if self.files.keys().any(|k| k.starts_with(&under)) { Ok(true) } else { Err(config::Unread::NotGiven) }
+        if self.files.get(&key).is_some() { Ok(false) } else if self.files.under(&format!("{key}/")).next().is_some() { Ok(true) } else { Err(config::Unread::NotGiven) }
     }
 
     fn complete(&self) -> bool { false }
@@ -321,7 +377,7 @@ impl Files for MapFiles {
     fn deepest(&self) -> usize { MAX_NESTED }
 
     fn mtime(&self, path: &Path) -> Option<i64> {
-        self.mtimes.get(path.to_string_lossy().as_ref()).copied()
+        self.mtimes.get(&path.to_string_lossy()).copied()
     }
 }
 
@@ -1836,6 +1892,79 @@ mod tests {
         let f = files(&["a.conf"]);
         assert!(f.read(Path::new("a.conf")).is_ok());
         assert_eq!(f.read(Path::new("b.conf")).err().unwrap(), "file \"b.conf\" was not given");
+    }
+
+    const CONF: &str = "/etc/nginx/nginx.conf";
+
+    const FORMS: [&str; 5] = ["./conf.d/", "../nginx/conf.d/", ".//conf.d//", "conf.d/./", "/etc//nginx/x/../conf.d/"];
+
+    fn included(form: &str, name: &str, given: &str, whole: bool) -> String {
+        let main = format!("include {form}{name};\nevents {{ }}\n");
+        check_json_with(&object(&[(CONF.into(), main), (given.into(), "\nbogus;\n".into())]), CONF, whole)
+    }
+
+    fn named(form: &str) -> String {
+        let file = if form.starts_with('/') { format!("{form}a.conf") } else { format!("/etc/nginx/{form}a.conf") };
+        format!(r#""error":{{"message":"unknown directive \"bogus\"","file":"{file}","line":2}}"#)
+    }
+
+    #[test]
+    fn a_plain_include_in_another_form_finds_the_file_and_names_it_as_written() {
+        for form in FORMS {
+            for whole in [false, true] {
+                let answer = included(form, "a.conf", "/etc/nginx/conf.d/a.conf", whole);
+                assert!(answer.contains(&named(form)), "{form} {whole} {answer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_in_another_form_finds_the_file_and_names_it_as_written() {
+        for form in FORMS {
+            for whole in [false, true] {
+                let answer = included(form, "*.conf", "/etc/nginx/conf.d/a.conf", whole);
+                assert!(answer.contains(&named(form)), "{form} {whole} {answer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_given_under_another_form_is_found_by_its_plain_name() {
+        for given in FORMS.map(|f| if f.starts_with('/') { format!("{f}a.conf") } else { format!("/etc/nginx/{f}a.conf") }) {
+            for name in ["a.conf", "*.conf"] {
+                for whole in [false, true] {
+                    let answer = included("conf.d/", name, &given, whole);
+                    assert!(answer.contains(&named("conf.d/")), "{given} {name} {whole} {answer}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relative_names_are_found_in_another_form() {
+        let f = files(&["conf.d/a.conf", "../x.conf"]);
+        for path in ["./conf.d/a.conf", "conf.d//a.conf", "conf.d/../conf.d/a.conf", "./../x.conf", "conf.d/../../x.conf"] { assert!(f.read(Path::new(path)).is_ok(), "{path}") }
+        assert_eq!(glob(&f, "./conf.d/*.conf"), ["./conf.d/a.conf"]);
+        assert_eq!(glob(&f, ".././*.conf"), [".././x.conf"]);
+        assert_eq!(glob(&f, "*/../conf.d//?.conf"), ["conf.d/../conf.d//a.conf"]);
+    }
+
+    #[test]
+    fn the_given_name_equal_as_text_comes_first() {
+        let f = MapFiles::new(["/c/./a", "/c/a", "/c//a"].map(|k| (k.to_string(), k.as_bytes().to_vec())).into());
+        for path in ["/c/./a", "/c/a", "/c//a"] { assert_eq!(f.bytes(Path::new(path), None), Ok(path.as_bytes().to_vec())) }
+        assert_eq!(glob(&f, "/c/*"), ["/c/a"]);
+        assert_eq!(glob(&f, "/c/./*"), ["/c/./a"]);
+    }
+
+    #[test]
+    fn other_files_directories_and_times_are_found_in_another_form() {
+        let f = files(&["/etc/nginx/tls/a.pem"]).timed([("/etc/nginx/tls/a.pem".to_string(), 7)].into());
+        for path in ["/etc/nginx/./tls/a.pem", "/etc/nginx/../nginx/tls/a.pem", "/etc/nginx//tls/a.pem"] {
+            assert_eq!((f.bytes(Path::new(path), None), f.mtime(Path::new(path)), f.is_dir(Path::new(path))), (Ok(Vec::new()), Some(7), Ok(false)), "{path}");
+        }
+        for path in ["/etc/nginx/./tls", "/etc/nginx/tls/../tls/", "/etc//nginx", "/"] { assert_eq!(f.is_dir(Path::new(path)), Ok(true), "{path}") }
+        for path in ["/etc/nginx/tls/a.pem/", "/etc/nginx/tls/a.pem/."] { assert_eq!(f.bytes(Path::new(path), None), Err(config::Unread::NotGiven), "{path}") }
     }
 
     fn object(list: &[(String, String)]) -> String {
