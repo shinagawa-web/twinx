@@ -5,6 +5,7 @@ use strict;
 
 use Test::More;
 
+use IO::Select;
 use IO::Socket::INET;
 use POSIX ();
 
@@ -32,7 +33,7 @@ http {
     uwsgi_cache_path   %%TESTDIR%%/cache  keys_zone=NAME:1m;
     uwsgi_cache        NAME;
     uwsgi_cache_key    $uri;
-    uwsgi_cache_valid  200 1s;
+    uwsgi_cache_valid  200 1m;
 
     uwsgi_param  DOCUMENT_URI  $uri;
     uwsgi_param  QUERY_STRING  $query_string;
@@ -83,6 +84,7 @@ http {
             uwsgi_pass 127.0.0.1:8081;
             uwsgi_cache_lock on;
             uwsgi_cache_lock_age 300ms;
+            uwsgi_cache_lock_timeout 3s;
         }
 
         location /range_offset {
@@ -99,19 +101,18 @@ http {
 
 EOF
 
-$t->run_daemon(\&uwsgi_daemon, port(8081));
+$t->run_daemon(\&uwsgi_daemon, port(8081), $t->testdir());
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-my $keep = 'h=Cache-Control:+max-age=60';
+my $d = $t->testdir();
+my $old = 'h=X-Accel-Expires:+@1';
 my $lm = 'h=Last-Modified:+Thu,+01+Jan+2026+00:00:00+GMT';
 
-state($_) for qw!/plain /error /error_500 /http_500 /plain_500 /updating
+state("$_?$old") for qw!/plain /error /error_500 /http_500 /plain_500 /updating
 	/background!;
-state("$_?$lm") for qw!/plain_reval /revalidate!;
-
-select undef, undef, undef, 2.5;
+state("$_?$old&$lm") for qw!/plain_reval /revalidate!;
 
 is(state('/plain?c=none'), '502 EXPIRED', 'no use_stale, error');
 is(state('/error?c=none'), 'STALE 1', 'use_stale error');
@@ -120,25 +121,22 @@ is(state('/error_500?s=500+X'), '500 EXPIRED 2',
 is(state('/plain_500?s=500+X'), '500 EXPIRED 2', 'no use_stale, 500');
 is(state('/http_500?s=500+X'), 'STALE 1', 'use_stale http_500');
 
-is(join(', ', during("/updating?$keep&d=2", '/updating')),
+is(during($d, 'updating', '/updating', '/updating'),
 	'UPDATING 1, EXPIRED 2', 'use_stale updating');
 
-is(state("/background?$keep&d=1"), 'STALE 1', 'background update');
-
-select undef, undef, undef, 2;
-
+is(state('/background'), 'STALE 1', 'background update');
 is(state('/background'), 'HIT 2', 'background update, updated');
 
-is(join(', ', during("/plain_lock?$keep&d=2", '/plain_lock')),
-	'MISS 2, MISS 1', 'no lock');
-is(join(', ', during("/lock?$keep&d=2", '/lock')), 'HIT 1, MISS 1', 'lock');
+is(during($d, 'plain', '/plain_lock', '/plain_lock'), 'MISS 2, MISS 1',
+	'no lock');
+is(locked($d, 'lock', '/lock'), 'HIT 1, MISS 1', 'lock');
 
-is(join(', ', during("/lock_timeout?$keep&d=2", '/lock_timeout')),
-	'MISS 2, MISS 1', 'lock timeout');
+is(during($d, 'timeout', '/lock_timeout', '/lock_timeout', '/lock_timeout'),
+	'MISS 2, MISS 3, MISS 1', 'lock timeout');
 is(state('/lock_timeout'), 'HIT 1', 'lock timeout, cached once');
 
-is(join(', ', during("/lock_age?$keep&d=3", "/lock_age?$keep")),
-	'MISS 2, MISS 1', 'lock age');
+is(during($d, 'age', '/lock_age', '/lock_age', '/lock_age'),
+	'MISS 2, HIT 2, MISS 1', 'lock age');
 
 is(state('/range?b=0123456789', 'Range: bytes=5-'), 'MISS 0123456789',
 	'range, no max offset');
@@ -182,17 +180,52 @@ sub state {
 	return brief(get(@_));
 }
 
-sub during {
-	my ($first, $second) = @_;
-	my $s = http_start("GET $first HTTP/1.1\r\nHost: localhost\r\n"
+sub begin {
+	my ($uri) = @_;
+	return http_start("GET $uri HTTP/1.1\r\nHost: localhost\r\n"
 		. "Connection: close\r\n\r\n");
-	select undef, undef, undef, 0.2;
-	my $r = state($second);
-	return ($r, brief(($s && http_end($s)) || ''));
+}
+
+sub end {
+	my ($s) = @_;
+	return brief(($s && http_end($s)) || '');
+}
+
+sub during {
+	my ($d, $name, $uri, @others) = @_;
+	my $s = begin("$uri?w=$name");
+	wait_file("$d/$name.got");
+	my @r = map { state($_) } @others;
+	touch("$d/$name.go");
+	return join ', ', @r, end($s);
+}
+
+sub locked {
+	my ($d, $name, $uri) = @_;
+	my $s = begin("$uri?w=$name");
+	wait_file("$d/$name.got");
+	my $other = begin($uri);
+	IO::Select->new($other)->can_read(0.5);
+	touch("$d/$name.go");
+	return join ', ', end($other), end($s);
+}
+
+sub touch {
+	my ($path) = @_;
+	open my $f, '>', $path or die "Can't create $path: $!\n";
+	close $f;
+}
+
+sub wait_file {
+	my ($path) = @_;
+	for (1 .. 500) {
+		return if -e $path;
+		select undef, undef, undef, 0.02;
+	}
 }
 
 sub uwsgi_daemon {
-	my ($port) = @_;
+	my ($port, $d) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -228,7 +261,7 @@ sub uwsgi_daemon {
 		my $pid = fork();
 
 		if (defined $pid && $pid == 0) {
-			answer($client, $n, $p{HTTP_IF_MODIFIED_SINCE} // '',
+			answer($client, $d, $n, $p{HTTP_IF_MODIFIED_SINCE} // '',
 				map { tr/+/ /; s/%(..)/chr(hex($1))/ger }
 				split /&/, $p{QUERY_STRING} // '');
 			POSIX::_exit(0);
@@ -239,19 +272,22 @@ sub uwsgi_daemon {
 }
 
 sub answer {
-	my ($client, $n, $ims, @args) = @_;
+	my ($client, $d, $n, $ims, @args) = @_;
 
-	my ($status, $body, $end, $delay, $fields) = ('200 OK', $n, '', 0, '');
+	my ($status, $body, $end, $name, $fields) = ('200 OK', $n, '', '', '');
 
 	for (@args) {
 		$status = $1 if /^s=(.*)/;
 		$body = $1 if /^b=(.*)/;
 		$end = $1 if /^c=(.*)/;
-		$delay = $1 if /^d=(.*)/;
+		$name = $1 if /^w=(.*)/;
 		$fields .= "$1\r\n" if /^h=(.*)/;
 	}
 
-	select undef, undef, undef, $delay if $delay;
+	if ($name ne '') {
+		touch("$d/$name.got");
+		wait_file("$d/$name.go");
+	}
 	return if $end eq 'none';
 
 	if ($ims ne '') {
