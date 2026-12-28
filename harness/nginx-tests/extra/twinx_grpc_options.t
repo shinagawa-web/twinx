@@ -5,6 +5,8 @@ use strict;
 
 use Test::More;
 
+use Socket qw/ inet_aton /;
+
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
@@ -37,16 +39,24 @@ my @rows = (
 		[], 'X-Peer', '127.0.0.1', 'Hello world' ],
 	[ 'grpc_bind', 'grpc_bind 127.0.0.2;',
 		[], 'X-Peer', '127.0.0.2', 'Hello world' ],
+	[ 'grpc_socket_keepalive (defaults)', '',
+		[], 'X-Keepalive', '0', 'Hello world' ],
 	[ 'grpc_socket_keepalive', 'grpc_socket_keepalive on;',
-		[], 'X-Peer', '127.0.0.1', 'Hello world' ],
+		[], 'X-Keepalive', '1', 'Hello world' ],
+	[ 'grpc_socket_keepalive off', 'grpc_socket_keepalive off;',
+		[], 'X-Keepalive', '0', 'Hello world',
+		'grpc_socket_keepalive on;' ],
 );
 
 my $locations = '';
 for my $n (0 .. $#rows) {
+	my $outer = $rows[$n][6];
+	$locations .= "        location /$n {\n            $outer\n" if $outer;
 	$locations .= "        location /$n/ {\n"
 		. "            grpc_pass 127.0.0.1:8081;\n"
 		. ($rows[$n][1] ? "            $rows[$n][1]\n" : '')
 		. "        }\n";
+	$locations .= "        }\n" if $outer;
 }
 
 $t->write_file_expand('nginx.conf', <<"END");
@@ -99,6 +109,29 @@ for my $n (0 .. $#rows) {
 	is($content, $body, "$name body");
 }
 
+sub keepalive_timer {
+	my ($peer, $local) = @_;
+	my $hex = sub {
+		my ($host, $port) = @_;
+		sprintf('%08X:%04X', unpack('V', inet_aton($host)), $port);
+	};
+	my ($from, $to) = ($hex->(@$peer), $hex->(@$local));
+	for (1 .. 200) {
+		my $timer = 'none';
+		open my $fh, '<', '/proc/net/tcp' or return 'none';
+		while (<$fh>) {
+			my @f = split;
+			next unless @f > 5 && $f[1] eq $from && $f[2] eq $to;
+			($timer) = split /:/, $f[5];
+			last;
+		}
+		return $timer eq '02' ? 1 : $timer eq '00' ? 0 : $timer
+			unless $timer eq '01';
+		select undef, undef, undef, 0.01;
+	}
+	return 'unacked';
+}
+
 sub backend {
 	my ($extra) = @_;
 
@@ -116,6 +149,9 @@ sub backend {
 		my $frames = $c->read(all => [{ fin => 4 }]);
 		my ($frame) = grep { $_->{type} eq "HEADERS" } @$frames;
 		my $sid = $frame->{sid};
+		my $ka = keepalive_timer(
+			[ $client->peerhost(), $client->peerport() ],
+			[ $client->sockhost(), $client->sockport() ]);
 
 		$c->h2_settings(0);
 		$c->h2_settings(1);
@@ -126,6 +162,7 @@ sub backend {
 				mode => 2 },
 			{ name => 'x-peer', value => $client->peerhost(),
 				mode => 2 },
+			{ name => 'x-keepalive', value => $ka, mode => 2 },
 		);
 		my @e = @$extra;
 		while (my ($k, $v) = splice(@e, 0, 2)) {
