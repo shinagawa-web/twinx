@@ -4184,6 +4184,11 @@ impl Cause {
     }
 }
 
+fn next_server(cause: Cause, (listed, timeout, spent): (&[String], Duration, Duration), sent: bool, (method, streams): (&str, bool)) -> bool {
+    let resend = || !streams && (!matches!(method, "POST" | "LOCK" | "PATCH") || Cause::Named("non_idempotent").among(listed));
+    cause.among(listed) && (timeout.is_zero() || spent < timeout) && (!sent || resend())
+}
+
 fn fastcgi_fields(lines: &crate::vars::Lines) -> Vec<Field> {
     let kept = |name: &str| !["status", "content-type", "content-length", "transfer-encoding", "connection", "keep-alive"].iter().any(|n| name.eq_ignore_ascii_case(n));
     let (mut shared, mut fields) = (None, Vec::new());
@@ -4245,9 +4250,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, seen: &mut Seen| seen.on(special(status));
-    let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
-    let within = || level.fastcgi_next_upstream_timeout.is_zero() || crate::clock::since(first) < level.fastcgi_next_upstream_timeout;
-    let next = |cond: &str, sent: bool| listed(cond) && within() && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
+    let next = |cause: Cause, sent: bool| next_server(cause, (&level.fastcgi_next_upstream, level.fastcgi_next_upstream_timeout, crate::clock::since(first)), sent, (&r.method, streams));
     let ignored = |name: &str| level.fastcgi_ignore_headers.iter().any(|i| i == name);
     let unbuffered = |head: &crate::vars::Lines| head.iter().rev().filter(|_| !ignored("x-accel-buffering")).find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
     let rate = if level.fastcgi_limit_rate.0.is_empty() { 0 } else { crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0) };
@@ -4296,7 +4299,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 timed = late;
                 seen.end(Some(if late { 504 } else { 502 }));
                 fail(cause);
-                if next(cause, false) { continue }
+                if next(Cause::Named(cause), false) { continue }
                 return gave(if late { 504 } else { 502 }, &mut seen)
             }
         } };
@@ -4461,8 +4464,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if let Some(u) = unread.as_mut().filter(|_| !whole && (ended.is_ok() || lost.is_some())) { u.cut = true; }
         stalled = late && headed_at.is_some();
         torn = level.fastcgi_keep_conn && !stalled && owed != (0, 0);
-        if late && !stalled { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &mut seen) }
-        if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &mut seen) }
+        if late && !stalled { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next(Cause::Named("timeout"), true) { continue } return gave(504, &mut seen) }
+        if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &format!("fastcgi://{}", up.peers[i].addr)); timed = true; seen.end(Some(504)); disabled(true); fail("timeout"); if next(Cause::Named("timeout"), true) { continue } return gave(504, &mut seen) }
         let (head, malformed) = match parsed.map_or_else(|| crate::fastcgi::head(&out), |h| Ok(Some(h))) { Ok(h) => { let why = invalid.as_ref().filter(|_| h.is_none()).map(|i| i.0.clone()); (h, why) } Err(why) => (None, Some(why).filter(|_| ended.is_ok() && !caught)) };
         let big = big || head.as_ref().is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = head.filter(|_| ended.is_ok() && !caught && !big);
@@ -4481,7 +4484,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let status = head.as_ref().map(|h| h.2);
         seen.end(Some(status.unwrap_or(502)));
         if status.is_some() { seen.head_at(headed_at); }
-        let again = status.filter(|&s| tries > 0 && Cause::Answered(s).among(&level.fastcgi_next_upstream) && next(&format!("http_{s}"), true));
+        let again = status.filter(|&s| tries > 0 && next(Cause::Answered(s), true));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { failed.set(Cause::Answered(s)); continue }
         if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuses(h, &seen)); }
@@ -4490,7 +4493,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             fail(cause);
             timed = false;
             if kept && cause == "error" { tries += 1; }
-            if next(cause, true) { continue }
+            if next(Cause::Named(cause), true) { continue }
             return gave(502, &mut seen)
         };
         let before = came_with(at, opening, &parts) as u64;
@@ -4596,8 +4599,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
-    let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
-    let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
+    let next = |cause: &'static str, sent: bool| next_server(Cause::Named(cause), (&level.memcached_next_upstream, level.memcached_next_upstream_timeout, first.elapsed()), sent, ("GET", false));
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else {
             if tries > 0 || !tried.contains(&true) {
@@ -4626,7 +4628,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                     disabled(true);
                     timed = late;
                     seen.end(Some(if late { 504 } else { 502 }));
-                    if more && next(if late { "timeout" } else { "error" }) { continue }
+                    if more && next(if late { "timeout" } else { "error" }, false) { continue }
                     return seen.on(special(if late { 504 } else { 502 }))
                 }
             },
@@ -4637,7 +4639,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
             timed = true;
             seen.end(Some(504));
             disabled(true);
-            if more && next("timeout") { continue }
+            if more && next("timeout", true) { continue }
             return seen.on(special(504))
         }
         let (mut buf, mut chunk, mut headed_at) = (Vec::new(), vec![0; 16384], None);
@@ -4663,20 +4665,20 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         seen.count([0, buf.len() as u64, req.len() as u64]);
         seen.end(Some(502));
         match ended {
-            Err(e) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
-            Err(e) if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::TimedOut => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; seen.end(Some(504)); disabled(true); if more && next("timeout") { continue } return seen.on(special(504)) }
+            Err(e) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response", true) { continue } return seen.on(special(502)) }
+            Err(e) if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::TimedOut => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &format!("memcached://{addr}")); timed = true; seen.end(Some(504)); disabled(true); if more && next("timeout", true) { continue } return seen.on(special(504)) }
             _ => {}
         }
         match crate::memcached::head(&buf, &key) {
-            None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); tries += usize::from(kept); if (more || kept) && next("error") { continue } return seen.on(special(502)) }
-            Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response") { continue } return seen.on(special(502)) }
+            None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); tries += usize::from(kept); if (more || kept) && next("error", true) { continue } return seen.on(special(502)) }
+            Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response", true) { continue } return seen.on(special(502)) }
             Some(crate::memcached::Head::NotFound { at }) => {
                 log_at(level, r, "info", &format!("key: \"{}\" was not found by memcached while {READING_HEAD}", crate::vars::as_text(&key)), &url);
                 seen.end(Some(404));
                 seen.head_at(headed_at);
                 disabled(false);
                 if buf.len() == at && r.method != "HEAD" { up.put(s, addr, tag) }
-                if more && next("not_found") { continue }
+                if more && next("not_found", true) { continue }
                 return seen.on(special(404));
             }
             Some(crate::memcached::Head::Value { flags, length, at }) => {
@@ -7126,9 +7128,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     };
     let (mut addrs, mut statuses, mut times, mut bytes) = no_tries();
     let (limit, first, mut failed) = (level.proxy_next_upstream_tries, crate::clock::tick_instant(), "error");
-    let (mut tries, next) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, |cond: &str| level.proxy_next_upstream.iter().any(|c| c == cond));
-    let next_status = |status: u16| level.proxy_next_upstream.iter().any(|c| c.strip_prefix("http_").is_some_and(|c| c.parse() == Ok(status)));
-    let resend = !(pass_body && unread.is_some()) && (!matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") || next("non_idempotent"));
+    let mut tries = if limit > 0 { up.tries().min(limit) } else { up.tries() };
+    let streams = pass_body && unread.is_some();
+    let next = |cause: Cause, sent: bool| next_server(cause, (&level.proxy_next_upstream, level.proxy_next_upstream_timeout, crate::clock::since(first)), sent, (&r.method, streams));
     let upgrade = r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("upgrade"));
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or(Cow::Borrowed(host), |t| t.value(r, &sent))).to_string());
@@ -7266,9 +7268,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if !(cached && closed && failure == "error") { tries -= 1; }
         let status = answer.as_ref().map(|a| a.status);
         if unanswered { listed(&mut statuses, "-") } else { listed(&mut statuses, decimal(&mut [0; 20], status.unwrap_or(502).into())) }
-        let timeout = level.proxy_next_upstream_timeout;
         let timed_out = answer.as_ref().is_some_and(|a| a.generated);
-        let again = if timed_out { next("timeout") } else { status.map_or(next(failure), |s| tries > 0 && next_status(s)) } && (timeout.is_zero() || crate::clock::since(first) < timeout) && (resend || !begun);
+        let again = if timed_out { next(Cause::Named("timeout"), begun) } else { status.map_or(next(Cause::Named(failure), begun), |s| tries > 0 && next(Cause::Answered(s), begun)) };
         match kept.filter(|_| !again) {
             Some(conn) if level.proxy_h2 => if let Some(slot) = slot.as_ref().filter(|slot| answer.as_ref().is_some_and(|a| a.rest.is_none()) && (conn.is_some() || slot.lock().unwrap().bodiless)) {
                 crate::h2::give_back(slot, (up.clone(), addr.clone(), tag, Some(level.proxy_read_timeout).filter(|t| !t.is_zero())));
