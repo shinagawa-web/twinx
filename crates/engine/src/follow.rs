@@ -294,7 +294,11 @@ fn search<'l, K: Scripted, E: At<'l, K>>(server: &'l ServerOf<K>, env: &mut E, s
                 }
                 continue
             }
-            Stop::No | Stop::Yes if env.denied() => Answer::Location(found),
+            Stop::No | Stop::Yes if going.explained && env.denied() => Answer::Location(found),
+            Stop::No | Stop::Yes if let Some(said) = env.access().filter(|_| !going.explained && server.locations[at].level.try_files.is_some()) => {
+                out.steps.push(Step::Said(said));
+                if env.denied() { Answer::Status(403) } else { Answer::Location(found) }
+            }
             Stop::No | Stop::Yes => match limited.map_or_else(|| tried(out.level, env, going, &mut out.steps), |_| None) {
                 Some(Tried::Rewritten) => {
                     rewritten(server, env, found);
@@ -1135,6 +1139,49 @@ mod tests {
             let (answer, steps, env) = followed(&conf, "/");
             assert_eq!((answer.as_str(), steps.iter().filter(|s| s.starts_with("location")).count()), ("status 500", 11), "{page}");
             assert!(env.logged.last().is_some_and(|l| l.1.starts_with("rewrite or internal redirection cycle while")), "{page}");
+        }
+    }
+
+    const RULED: &str = "location / { deny all; try_files $uri @app; } location /range { allow 10.0.0.0/8; deny all; try_files $uri @app; } location /allow { allow all; try_files $uri @app; } location /only { allow 10.0.0.0/8; try_files $uri @app; } location /any { satisfy any; deny all; try_files $uri @app; } location /anyone { satisfy any; allow all; try_files $uri @app; } location /limit { limit_except GET { deny all; } try_files $uri @app; } location /some { limit_except GET { allow 10.0.0.0/8; deny all; } try_files $uri @app; } location /page { deny all; error_page 403 = @app; try_files $uri =404; } location /if { if ($arg_a) { return 200 a; } deny all; try_files $uri @app; } location @app { return 200 app; }";
+
+    fn from(method: &str, locations: &str, target: &str, client: Option<&str>) -> (String, Vec<String>) {
+        let config = config(locations);
+        let mut env = Asked { method: method.into(), uri: target.split('?').next().unwrap().into(), target: target.into(), files: Some(Vec::new()), client: client.map(|c| c.parse().unwrap()), ..Asked::default() };
+        let f = follow(&config.servers[0], &mut env, &Steps::default());
+        let answer = match f.answer {
+            Answer::Return(code, text) => format!("{code} {}", crate::script::render(text, &env).text),
+            Answer::Status(code) => code.to_string(),
+            Answer::Location(_) => "open".into(),
+            Answer::Redirect(code, to) => format!("{code} {to}"),
+        };
+        (answer, f.steps.into_iter().filter_map(|s| match s { Step::Said(s) if s.starts_with("access ") => Some(s), _ => None }).collect())
+    }
+
+    #[test]
+    fn allow_and_deny_are_looked_at_before_try_files() {
+        let (inside, outside) = (Some("10.0.0.1"), Some("192.0.2.7"));
+        let (denied, open) = (&["access status=403"][..], &["access unevaluated"][..]);
+        for (method, target, client, answer, access) in [
+            ("GET", "/x", None, "403", denied), ("GET", "/x", inside, "403", denied),
+            ("GET", "/range", None, "open", open), ("GET", "/range", inside, "200 app", &[]), ("GET", "/range", outside, "403", denied),
+            ("GET", "/allow", None, "200 app", &[]), ("GET", "/allow", outside, "200 app", &[]),
+            ("GET", "/only", None, "200 app", &[]), ("GET", "/only", outside, "200 app", &[]),
+            ("GET", "/any", None, "open", open), ("GET", "/any", inside, "open", open), ("GET", "/anyone", None, "200 app", &[]),
+            ("GET", "/limit", None, "200 app", &[]), ("POST", "/limit", None, "403", denied),
+            ("POST", "/some", None, "open", open), ("POST", "/some", inside, "open", &[]), ("POST", "/some", outside, "403", denied),
+            ("GET", "/page", None, "200 app", denied), ("GET", "/if?a=1", None, "200 a", &[]), ("GET", "/if", None, "403", denied),
+        ] {
+            let (said, steps) = from(method, RULED, target, client);
+            assert_eq!((said.as_str(), steps.iter().map(String::as_str).collect::<Vec<_>>()), (answer, access.to_vec()), "{method} {target} {client:?}");
+        }
+    }
+
+    #[test]
+    fn a_location_without_try_files_leaves_allow_and_deny_open() {
+        for rules in ["deny all;", "allow 10.0.0.0/8; deny all;", "satisfy any; deny all;", "allow all;", "limit_except GET { deny all; }"] {
+            for (method, client) in [("GET", None), ("GET", Some("192.0.2.7")), ("GET", Some("10.0.0.1")), ("POST", None)] {
+                assert_eq!(from(method, &format!("location / {{ {rules} proxy_pass http://127.0.0.1:81; }}"), "/x", client), ("open".into(), Vec::new()), "{rules} {method} {client:?}");
+            }
         }
     }
 }

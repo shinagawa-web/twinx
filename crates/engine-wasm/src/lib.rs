@@ -1615,6 +1615,19 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_is_refused_does_not_reach_try_files() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation / {\ndeny all;\ntry_files $uri @app;\n}\nlocation /r {\nallow 10.0.0.0/8;\ndeny all;\ntry_files $uri @app;\n}\nlocation @app {\nreturn 200 app;\n}\n}\n}\n"));
+        let ask = |path: &str, client: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}","files":[]{client}}}"#));
+        let refused = r#""access status=403"],"answer":{"status":403,"text":null,"location":null}"#;
+        let app = r#""answer":{"status":200,"text":"app","location":null}"#;
+        let open = r#""not_evaluated":[{"name":"try_files","value":"$uri @app","file":"m","line":12}],"steps":["location /r","access unevaluated"],"answer":{"status":null,"text":null,"location":null},"may_differ":true"#;
+        for (path, client, expected) in [("/", "", refused), ("/r", "", open), ("/r", r#","client":"10.0.0.1""#, app), ("/r", r#","client":"192.0.2.7""#, refused)] {
+            let said = ask(path, client);
+            assert!(said.contains(expected), "{said}");
+        }
+    }
+
+    #[test]
     fn a_matching_location_if_gives_the_if_level_settings() {
         let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation /a/ {\nadd_header X loc;\nif ($arg_q) {\nroot /q;\nadd_header X if;\n}\n}\n}\n}\n"));
         let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}"}}"#));
