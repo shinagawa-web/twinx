@@ -145,14 +145,16 @@ serving's own code. For a URI that ends in \"/\", the index in effect
 (\"index default index.html\" for nginx's default) and one file line for each
 name it tries; a name that starts with \"/\" is an internal redirect to that
 URI. A method that dav_methods of the location allows says \"dav unevaluated\"
-in place of the file: its status depends on the files there. Another method
+in place of the file: its status depends on the files there. POST says
+\"file PATH status=405 when it exists\", for each name of the index too: the
+server refuses it once it has opened the file. Another method
 but GET, HEAD and POST says \"file status=405\"; alias after a
 rewrite \"file status=500\"; a root with a variable known only later \"file
 unevaluated\":
 
   root|alias FILE:LINE PATH
   index FILE:LINE NAME ...
-  file PATH
+  file PATH[ status=405 when it exists]
   internal FILE:LINE URI
   dav unevaluated
 
@@ -685,14 +687,15 @@ fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, lim
     if !matches!(r.method.as_str(), "GET" | "HEAD" | "POST") { lines.push("file status=405".into()); return lines }
     if level.alias.is_some() && r.rewritten() { lines.push("file status=500 alias where the URI was rewritten".into()); return lines }
     let path = crate::http::file_path(level, r, &l.path);
-    if !r.uri.ends_with('/') { lines.push(format!("file {}", path.display())); return lines }
+    let refused = if r.method == "POST" { " status=405 when it exists" } else { "" };
+    if !r.uri.ends_with('/') { lines.push(format!("file {}{refused}", path.display())); return lines }
     let at = level.index_written.as_ref().map_or("default", |w| &w.at);
     lines.push(format!("index {at} {}", level.index_written.as_ref().map_or("index.html", |w| &w.value)));
     for t in &level.index {
         if t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))) { lines.push("file unevaluated".into()); continue }
         let name = t.render(r, &Sent::default());
         if name.starts_with('/') { lines.push(format!("internal {at} {name}")); break }
-        lines.push(format!("file {}", path.join(&name).display()));
+        lines.push(format!("file {}{refused}", path.join(&name).display()));
     }
     lines
 }
@@ -1643,7 +1646,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(last, ["rewrite t:5 /l/f -> /a/f (last)".to_string(), "location t:4 /a/".into(), format!("alias t:4 {d}/"), format!("file {d}/f")]);
         assert_eq!(broken, ["rewrite t:6 /b/f -> /b/f (break)", "try_files t:6 status=500 alias where the URI was rewritten"]);
-        assert_eq!(limited, ["limit_except t:7 (GET) applies".to_string(), format!("root t:3 {d}"), format!("file {d}/e/x")]);
+        assert_eq!(limited, ["limit_except t:7 (GET) applies".to_string(), format!("root t:3 {d}"), format!("file {d}/e/x status=405 when it exists")]);
         assert_eq!(unnamed, ["try_files t:8 /none @no -> @no (fallback)"]);
         assert_eq!(put, [format!("try_files t:9 $uri $uri/ =404 -> / (file {d}/)")]);
     }
@@ -2063,6 +2066,26 @@ mod tests {
         assert!(last("PUT", "/var/f").unwrap().starts_with("root "));
         let gif = explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "PUT", "http://a:8080/gif/f", &[]);
         assert!(gif.last().unwrap().starts_with("empty_gif ") && gif.last().unwrap().ends_with("status=405"), "{gif:?}");
+    }
+
+    #[test]
+    fn says_that_a_post_to_a_file_that_exists_is_refused() {
+        let conf = "root /srv;\nlocation / { }\nlocation /ix/ {\nindex a.html b.html /fallback;\n}\nlocation /al/ {\nalias /data/;\n}\nlocation /dav/ { dav_methods PUT DELETE MKCOL COPY MOVE; }\nlocation /le/ {\nlimit_except GET {\nallow all;\n}\n}\nlocation /var/ { root /srv/$request_id; }\nlocation /iv/ { index $request_id b.html; }";
+        for (method, refused) in [("GET", ""), ("HEAD", ""), ("POST", " status=405 when it exists")] {
+            let said = |path: &str| files_of(conf, method, &format!("http://a:8080{path}"));
+            for (path, root, file) in [("/f", "root t:4 /srv", "/srv/f"), ("/al/f", "alias t:10 /data/", "/data/f"), ("/dav/f", "root t:4 /srv", "/srv/dav/f"), ("/le/f", "root t:4 /srv", "/srv/le/f")] {
+                assert_eq!(said(path), [root.to_string(), format!("file {file}{refused}")], "{method} {path}");
+            }
+            assert_eq!(said("/ix/"), [
+                "root t:4 /srv".to_string(), "index t:7 a.html b.html /fallback".into(),
+                format!("file /srv/ix/a.html{refused}"), format!("file /srv/ix/b.html{refused}"), "internal t:7 /fallback".into(),
+            ], "{method}");
+            assert_eq!(said("/al/"), ["alias t:10 /data/".to_string(), "index default index.html".into(), format!("file /data/index.html{refused}")], "{method}");
+            assert_eq!(said("/var/f").pop().unwrap(), "file unevaluated", "{method}");
+            assert_eq!(said("/iv/")[2..], ["file unevaluated".to_string(), format!("file /srv/iv/b.html{refused}")], "{method}");
+            let limited = explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), method, "http://a:8080/le/f", &[]);
+            assert_eq!(limited.contains(&"limit_except t:14 (GET) applies".to_string()), method == "POST", "{limited:?}");
+        }
     }
 
     #[test]
