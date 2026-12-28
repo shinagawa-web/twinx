@@ -47,7 +47,6 @@ const REQUEST_REJECTED: u32 = 0x10b;
 const DECOMPRESSION_FAILED: u32 = 0x200;
 const ENCODER_STREAM_ERROR: u32 = 0x201;
 const MAX_TABLE_CAPACITY: usize = 4096;
-const MAX_BLOCKED_STREAMS: usize = 16;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
 static HOST_KEY: Mutex<[u8; 32]> = Mutex::new([0; 32]);
@@ -837,13 +836,13 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let addrs: crate::h2::Addrs = (listen, local, (peer, number), Some(Arc::new(session)));
     if data.alpn == HQ { return hq(config, conn, addrs, seat).await }
     let Ok(mut control) = conn.open_uni().await else { return };
+    let level = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
     let mut settings = vec![CONTROL];
     let mut values = Vec::new();
-    for v in [1, MAX_TABLE_CAPACITY as u64, 7, MAX_BLOCKED_STREAMS as u64] { varint(&mut values, v); }
+    for v in [1, MAX_TABLE_CAPACITY as u64, 7, level.http3_max_concurrent_streams.min(quinn::VarInt::MAX.into_inner())] { varint(&mut values, v); }
     frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
-    let level = &crate::http::server_when_read(&config, listen, addrs.3.as_deref(), None).level;
-    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), critical: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), max_blocked: level.http3_max_concurrent_streams, critical: Cell::new(0), count: Rc::default(), limits: level.large_header_buffers, headers: level.max_headers, timeout: level.client_header_timeout, conn: conn.clone(), config: config.clone(), addrs, early });
     session.count.add(settings.len(), 0);
     let (peers, uni_session) = (conn.clone(), session.clone());
     crate::clock::spawn_local(async move {
@@ -1627,7 +1626,8 @@ struct Session {
     table: RefCell<Table>,
     grew: Notify,
     decoder: RefCell<Option<Rc<Outbox>>>,
-    blocked: Cell<usize>,
+    blocked: Cell<u64>,
+    max_blocked: u64,
     critical: Cell<u8>,
     count: Rc<Count>,
     limits: (usize, usize),
@@ -1740,7 +1740,7 @@ impl Session {
     }
 
     async fn grown(&self, required: u64, recv: &mut RecvStream, wait: &mut Wait) -> Result<bool, Broken> {
-        if self.blocked.get() == MAX_BLOCKED_STREAMS {
+        if self.blocked.get() == self.max_blocked {
             self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
             return Err(Broken::Field(DECOMPRESSION_FAILED));
         }
