@@ -8,7 +8,7 @@ use Test::More;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx;
+use Test::Nginx qw/ :DEFAULT http_end /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -34,8 +34,8 @@ http {
     proxy_buffers 4 1k;
 
     upstream u {
-        server 127.0.0.1:8081 max_fails=0;
-        server 127.0.0.1:8081 max_fails=0;
+        server 127.0.0.1:8082 max_fails=0;
+        server 127.0.0.1:8081 backup;
     }
 
     server {
@@ -87,21 +87,21 @@ http {
 
         location /rate {
             proxy_pass http://127.0.0.1:8081;
-            proxy_limit_rate 4000;
+            proxy_limit_rate $arg_rate;
         }
         location /rate/off {
             proxy_pass http://127.0.0.1:8081;
-            proxy_limit_rate 4000;
+            proxy_limit_rate $arg_rate;
             proxy_buffering off;
         }
         location /rate/ignore {
             proxy_pass http://127.0.0.1:8081;
-            proxy_limit_rate 4000;
+            proxy_limit_rate $arg_rate;
             proxy_ignore_headers X-Accel-Buffering;
         }
         location /rate/ignore/off {
             proxy_pass http://127.0.0.1:8081;
-            proxy_limit_rate 4000;
+            proxy_limit_rate $arg_rate;
             proxy_buffering off;
             proxy_ignore_headers X-Accel-Buffering;
         }
@@ -120,30 +120,39 @@ http {
 END
 
 $t->run_daemon(\&http_daemon, port(8081));
+$t->run_daemon(\&http_daemon, port(8082));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->waitforsocket('127.0.0.1:' . port(8082));
 
-is(post('/'), 'POST length=5 body=hello', 'on');
-is(post('/off'), 'POST length=5 body=', 'off');
-is(post('/off/length'), 'POST length= body=', 'off, no length');
-is(post('/off/other'), 'POST length=7 body=', 'off, other length');
-is(post('/off/unbuffered'), 'POST length=5 body=', 'off, not buffered');
-is(post('/off/get'), 'GET length=5 body=', 'off, other method');
-is(post('/off/set'), 'POST length=3 body=own', 'off, proxy_set_body');
-is(post('/off/headers'), 'POST length=5 body=', 'off, no header fields');
-is(post('/off', ''), 'POST length=0 body=', 'off, length 0');
-is(post('/off/next'), 'POST length=5 body=', 'off, next server');
-is(chunked('/'), 'POST length=5 body=hello', 'on, chunked');
-is(chunked('/off'), 'POST length=5 body=', 'off, chunked');
+is(answer(post('/')), 'POST length=5 body=hello', 'on');
+is(answer(chunked('/')), 'POST length=5 body=hello', 'on, chunked');
 
-is(limited('/rate?b=', 8000), 'limited', 'buffering');
-is(limited('/rate/off?b=', 8000), 'not limited', 'no buffering');
-is(limited('/rate?b=no', 8000), 'not limited', 'X-Accel-Buffering no');
-is(limited('/rate/off?b=yes', 8000), 'limited', 'X-Accel-Buffering yes');
-is(limited('/rate/ignore?b=no', 8000), 'limited', 'X-Accel-Buffering no, ignored');
-is(limited('/rate/ignore?b=NO', 8000), 'limited', 'X-Accel-Buffering NO, ignored');
-is(limited('/rate/ignore/off?b=yes', 8000), 'not limited',
+my @off = (
+	[post('/off'), 'POST length=5 body=', 'off'],
+	[post('/off/length'), 'POST length= body=', 'off, no length'],
+	[post('/off/other'), 'POST length=7 body=', 'off, other length'],
+	[post('/off/unbuffered'), 'POST length=5 body=', 'off, not buffered'],
+	[post('/off/get'), 'GET length=5 body=', 'off, other method'],
+	[post('/off/set'), 'POST length=3 body=own', 'off, proxy_set_body'],
+	[post('/off/headers'), 'POST length=5 body=', 'off, no header fields'],
+	[post('/off', ''), 'POST length=0 body=', 'off, length 0'],
+	[post('/off/next'), 'POST length=5 body=', 'off, next server'],
+	[chunked('/off'), 'POST length=5 body=', 'off, chunked'],
+);
+
+is(answer($_->[0]), $_->[1], $_->[2]) for @off;
+
+is(limited('/rate?rate=4000&b=', 8000), 'limited', 'buffering');
+is(complete('/rate/off?rate=500&b=', 8000), 'complete', 'no buffering');
+is(complete('/rate?rate=500&b=no', 8000), 'complete', 'X-Accel-Buffering no');
+is(limited('/rate/off?rate=4000&b=yes', 8000), 'limited', 'X-Accel-Buffering yes');
+is(limited('/rate/ignore?rate=4000&b=no', 8000), 'limited',
+	'X-Accel-Buffering no, ignored');
+is(limited('/rate/ignore?rate=4000&b=NO', 8000), 'limited',
+	'X-Accel-Buffering NO, ignored');
+is(complete('/rate/ignore/off?rate=500&b=yes', 8000), 'complete',
 	'X-Accel-Buffering yes, ignored');
-is(limited('/rate/ignore/off?b=', 8000), 'not limited', 'no buffering, ignored');
+is(complete('/rate/ignore/off?rate=500&b=', 8000), 'complete', 'no buffering, ignored');
 
 is(limited('/small?k=length', 3000), 'limited', 'small answer');
 is(limited('/small?k=chunked', 3000), 'limited', 'small answer, chunked');
@@ -153,29 +162,36 @@ is(limited('/small/timeout?k=length', 3000), 'limited', 'small answer, read time
 sub post {
 	my ($uri, $body) = @_;
 	$body = 'hello' unless defined $body;
-	return body(http("POST $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-		. 'Content-Length: ' . length($body) . "\r\n\r\n$body"));
+	return http("POST $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+		. 'Content-Length: ' . length($body) . "\r\n\r\n$body", start => 1);
 }
 
 sub chunked {
 	my ($uri) = @_;
-	return body(http("POST $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
-		. "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"));
+	return http("POST $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+		. "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", start => 1);
 }
 
-sub body {
-	my ($r) = @_;
+sub answer {
+	my ($s) = @_;
+	my $r = http_end($s);
 	return defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : undef;
+}
+
+sub complete {
+	my ($uri, $size) = @_;
+	my $r = http("GET $uri HTTP/1.0\r\nHost: localhost\r\n\r\n");
+	return defined $r && ($r =~ tr/X//) >= $size ? 'complete' : 'incomplete';
 }
 
 sub limited {
 	my ($uri, $size) = @_;
-	my $start = time();
 	my $r = http("GET $uri HTTP/1.0\r\nHost: localhost\r\n\r\n");
-	my $seconds = time() - $start;
+	my $end = time();
 
 	return 'incomplete' unless defined $r && ($r =~ tr/X//) >= $size;
-	return $seconds > 0.7 ? 'limited' : 'not limited';
+	return 'no time' unless $r =~ /^Answered: ([\d.]+)/m;
+	return $end - $1 > 0.7 ? 'limited' : 'not limited';
 }
 
 sub http_daemon {
@@ -191,27 +207,39 @@ sub http_daemon {
 		or die "Can't create listening socket: $!\n";
 
 	local $SIG{PIPE} = 'IGNORE';
-
-	my $next = 0;
+	local $SIG{CHLD} = 'IGNORE';
 
 	while (my $client = $server->accept()) {
+		next if fork();
+
 		$client->autoflush(1);
 
 		my ($method, $uri, $length, $r) = ('', '', '', '');
 
-		while (IO::Select->new($client)->can_read($r =~ /\x0d\x0a\x0d\x0a/ ? 0.2 : 3)) {
+		my $wait = 8;
+
+		while (IO::Select->new($client)->can_read($wait)) {
 			$client->sysread(my $buf, 4096) or last;
 			$r .= $buf;
-			last if $r =~ /^GET \/(rate|small).*\x0d\x0a\x0d\x0a/s;
+			next unless $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
+			my $got = length $1;
+
+			($method, $uri) = ($1, $2) if $r =~ /^(\S+) (\S+)/;
+			$length = $1 if $r =~ /^Content-Length: (\d+)/mi;
+			last if $uri =~ m!^/(rate|small)! || $got && $length && $got >= $length;
+			last if $port == port(8082);
+			$wait = 1 if $uri =~ m!^/off! && $uri ne '/off/set';
 		}
 
-		($method, $uri) = ($1, $2) if $r =~ /^(\S+) (\S+)/;
-		$length = $1 if $r =~ /^Content-Length: (\d+)/mi;
-
 		my $body = $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : '';
-		my $head = "HTTP/1.1 200 OK\r\nConnection: close\r\n";
+		my $head = "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+			. sprintf("Answered: %.3f\r\n", time());
 
-		if ($uri =~ m!^/rate!) {
+		if ($port == port(8082)) {
+			print $client "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n"
+				. "Content-Length: 0\r\n\r\n";
+
+		} elsif ($uri =~ m!^/rate!) {
 			$head .= "X-Accel-Buffering: $1\r\n" if $uri =~ /b=(\w+)/;
 			print $client "${head}Content-Length: 8000\r\n\r\n" . 'X' x 8000;
 
@@ -225,15 +253,12 @@ sub http_daemon {
 		} elsif ($uri =~ /k=length/) {
 			print $client "${head}Content-Length: 3000\r\n\r\n" . 'X' x 3000;
 
-		} elsif ($uri eq '/off/next' && !$next++) {
-			print $client "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n"
-				. "Content-Length: 0\r\n\r\n";
-
 		} else {
 			$body = "$method length=$length body=$body";
 			print $client $head . 'Content-Length: ' . length($body) . "\r\n\r\n$body";
 		}
 
 		close $client;
+		exit;
 	}
 }
