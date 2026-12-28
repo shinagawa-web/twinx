@@ -51,6 +51,16 @@ http {
             gzip_no_buffer on;
             proxy_pass http://127.0.0.1:8081/;
         }
+
+        location /buffering/ {
+            proxy_buffering on;
+            proxy_pass http://127.0.0.1:8081/;
+
+            location /buffering/on/ {
+                gzip_no_buffer on;
+                proxy_pass http://127.0.0.1:8081/;
+            }
+        }
     }
 }
 
@@ -63,8 +73,9 @@ for (1 .. 60000) {
 }
 my $last = "\nend\n";
 
-$t->run_daemon(\&http_daemon, port(8081), $first, $last);
-$t->plan(8)->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->run_daemon(\&http_daemon, port(8081), $first, $last,
+	$t->testdir());
+$t->plan(11)->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 for my $loc ('off', 'on') {
 	my $what = $loc eq 'on' ? 'gzip_no_buffer on' : 'without gzip_no_buffer';
@@ -84,12 +95,42 @@ for my $loc ('off', 'on') {
 	like($head, qr/^HTTP\/1\.1 200 /, "$what, status");
 }
 
+my $without = request('/buffering/held');
+ok($t->waitforfile($t->testdir() . '/sent'), 'proxy_buffering on, part sent');
+
+my $with = request('/buffering/on/held');
+cmp_ok(length early($with, 5000, 10), '>', 5000,
+	'proxy_buffering on, gzip_no_buffer on, compressed blocks sent early');
+is(length early($without, 0, 0), 0,
+	'proxy_buffering on, without gzip_no_buffer, nothing sent early');
+
+sub request {
+	my ($uri) = @_;
+
+	return http("GET $uri HTTP/1.1" . CRLF . "Host: localhost" . CRLF
+		. "Accept-Encoding: gzip" . CRLF
+		. "Connection: close" . CRLF . CRLF, start => 1);
+}
+
+sub early {
+	my ($s, $enough, $wait) = @_;
+
+	my $sel = IO::Select->new($s);
+	my ($buf, $body, $deadline) = ('', '', time() + $wait);
+	while (length $body <= $enough) {
+		my $left = $deadline - time();
+		last unless $sel->can_read($left > 0 ? $left : 0);
+		$s->sysread($buf, 65536, length $buf) or last;
+		($body) = $buf =~ /\x0d\x0a\x0d\x0a(.*)$/s;
+		$body = '' unless defined $body;
+	}
+	return $body;
+}
+
 sub get {
 	my ($uri) = @_;
 
-	my $s = http("GET $uri HTTP/1.1" . CRLF . "Host: localhost" . CRLF
-		. "Accept-Encoding: gzip" . CRLF
-		. "Connection: close" . CRLF . CRLF, start => 1);
+	my $s = request($uri);
 	my $sel = IO::Select->new($s);
 
 	my ($buf, $deadline) = ('', time() + 10);
@@ -116,7 +157,7 @@ sub get {
 }
 
 sub http_daemon {
-	my ($port, $first, $last) = @_;
+	my ($port, $first, $last, $dir) = @_;
 
 	my $server = IO::Socket::INET->new(
 		Proto => 'tcp',
@@ -129,12 +170,14 @@ sub http_daemon {
 
 	local $SIG{PIPE} = 'IGNORE';
 
+	my @held;
+
 	while (my $client = $server->accept()) {
 		$client->autoflush(1);
 
-		my $request = 0;
+		my $request = '';
 		while (<$client>) {
-			$request = 1;
+			$request ||= $_;
 			last if /^\x0d?\x0a?$/;
 		}
 
@@ -144,6 +187,14 @@ sub http_daemon {
 			. "Content-Type: text/html" . CRLF
 			. "Connection: close" . CRLF . CRLF
 			. $first;
+
+		if ($request =~ /held/) {
+			push @held, $client;
+			open my $fh, '>', "$dir/sent" or die "Can't create sent: $!\n";
+			close $fh;
+			next;
+		}
+
 		select(undef, undef, undef, 2);
 		print $client $last;
 		close $client;
