@@ -22,7 +22,7 @@ select STDOUT; $| = 1;
 my $big = join '', map { sprintf "%07d\n", $_ } 1 .. 131072;
 
 my $t = Test::Nginx->new()
-	->has(qw/http memcached rewrite upstream_keepalive/)->plan(14)
+	->has(qw/http memcached rewrite upstream_keepalive/)->plan(18)
 	->write_file_expand('nginx.conf', <<'END');
 
 %%TEST_GLOBALS%%
@@ -94,6 +94,22 @@ is(logged($t, 'upstream prematurely closed connection while reading upstream'),
 	1, 'cut value, error log');
 is(logged($t, 'memcached sent invalid trailer'), 0, 'no invalid trailer');
 
+my $head = 'reading response header from upstream';
+
+http_get('/wrong');
+is(trailer_phase($t, 'wrong'), $head, 'wrong trailer with the header');
+
+http_get('/wrongcut');
+is(trailer_phase($t, 'wrongcut'), $head, 'part of a wrong trailer with the header');
+
+$s = http_get('/wronglate', start => 1);
+($r) = read_until($s, qr/first-half/, 5);
+http_get('/release');
+($second) = read_until($s, qr/second-half/, 5);
+is($second, 'second-half', 'wrong trailer after the header, value');
+is(trailer_phase($t, 'wronglate'), 'reading upstream',
+	'wrong trailer after the header');
+
 sub read_until {
 	my ($s, $re, $timeout) = @_;
 	my ($got, $select, $end) = ('', IO::Select->new($s), time() + $timeout);
@@ -113,6 +129,19 @@ sub logged {
 		split /\n/, $t->read_file('error.log');
 }
 
+sub trailer_phase {
+	my ($t, $name) = @_;
+	my $end = time() + 5;
+
+	while (time() < $end) {
+		return $1 if $t->read_file('error.log') =~
+			/\[error\].* memcached sent invalid trailer while ([^,]+), .*"GET \/$name /;
+		select undef, undef, undef, 0.02;
+	}
+
+	return 'no line';
+}
+
 sub memcached_fake_daemon {
 	my ($port) = @_;
 
@@ -127,7 +156,7 @@ sub memcached_fake_daemon {
 	local $SIG{PIPE} = 'IGNORE';
 
 	my $select = IO::Select->new($server);
-	my ($accepted, %number) = (0);
+	my ($accepted, $held, %number) = (0);
 
 	while (my @ready = $select->can_read()) {
 		for my $c (@ready) {
@@ -140,7 +169,7 @@ sub memcached_fake_daemon {
 			}
 
 			my $l = <$c>;
-			next if defined $l && answer($c, $l, $number{$c});
+			next if defined $l && answer($c, $l, $number{$c}, \$held);
 			$select->remove($c);
 			close $c;
 		}
@@ -148,7 +177,7 @@ sub memcached_fake_daemon {
 }
 
 sub answer {
-	my ($c, $l, $number) = @_;
+	my ($c, $l, $number, $held) = @_;
 	my $end = CRLF . 'END' . CRLF;
 
 	return 0 unless $l =~ /^get (\/(\w+))\x0d\x0a/;
@@ -160,6 +189,23 @@ sub answer {
 		return 0 if $name eq 'cut';
 		print $c 'second-half' . $end;
 		return 1;
+	}
+
+	if ($name eq 'wronglate') {
+		print $c "VALUE $key 0 21" . CRLF . 'first-half';
+		$$held = $c;
+		return 1;
+	}
+
+	if ($name =~ /^wrong/) {
+		print $c "VALUE $key 0 5" . CRLF . 'value' . CRLF
+			. ($name eq 'wrongcut' ? 'EX' : 'EXD' . CRLF);
+		return 1;
+	}
+
+	if ($name eq 'release') {
+		print { $$held } 'second-half' . CRLF . 'EXD' . CRLF;
+		undef $$held;
 	}
 
 	my $value = $name eq 'big' ? $big : $number;
