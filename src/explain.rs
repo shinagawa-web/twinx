@@ -1809,6 +1809,26 @@ mod tests {
     }
 
     #[test]
+    fn leaves_a_variable_set_from_an_unknown_value_unevaluated() {
+        let said = |body: &str| explained(&format!("server {{ listen 80;\nlocation / {{\nset $f $request_filename;\n{body}\n}}\n}}"), "GET", "http://a/u", &[])[2..].to_vec();
+        assert_eq!(said("if ($f = \"\") {\nreturn 403;\n}\nreturn 204;"), ["if t:6 unevaluated ($f =  )", "return t:9 204"]);
+        assert_eq!(said("add_header X $f;\nreturn 204;"), ["return t:7 204".to_string(), format!("header t:6 {ADDED_FOR} unevaluated X: $f")]);
+        assert_eq!(said("return 200 $f;"), ["return t:6 unevaluated 200 $f"]);
+        assert_eq!(said("proxy_pass http://127.0.0.1:9000/$f;")[..2], ["upstream t:6 unevaluated http://127.0.0.1:9000/$f", "uri t:6 unevaluated"]);
+        assert_eq!(said("set $g x$f;\nif ($g = x) {\nreturn 403;\n}\nadd_header X $g;\nreturn 200 $g;"), [
+            "if t:7 unevaluated ($g = x)".to_string(), "return t:11 unevaluated 200 $g".into(), format!("header t:10 {ADDED_FOR} unevaluated X: $g"),
+        ]);
+    }
+
+    #[test]
+    fn knows_a_variable_set_again_from_a_known_value() {
+        let said = |body: &str| explained(&format!("server {{ listen 80;\nlocation / {{\nset $f $request_filename;\nset $g x$f;\nset $f $uri;\nset $g y$f;\n{body}\n}}\n}}"), "GET", "http://a/u", &[])[2..].to_vec();
+        assert_eq!(said("if ($f = \"\") {\nreturn 403;\n}\nif ($f = /u) {\nreturn 204;\n}"), ["if t:12 ($f = /u)", "return t:13 204"]);
+        assert_eq!(said("add_header X $f;\nadd_header Y $g;\nreturn 200 $f;"), ["return t:11 200 /u".to_string(), format!("header t:9 {ADDED_FOR} X: /u"), format!("header t:10 {ADDED_FOR} Y: y/u")]);
+        assert_eq!(said("proxy_pass http://127.0.0.1:9000$f;")[..2], ["upstream t:9 http://127.0.0.1:9000", "uri t:9 /u"]);
+    }
+
+    #[test]
     fn leaves_a_table_of_what_differs_between_requests_unevaluated() {
         let conf = "map $request_id $by { default d; }\nmap $by $twice { default d; }\nmap $uri $of { default $msec; /k known; ~^/c/(?<c>.*)$ $c; }\nmap $a $set { \"\" none; default some; }\nsplit_clients $request_id $half { 50% a; * b; }\ngeo $remote_port $g { default d; }\nserver { listen 80;\nif ($uri = /s) {\nset $a $pid;\n}\nadd_header A $by;\nadd_header B $twice;\nadd_header C $of;\nadd_header D $set;\nadd_header E $half;\nadd_header F $g;\n}";
         let known = |url: &str| explained(conf, "GET", url, &[]).into_iter().filter_map(|l| l.split_once(ADDED_FOR).filter(|(_, v)| !v.starts_with(" unevaluated")).map(|(_, v)| v.to_string())).collect::<Vec<_>>();
