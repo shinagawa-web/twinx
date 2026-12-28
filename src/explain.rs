@@ -219,7 +219,9 @@ part the location matched. When proxy_pass uses a variable that request
 processing gives later, both lines say \"unevaluated\" and the upstream line
 gives the URL as written. After a rewrite, the URI is the rewritten one, sent
 whole as serving sends it. When try_files is \"unevaluated\", the URI is too;
-otherwise the URI is the one try_files sets.
+when it falls back to a URI, the URI is that one, and when it finds a file or
+falls back to a named location, proxy_pass without a URI part still sends the
+URI as received.
 When the URL is invalid, the upstream line says \"status=500\" and why.
 
 The proxy_header lines are the request headers sent upstream, in order: one
@@ -235,10 +237,10 @@ Content-Length, Transfer-Encoding and the conditions of cache revalidation,
 which depend on the body and the cache, are not said.
 
 FILE:LINE of the fastcgi line is the fastcgi_pass directive and ADDRESS its
-address as written; twinx does not speak FastCGI, and explain says what nginx
-sends. There is one fastcgi_param line for each fastcgi_param of the location,
-or the ones it inherits when it has none, those of included files such as
-fastcgi.conf too, with FILE:LINE the directive. VALUE is the value for this
+address as written; twinx sends the request there as nginx does. There is one
+fastcgi_param line for each fastcgi_param of the location, or the ones it
+inherits when it has none, those of included files such as fastcgi.conf too,
+with FILE:LINE the directive. VALUE is the value for this
 request: $document_root is the root or the alias; $fastcgi_script_name and
 $fastcgi_path_info come from the URI as fastcgi_split_path_info splits it, with
 fastcgi_index added to a script name that ends in \"/\"; $request_method,
