@@ -1031,8 +1031,14 @@ fn check(list: &[String]) -> i32 {
     let file = PathBuf::from(file);
     let report = match read_main(&file) {
         Ok(text) => {
-            let host = host::Prefixed(host::Os, disk::Prefixed(prefix));
-            nginx_version::with(version, || if offline { report::check(&text, &file, &host.1, &host) } else { conf::check_loading(&text, &file, &host.1, &host) })
+            let files = disk::Prefixed(prefix);
+            nginx_version::with(version, || if offline {
+                let host = host::Prefixed(host::Offline, files);
+                report::check(&text, &file, &host.1, &host)
+            } else {
+                let host = host::Prefixed(host::Os, files);
+                conf::check_loading(&text, &file, &host.1, &host)
+            })
         }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 1 }
     };
@@ -1798,6 +1804,25 @@ mod tests {
             assert_eq!(asked, Err((1, error)), "explain {http} {text}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn explain_and_check_offline_read_a_file_without_its_user_or_group() {
+        let dir = std::env::temp_dir().join(format!("twinx-no-account-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = host::Host::root(&host::Os);
+        for (name, user, failed) in [("user", "twinx-no-user", "getpwnam(\"twinx-no-user\")"), ("group", "root twinx-no-group", "getgrnam(\"twinx-no-group\")")] {
+            let path = dir.join(name);
+            let text = format!("user {user};\nevents {{ }}\nhttp {{ access_log off; server {{ listen 127.0.0.1:8080; }} }}\n");
+            std::fs::write(&path, &text).unwrap();
+            let file = path.to_str().unwrap();
+            assert!(explained(&strings(&[file, "GET", "http://127.0.0.1:8080/"])).is_ok(), "{name}");
+            assert_eq!(check(&strings(&["--offline", file])), 0, "{name}");
+            assert_eq!(check(&strings(&[file])), i32::from(root), "{name}");
+            let plain = conf::check_loading(text.as_bytes(), &path, &disk::Disk, &host::Os);
+            assert_eq!(plain.error.map(|e| e.message.starts_with(&format!("{failed} failed"))), root.then_some(true), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

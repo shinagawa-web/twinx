@@ -5,8 +5,33 @@ pub struct Os;
 pub struct AsRoot;
 
 impl Host for AsRoot {
+    fn accounts(&self) -> bool { false }
     fn root(&self) -> bool { true }
     fn open_files(&self) -> Option<u64> { Os.open_files() }
+    fn cpus(&self) -> usize { Os.cpus() }
+    fn page_size(&self) -> u64 { Os.page_size() }
+    fn cacheline(&self) -> u64 { Os.cacheline() }
+    fn hostname(&self) -> Option<String> { Os.hostname() }
+    fn user(&self, name: &str) -> std::io::Result<u32> { Os.user(name) }
+    fn group(&self, name: &str) -> std::io::Result<u32> { Os.group(name) }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Os.resolve(host, port) }
+    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { Os.addrinfo(name) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { Os.trial_map(size) }
+    fn files(&self) -> &dyn crate::config::Files { Os.files() }
+}
+
+pub struct Offline;
+
+impl Host for Offline {
+    #[cfg(test)]
+    fn default_access_log(&self) -> &str { Os.default_access_log() }
+
+    fn accounts(&self) -> bool { false }
+    fn root(&self) -> bool { Os.root() }
+    fn open_files(&self) -> Option<u64> { Os.open_files() }
+    fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { Os.cannot_open(path) }
+    fn cannot_open_default(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { Os.cannot_open_default(path) }
+    fn dangles(&self, path: &std::path::Path, made: &[&std::path::Path]) -> bool { Os.dangles(path, made) }
     fn cpus(&self) -> usize { Os.cpus() }
     fn page_size(&self) -> u64 { Os.page_size() }
     fn cacheline(&self) -> u64 { Os.cacheline() }
@@ -55,6 +80,7 @@ impl<H: Host, F: crate::config::Files> Host for Prefixed<H, F> {
     #[cfg(test)]
     fn default_access_log(&self) -> &str { self.0.default_access_log() }
 
+    fn accounts(&self) -> bool { self.0.accounts() }
     fn root(&self) -> bool { self.0.root() }
     fn open_files(&self) -> Option<u64> { self.0.open_files() }
     fn cannot_open(&self, path: &std::path::Path) -> Option<(i32, &'static str)> { self.0.cannot_open(path) }
