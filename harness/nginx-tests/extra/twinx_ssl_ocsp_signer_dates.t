@@ -92,6 +92,20 @@ http {
     }
 
     server {
+        listen       127.0.0.1:8450 ssl;
+        server_name  localhost;
+
+        ssl_ocsp_responder http://127.0.0.1:8081/answer;
+    }
+
+    server {
+        listen       127.0.0.1:8451 ssl;
+        server_name  localhost;
+
+        ssl_ocsp_responder http://127.0.0.1:8081/damaged;
+    }
+
+    server {
         listen       127.0.0.1:8452 ssl;
         server_name  localhost;
 
@@ -181,8 +195,12 @@ answer($t, 'answer_future', $now + 600, $now + 3600);
 answer($t, 'answer_just_ended', $now - 3600, $now - 200);
 answer($t, 'answer_near_future', $now + 200, $now + 3600);
 
+my $damaged = $t->read_file('answer.der');
+substr($damaged, -1) ^= "\x01";
+$t->write_file('damaged.der', $damaged);
+
 $t->run_daemon(\&http_daemon, $d, port(8081));
-$t->run()->plan(9);
+$t->run()->plan(11);
 
 $t->waitforsocket("127.0.0.1:" . port(8081));
 
@@ -196,6 +214,9 @@ is(get($d, 8446), $failed, 'answer has expired');
 is(get($d, 8447), $failed, 'answer is not yet valid');
 is(get($d, 8448), '200 SUCCESS', 'answer expired less than 5 minutes ago');
 is(get($d, 8449), '200 SUCCESS', 'answer valid in less than 5 minutes');
+
+is(get($d, 8450), '200 SUCCESS', 'answer signed by the CA');
+is(get($d, 8451), $failed, 'answer with a damaged signature');
 
 my ($end, $before, $again);
 
