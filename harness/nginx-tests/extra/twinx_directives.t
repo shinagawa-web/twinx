@@ -10778,22 +10778,22 @@ my @cases = (
 		'refused', 'invalid number of arguments in "zone" directive',
 	'more_set_headers in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { more_set_headers "X: y"; } } }',
-		'unknown', '',
+		'unknown', 'unknown directive "more_set_headers"',
 	'vhost_traffic_status_zone in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { vhost_traffic_status_zone; } } }',
-		'unknown', '',
+		'unknown', 'unknown directive "vhost_traffic_status_zone"',
 	'brotli in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { brotli on; } } }',
-		'unknown', '',
+		'unknown', 'unknown directive "brotli"',
 	'modsecurity in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { modsecurity on; } } }',
-		'unknown', '',
+		'unknown', 'unknown directive "modsecurity"',
 	'geoip2 in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { geoip2 /x.mmdb { $c country; } } } }',
-		'unknown', '',
+		'unknown', 'unknown directive "geoip2"',
 );
 
-$t->plan(scalar grep { $_ ne ($serving ? 'refused' : 'unknown') }
+$t->plan(scalar grep { !$serving || $_ ne 'refused' }
 	@cases[map { 4 * $_ + 2 } 0 .. @cases / 4 - 1]);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
@@ -10801,7 +10801,7 @@ my (%passed, %total, %went);
 
 my @runs;
 while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
-	next if $verdict eq ($serving ? 'refused' : 'unknown');
+	next if $serving && $verdict eq 'refused';
 	push @runs, { name => $name, conf => $conf, verdict => $verdict,
 		text => $text,
 		arg => $verdict eq 'twinx refuses' || $serving ? '' : $text };
@@ -10838,7 +10838,7 @@ for my $r (@runs) {
 		next;
 	}
 	$total{$verdict}++;
-	if (is($got, $verdict, $name)) {
+	if (is($got, $verdict eq 'unknown' ? 'refused' : $verdict, $name)) {
 		$passed{$verdict}++;
 	} else {
 		note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
@@ -10852,7 +10852,7 @@ if ($serving) {
 		'unknown', 'refused otherwise', 'timed out');
 	diag("unknown: " . ($passed{unknown} // 0) . " of " . ($total{unknown} // 0));
 } else {
-	for my $verdict (qw/ accepted refused /) {
+	for my $verdict (qw/ accepted refused unknown /) {
 		diag("$verdict: " . ($passed{$verdict} // 0) . " of "
 			. ($total{$verdict} // 0));
 	}
