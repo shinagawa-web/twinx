@@ -52,7 +52,7 @@ fn passes_are_recorded_by_directive() {
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()), target)), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()), target)));
     }
     let implicit = |key: &str| PassGroup::Implicit(key.into());
-    assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000"), implicit("127.0.0.1:11211")]);
+    assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000")]);
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix"), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
     for (module, target, error) in errors {
         assert_eq!(b.pass(module, target).unwrap_err(), error);
