@@ -41,11 +41,8 @@ mod stream_proxy;
 mod mp4;
 mod name_constraints;
 mod ofc;
-#[allow(dead_code)]
 mod pkcs11;
 mod ocsp;
-#[allow(dead_code)]
-mod openssl_conf;
 mod resolved;
 mod resolver;
 mod rsa;
@@ -850,7 +847,6 @@ fn set_affinity(config: &conf::Config, cpus: &[usize]) {
 }
 
 fn set_environment(config: &conf::Config) {
-    crate::openssl_conf::load();
     let started = std::env::var_os("TZ");
     let mut env = config.environment(std::env::vars_os());
     env.retain(|(k, _)| k != "TZ");
