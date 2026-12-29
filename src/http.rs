@@ -1064,15 +1064,15 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
-    let (server, (level, short, asked)) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
+    let (server, (level, short, asked)) = short::found(config, addrs.0, buf)?;
     let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
     if !stays() { return None }
     let proxied = matches!(short, Short::Proxy(_));
     let (went, size) = match short {
         Short::Proxy(direct) => {
             let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
-            direct.pass(level, (buf, asked.line), stream, timer, begin, stays).await?
+            direct.pass(level, (buf, &asked, addrs.2.0), stream, timer, begin, stays).await?
         }
         _ => short.send(level, &asked, stream).await?,
     };
@@ -1152,8 +1152,10 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            let short = if shortens && read_on && !in_pieces {
-                short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected, started), (&mut fresh, &mut phase, &mut timer)).await
+            let ready = shortens && read_on && (!in_pieces || !pipelined && buf.ends_with(b"\r\n\r\n"));
+            let fits = ready && (buf.len() <= default.level.header_buffer || overflow(&buf, default.level.header_buffer, &mut Scan::default(), buffers).is_ok());
+            let short = if fits {
+                short_answer(config, (listen, local, peer), &mut stream, (&buf, requests, connected, started), (&mut fresh, &mut phase, &mut timer)).await
             } else { None };
             if let Some(Err(begun)) = short { ahead = Some(begun); } else if let Some(Ok((level, sent))) = short {
                 recycle(std::mem::take(&mut buf));
