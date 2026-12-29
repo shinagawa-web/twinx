@@ -1,5 +1,5 @@
 mod short;
-pub use short::Short;
+pub use short::{Ahead, Short};
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -992,6 +992,7 @@ struct Asked {
     started: crate::clock::Stamp,
     pipelined: bool,
     phase: Phase,
+    ahead: Option<Box<Ahead>>,
 }
 
 #[derive(Default)]
@@ -1063,14 +1064,25 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
+async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant), (phase, timer): (&mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
     let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
-    if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
-    let left = short.send(stream).await?;
-    if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
-    let (mut phase, _busy) = (Phase::default(), Busy::new());
+    let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
+    if !stays() { return None }
+    let left = match short {
+        Short::Text(text) => {
+            let left = text.send(stream).await?;
+            if left.is_empty() { crate::shm::count(Stat::Requests); return Some(Ok((level, true))) }
+            left
+        }
+        Short::Proxy(direct) => match direct.pass(level, buf, stream, timer, || phase.writing(), stays).await? {
+            short::Went::Left(left) if left.is_empty() => return Some(Ok((level, true))),
+            short::Went::Left(left) => left,
+            short::Went::Ahead(ahead) => return Some(Err(ahead)),
+        },
+    };
+    let _busy = Busy::new();
     phase.writing();
-    Some((level, write_all(stream, &left, send_timeout(level)).await))
+    Some(Ok((level, write_all(stream, &left, send_timeout(level)).await)))
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1109,13 +1121,17 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
         };
-        let (mut came, mut read_on, mut in_pieces, mut ends) = (false, false, false, Ends::default());
+        let (mut came, mut read_on, mut in_pieces, mut ends, mut ahead) = (false, false, false, Ends::default(), None);
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await {
+            let short = if shortens && read_on && !in_pieces {
+                if fresh.is_none() { fresh = Some(Busy::new()) }
+                short_answer(config, listen, at, &mut stream, (&buf, requests, connected), (&mut phase, &mut timer)).await
+            } else { None };
+            if let Some(Err(begun)) = short { ahead = Some(begun); } else if let Some(Ok((level, sent))) = short {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
                 if !sent || shutting() {
@@ -1200,7 +1216,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         drop(known);
         if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between };
-        let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase };
+        let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase, ahead };
         lend_timer(&mut timer);
         let Some(client) = Turns::begin(client, asked).answer().await else { return };
         borrow_timer(&mut timer);
@@ -1218,7 +1234,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
-    let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase };
+    let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase, ahead: None };
     let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some(), crate::tls::over_quic(addrs.3.as_deref())));
     Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, between: None }, asked))
 }
@@ -1233,7 +1249,7 @@ pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2:
 async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
     let (
         Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, nodelay: undelayed, to_https, .. },
-        Asked { default, end, ends, overflowed, mut room, gone, started, pipelined, mut phase },
+        Asked { default, end, ends, overflowed, mut room, gone, started, pipelined, mut phase, ahead: begun },
     ) = std::future::poll_fn(|_| match steps.take() {
         Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
         other => { steps.set(other); Poll::Pending }
@@ -1266,6 +1282,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), undelayed, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
             ssl: None,
         };
+        if begun.is_some() { *r.shared.ahead.borrow_mut() = begun; }
         let authority = origin.as_ref().and_then(|o| o.authority);
         let flags_for = |host: Option<&str>| name_flags(config, listen, ssl.as_deref(), host);
         let merges_for = |host: Option<&str>| merges_slashes(config, listen, ssl.as_deref(), host);
@@ -7237,6 +7254,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or(Cow::Borrowed(host), |t| t.value(r, &sent))).to_string());
     let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
+    let mut ahead = r.shared.ahead.take().filter(|a| a.tag == tag && Arc::ptr_eq(&a.up, up));
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
     let (mut last, mut waited, mut left) = (None, false, false);
@@ -7259,13 +7277,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake) = {
-            let taken = if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
+            let taken = if let Some(ahead) = ahead.take() { Some(ahead.conn) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             (taken, cached, handshake)
         };
         let socket = bind.filter(|_| !cached).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
-        let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
+        let asked_at = taken.as_ref().and_then(|c| c.ahead.as_ref()).map(|a| a.2);
+        let (start, mut time, mut counted) = (asked_at.unwrap_or_else(crate::clock::tick_instant), [None; 3], [0; 3]);
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.client().filter(|_| handshake)) {
             (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.passwords()), level.proxy_ssl.certificate_cache.as_deref()) {
@@ -7274,7 +7293,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             },
             (_, tls) => tls.cloned(),
         };
-        let connecting = crate::clock::tick_instant();
+        let connecting = asked_at.unwrap_or_else(crate::clock::tick_instant);
         let conn = match (taken, &tls) {
             (Some(conn), None) => Ok(conn),
             (taken, tls) => {
@@ -7833,11 +7852,13 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
         let ended = conn.slot.as_ref().filter(|_| unread.is_some()).map(|slot| slot.lock().unwrap().ended());
         let piece = (level.body_buffer, client.as_deref().is_some_and(|c| c.tcp().is_none()));
+        let ahead = conn.ahead.take();
         let s = &mut conn.stream;
         let mut answer = Vec::new();
         let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
         let mut cut = false;
+        let begun = std::cell::OnceCell::new();
         if conn.slot.is_some() {
             let head = handed.map_or(0, |h| h.1 as u64);
             let sent;
@@ -7855,7 +7876,9 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
             bytes[2] += conn.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
         } else {
             let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
-            let went = if alone { send_at_once(s, req).await? } else { Some(0) };
+            let sent_at = ahead.as_ref().map(|a| a.3);
+            let went = if let Some(a) = ahead { answer = a.0; bytes[1] = answer.len() as u64; Some(a.1).filter(|&n| n < req.len()) } else if alone { send_at_once(s, req).await? } else { Some(0) };
+            if went.is_none() && let Some(at) = sent_at { let _ = begun.set(at); }
             bytes[2] += went.unwrap_or(req.len()) as u64;
             if let Some(went) = went {
                 let body = match unread { Some(u) => Some((u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, piece))), None => None };
@@ -7865,7 +7888,6 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
                 bytes[1] = answer.len() as u64;
             }
         }
-        let begun = std::cell::OnceCell::new();
         let passed = || *begun.get_or_init(Instant::now);
         if conn.slot.is_some() { passed(); }
         let timer = || {
