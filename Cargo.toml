@@ -7,7 +7,9 @@ autotests = false
 
 [dependencies]
 rustix = { version = "1.1", default-features = false, features = ["event", "net", "std", "time"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 
 [profile.release]
 codegen-units = 1
+debug = "line-tables-only"
 lto = "fat"

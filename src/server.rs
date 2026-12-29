@@ -1,6 +1,7 @@
-use std::io;
+use std::io::{self, IoSlice, Read, Write};
 use std::net::SocketAddrV4;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use rustix::buffer::spare_capacity;
 use rustix::event::{Timespec, epoll};
@@ -8,23 +9,47 @@ use rustix::io::Errno;
 use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, sockopt};
 use rustix::time::{ClockId, clock_gettime};
 
+use rustls::{ServerConfig, ServerConnection};
+
 use crate::answer::Answers;
-use crate::request::parse;
+use crate::h2::Session;
 
 const LISTENER: u64 = u64::MAX;
 const BACKLOG: i32 = 511;
 const EVENTS: usize = 512;
-const READ_SIZE: usize = 16 << 10;
-const MAX_HEAD: usize = 32 << 10;
-const REQUESTS_PER_CONNECTION: u32 = 1000;
 const ACCEPT_PAUSE: Timespec = Timespec { tv_sec: 0, tv_nsec: 500_000_000 };
+
+struct Sock<'a> {
+    fd: &'a OwnedFd,
+    filled: bool,
+}
+
+impl Read for Sock<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (n, _) = net::recv(self.fd, &mut *buf, RecvFlags::empty())?;
+        self.filled = n == buf.len();
+        Ok(n)
+    }
+}
+
+impl Write for Sock<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(net::send(self.fd, buf, SendFlags::NOSIGNAL)?)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if let [buf] = bufs { self.write(buf) } else { Ok(rustix::io::writev(self.fd, bufs)?) }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 struct Conn {
     fd: OwnedFd,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    requests: u32,
-    nodelay: bool,
+    tls: ServerConnection,
+    h2: Session,
     peer_done: bool,
     closing: bool,
     waits_to_write: bool,
@@ -36,110 +61,72 @@ enum Next {
     Close,
 }
 
-enum Sent {
-    All,
-    Part,
-    Failed,
-}
-
 impl Conn {
-    fn new(fd: OwnedFd) -> Self {
-        Conn {
-            fd,
-            input: Vec::new(),
-            output: Vec::new(),
-            requests: 0,
-            nodelay: false,
-            peer_done: false,
-            closing: false,
-            waits_to_write: false,
-        }
+    fn new(fd: OwnedFd, config: Arc<ServerConfig>) -> Option<Self> {
+        let mut tls = ServerConnection::new(config).ok()?;
+        tls.set_buffer_limit(None);
+        sockopt::set_tcp_nodelay(&fd, true).ok()?;
+        Some(Conn { fd, tls, h2: Session::new(), peer_done: false, closing: false, waits_to_write: false })
     }
 
-    fn send(&mut self, mut bytes: &[u8]) -> Sent {
-        while !bytes.is_empty() {
-            match net::send(&self.fd, bytes, SendFlags::NOSIGNAL) {
-                Ok(n) => bytes = &bytes[n..],
-                Err(Errno::INTR) => {}
-                Err(Errno::AGAIN) => {
-                    self.output = bytes.to_vec();
-                    return Sent::Part;
-                }
-                Err(_) => return Sent::Failed,
+    fn flush(&mut self) -> Option<Next> {
+        let mut sock = Sock { fd: &self.fd, filled: false };
+        while self.tls.wants_write() {
+            match self.tls.write_tls(&mut sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Some(Next::Write),
+                Err(_) => return Some(Next::Close),
             }
         }
-        Sent::All
+        self.closing.then_some(Next::Close)
     }
 
-    fn answer(&mut self, data: &[u8], answers: &Answers) -> Option<Next> {
-        let mut at = 0;
-        while let Some((request, used)) = parse(&data[at..]) {
-            at += used;
-            self.requests += 1;
-            let close = request.close || self.requests >= REQUESTS_PER_CONNECTION;
-            let sent = self.send(answers.get(request.reply, close, request.head_only));
-            self.closing = close;
-            match sent {
-                Sent::All if close => return Some(Next::Close),
-                Sent::All => {}
-                Sent::Part => {
-                    self.input = data[at..].to_vec();
-                    return Some(Next::Write);
-                }
-                Sent::Failed => return Some(Next::Close),
-            }
-            if !self.nodelay {
-                self.nodelay = true;
-                if sockopt::set_tcp_nodelay(&self.fd, true).is_err() {
-                    return Some(Next::Close);
-                }
-            }
-        }
-        if data.len() - at > MAX_HEAD {
-            return Some(Next::Close);
-        }
-        self.input = data[at..].to_vec();
-        None
-    }
-
-    fn drive(&mut self, buf: &mut Vec<u8>, answers: &Answers) -> Next {
-        if !self.output.is_empty() {
-            let output = std::mem::take(&mut self.output);
-            match self.send(&output) {
-                Sent::All if self.closing => return Next::Close,
-                Sent::All => {}
-                Sent::Part => return Next::Write,
-                Sent::Failed => return Next::Close,
-            }
-            let input = std::mem::take(&mut self.input);
-            if let Some(next) = self.answer(&input, answers) {
-                return next;
-            }
+    fn drive(&mut self, buf: &mut Buffers, answers: &Answers) -> Next {
+        if let Some(next) = self.flush() {
+            return next;
         }
         loop {
-            buf.clear();
-            let read = match net::recv(&self.fd, spare_capacity(buf), RecvFlags::empty()) {
-                Ok((_, 0)) => return Next::Close,
-                Ok((_, n)) => n,
-                Err(Errno::INTR) => continue,
-                Err(Errno::AGAIN) => return Next::Read,
+            let mut sock = Sock { fd: &self.fd, filled: false };
+            match self.tls.read_tls(&mut sock) {
+                Ok(0) => return Next::Close,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Next::Read,
                 Err(_) => return Next::Close,
-            };
-            let next = if self.input.is_empty() {
-                self.answer(buf, answers)
-            } else {
-                let mut input = std::mem::take(&mut self.input);
-                input.extend_from_slice(buf);
-                self.answer(&input, answers)
-            };
-            if let Some(next) = next {
+            }
+            let filled = sock.filled;
+            match self.tls.process_new_packets() {
+                Ok(state) => {
+                    let n = state.plaintext_bytes_to_read();
+                    if n > 0 {
+                        buf.input.resize(n, 0);
+                        if self.tls.reader().read_exact(&mut buf.input).is_err() {
+                            return Next::Close;
+                        }
+                        buf.output.clear();
+                        self.closing |= !self.h2.read(&buf.input, &mut buf.output, answers);
+                        if self.tls.writer().write_all(&buf.output).is_err() {
+                            return Next::Close;
+                        }
+                    }
+                }
+                Err(_) => self.closing = true,
+            }
+            if let Some(next) = self.flush() {
                 return next;
             }
-            if read < buf.capacity() && !self.peer_done {
+            if !filled && !self.peer_done {
                 return Next::Read;
             }
         }
     }
+}
+
+#[derive(Default)]
+struct Buffers {
+    input: Vec<u8>,
+    output: Vec<u8>,
 }
 
 struct Server {
@@ -147,7 +134,8 @@ struct Server {
     listener: OwnedFd,
     conns: Vec<Option<Conn>>,
     free: Vec<usize>,
-    buf: Vec<u8>,
+    buf: Buffers,
+    config: Arc<ServerConfig>,
     answers: Answers,
     accept_paused: bool,
 }
@@ -170,7 +158,11 @@ impl Server {
     fn accept(&mut self) -> io::Result<()> {
         for _ in 0..EVENTS {
             match net::accept_with(&self.listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC) {
-                Ok(fd) => self.open(Conn::new(fd)),
+                Ok(fd) => {
+                    if let Some(conn) = Conn::new(fd, self.config.clone()) {
+                        self.open(conn);
+                    }
+                }
                 Err(Errno::AGAIN) => break,
                 Err(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM) => {
                     epoll::delete(&self.epoll, &self.listener)?;
@@ -257,7 +249,7 @@ impl Server {
     }
 }
 
-pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+pub fn serve(config: Arc<ServerConfig>, addr: SocketAddrV4) -> io::Result<()> {
     let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
     let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&listener, true)?;
@@ -268,7 +260,8 @@ pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
         listener,
         conns: Vec::new(),
         free: Vec::new(),
-        buf: Vec::with_capacity(READ_SIZE),
+        buf: Buffers::default(),
+        config,
         answers: Answers::new(now()),
         accept_paused: false,
     };

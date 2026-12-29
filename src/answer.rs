@@ -1,4 +1,11 @@
-use crate::request::Reply;
+use crate::h2::{DATA, END_HEADERS, END_STREAM, HEADERS, frame};
+use crate::hpack::{write_plain, write_string};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Ok,
+    NotFound,
+}
 
 const SERVER: &str = "nginx/1.30.6";
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
@@ -26,44 +33,43 @@ pub fn http_date(seconds: i64) -> String {
 }
 
 struct Answer {
-    bytes: Vec<u8>,
-    head: usize,
+    block: Vec<u8>,
+    body: Vec<u8>,
 }
 
 impl Answer {
-    fn new(date: &str, reply: Reply, close: bool) -> Self {
-        let (status, kind) = match reply {
-            Reply::Ok => ("200 OK", "text/plain"),
-            Reply::NotFound => ("404 Not Found", "text/html"),
-            Reply::BadRequest => ("400 Bad Request", "text/html"),
-        };
-        let body = match reply {
-            Reply::Ok => "ok\n".to_owned(),
-            _ => format!(
-                "<html>\r\n<head><title>{status}</title></head>\r\n<body>\r\n<center><h1>{status}</h1></center>\r\n\
-                 <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
+    fn new(date: &str, reply: Reply) -> Self {
+        let (status, kind, body) = match reply {
+            Reply::Ok => (0x88, "text/plain", "ok\n".to_owned()),
+            Reply::NotFound => (
+                0x8d,
+                "text/html",
+                format!(
+                    "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n\
+                     <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
+                ),
             ),
         };
-        let connection = if close { "close" } else { "keep-alive" };
-        let head = format!(
-            "HTTP/1.1 {status}\r\nServer: {SERVER}\r\nDate: {date}\r\nContent-Type: {kind}\r\n\
-             Content-Length: {}\r\nConnection: {connection}\r\n\r\n",
-            body.len()
-        );
-        Answer { head: head.len(), bytes: (head + &body).into_bytes() }
+        let mut block = vec![status];
+        for (index, value) in [(54, SERVER), (33, date), (31, kind)] {
+            block.push(0x40 | index);
+            write_string(&mut block, value.as_bytes());
+        }
+        block.push(0x40 | 28);
+        write_plain(&mut block, body.len().to_string().as_bytes());
+        Answer { block, body: body.into_bytes() }
     }
 }
 
 pub struct Answers {
     second: i64,
-    all: [[Answer; 2]; 3],
+    all: [Answer; 2],
 }
 
 impl Answers {
     pub fn new(second: i64) -> Self {
         let date = http_date(second);
-        let both = |reply| [false, true].map(|close| Answer::new(&date, reply, close));
-        Answers { second, all: [Reply::Ok, Reply::NotFound, Reply::BadRequest].map(both) }
+        Answers { second, all: [Reply::Ok, Reply::NotFound].map(|reply| Answer::new(&date, reply)) }
     }
 
     pub fn renew(&mut self, second: i64) {
@@ -72,8 +78,16 @@ impl Answers {
         }
     }
 
-    pub fn get(&self, reply: Reply, close: bool, head_only: bool) -> &[u8] {
-        let answer = &self.all[reply as usize][usize::from(close)];
-        if head_only { &answer.bytes[..answer.head] } else { &answer.bytes }
+    pub fn head(&self, out: &mut Vec<u8>, sid: u32, reply: Reply, end: bool) {
+        let end = if end { END_STREAM } else { 0 };
+        frame(out, HEADERS, END_HEADERS | end, sid, &self.all[reply as usize].block);
+    }
+
+    pub fn body(&self, out: &mut Vec<u8>, sid: u32, reply: Reply) {
+        frame(out, DATA, END_STREAM, sid, &self.all[reply as usize].body);
+    }
+
+    pub fn length(&self, reply: Reply) -> i64 {
+        self.all[reply as usize].body.len() as i64
     }
 }

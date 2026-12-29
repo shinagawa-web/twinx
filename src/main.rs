@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod answer;
-mod request;
+mod h2;
+mod hpack;
 mod server;
+mod tls;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
@@ -24,7 +26,8 @@ fn run() -> Result<(), String> {
     let path = format!("{}/conf/nginx.conf", prefix.ok_or("-p PREFIX is missing")?);
     let conf = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let port = listen_port(&conf).ok_or_else(|| format!("{path}: no listen 127.0.0.1:PORT"))?;
-    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))
+    let config = tls::config(&conf)?;
+    server::serve(config, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))
 }
 
 fn main() -> ExitCode {
