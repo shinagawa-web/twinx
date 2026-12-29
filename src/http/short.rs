@@ -152,9 +152,9 @@ impl Files {
     fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
-        let (file, meta) = match &level.open_file_cache {
-            None => nonblocking(&path, None).map(|(file, meta)| (file.into(), meta)),
-            Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
+        let (file, meta, body) = match &level.open_file_cache {
+            None => kept::open(&path, self.once).map(|found| (crate::ofc::Handle::Shared(found.file), found.meta, found.body)),
+            Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)).map(|(file, meta)| (file, meta, None)),
         }.ok()?;
         let len = meta.len();
         let large = !asked.head && len > self.once;
@@ -164,7 +164,9 @@ impl Files {
             self.head(level, asked.path, &meta, room);
             let size = Size { head: room.len(), body: if asked.head { 0 } else { len as usize } };
             if large { return Some((Went::File(room.clone(), Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 })), size)) }
-            if !asked.head {
+            if let Some(body) = body.filter(|_| !asked.head) {
+                room.extend_from_slice(&body);
+            } else if !asked.head {
                 let at = room.len();
                 room.resize(at + len as usize, 0);
                 file.read_exact_at(&mut room[at..], 0).ok()?;
