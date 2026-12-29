@@ -20,6 +20,8 @@
 
 The workers run as the user and group `nginx` (uid and gid 101). twinx reads `/etc/nginx/nginx.conf` without `-c`.
 
+With `gzip on`, each worker keeps gzipped static files in memory and sends them again until the file changes: at most 16 MB for each worker, and no result over 1 MB. Count that in when you limit the container's memory.
+
 The entrypoint runs the scripts in `/docker-entrypoint.d/` before twinx starts, as in the official image: it adds `listen [::]:80` to an unchanged `default.conf` where IPv6 is available, writes templates with `envsubst`, and honours `NGINX_ENTRYPOINT_QUIET_LOGS`, `NGINX_ENTRYPOINT_LOCAL_RESOLVERS` and `NGINX_ENTRYPOINT_WORKER_PROCESSES_AUTOTUNE`. Scripts added to `/docker-entrypoint.d/` run too.
 
 ## Running it
