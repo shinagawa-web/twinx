@@ -28,6 +28,7 @@ mod memcached;
 mod split;
 mod sub;
 mod ssi;
+mod kept;
 mod limit;
 mod proxy_protocol;
 mod h2;
@@ -864,6 +865,7 @@ fn set_environment(config: &conf::Config) {
 
 fn serve(config: &Arc<conf::Config>, (listeners, mut kept): (Vec<http::Listener>, Vec<http::Listener>), set: &sigset_t, worker: usize, mut single: Option<(&Args, &mut PathBuf)>) {
     crate::clock::keep_for(config.timer_resolution);
+    crate::auth::start_worker();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
     crate::clock::block_on(&runtime, async {
         let addrs = http::addresses(&listeners);

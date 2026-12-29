@@ -42,6 +42,7 @@ LOADS = [
     ("a proxy with kept connections", "wrk", PLAIN + "/proxy", [], ""),
     ("a proxy with many headers", "wrk", PLAIN + "/headers", BROWSER, "x-runtime: 0.012345"),
     ("gzip", "wrk", PLAIN + "/gzip/page.html", GZIP, "content-encoding: gzip"),
+    ("gzip, not kept", "wrk", PLAIN + "/gzip/page.html", GZIP + ["Range: none"], "content-encoding: gzip"),
     ("gunzip", "wrk", PLAIN + "/gunzip/article.html", [], f"size-download: {ARTICLE}\n"),
     ("a cache HIT", "wrk", PLAIN + "/cached", [], "x-cache-status: hit"),
     ("TLS", "wrk", SECURE + "/static/4k.bin", [], "content-length: 4096"),

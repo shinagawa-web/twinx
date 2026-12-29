@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::fastcgi::{BEGIN_REQUEST, PARAMS, record};
 use crate::vars::{Evaluate, Files, Now, Part, Request, Sent, Template, Var};
@@ -33,10 +34,6 @@ fn names(param: &str, header: &str) -> bool {
     param.strip_prefix("HTTP_").is_some_and(|p| p.len() == header.len() && p.bytes().eq(upper(header.as_bytes())))
 }
 
-fn only_hides(name: &str, value: &Template) -> bool {
-    name.strip_prefix("HTTP_").is_some_and(|n| !n.is_empty()) && value.fixed() == Some("")
-}
-
 fn push_text(text: &str, out: &mut Vec<u8>) {
     if crate::vars::plain(text.as_bytes()) { out.extend_from_slice(text.as_bytes()) } else { out.extend(crate::vars::bytes(text)) }
 }
@@ -64,9 +61,16 @@ fn put_file(var: &Var, files: &Files, r: &Request, out: &mut Vec<u8>) -> bool {
     }
 }
 
+fn put_ip(ip: IpAddr, kept: &RefCell<Option<(IpAddr, String)>>, out: &mut Vec<u8>) -> bool {
+    let mut kept = kept.borrow_mut();
+    if kept.as_ref().is_some_and(|k| k.0 != ip) { *kept = None; }
+    out.extend_from_slice(kept.get_or_insert_with(|| (ip, ip.to_string())).1.as_bytes());
+    true
+}
+
 fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
     let port = |port: u16, out: &mut Vec<u8>| port == 0 || write!(out, "{port}").is_ok();
-    let ip = |addr: &SocketAddr, out: &mut Vec<u8>| !crate::unix::is(addr) && write!(out, "{}", addr.ip()).is_ok();
+    let ip = |addr: &SocketAddr, i: usize, out: &mut Vec<u8>| !crate::unix::is(addr) && put_ip(addr.ip(), &r.shared.texts[i], out);
     let args = || r.from_args().and_then(|a| a.get(1..)).unwrap_or_default();
     let text = match var {
         Var::Uri | Var::RequestMethod if r.method.is_empty() => "",
@@ -84,8 +88,8 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
         Var::RemotePort => return port(r.client(var).port(), out),
         Var::ServerPort => return port(r.local.port(), out),
-        Var::RemoteAddr => return ip(&r.client(var), out),
-        Var::ServerAddr => return ip(&r.local, out),
+        Var::RemoteAddr => return ip(&r.client(var), 0, out),
+        Var::ServerAddr => return ip(&r.local, 1, out),
         Var::Http(name) => return put_header(&r.headers, name, out),
         Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
         Var::ContentLength => return r.read_length().is_none_or(|n| write!(out, "{n}").is_ok()),
@@ -148,7 +152,7 @@ impl Params<'_> {
 
     fn write(&self, form: Form, r: &Request, sent: &Sent, out: &mut Vec<u8>) {
         let is_host = |n: &str| n.eq_ignore_ascii_case("HTTP_HOST");
-        for (n, t, skip) in self.set.iter().filter(|(n, t, _)| !only_hides(n, t)) {
+        for (n, t, skip) in self.set {
             form.pair(Name::Given(n), *skip, out, |out| push_value(t, r, sent, out));
         }
         if !self.set.iter().any(|p| is_host(&p.0)) {
@@ -241,7 +245,7 @@ mod tests {
 
     fn own_params(set: &[(String, Template, bool)], r: &Request, sent: &Sent) -> Vec<(String, Vec<u8>)> {
         let is_host = |n: &str| n.eq_ignore_ascii_case("HTTP_HOST");
-        let given = set.iter().filter(|(n, t, _)| !only_hides(n, t)).map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, sent)), *skip));
+        let given = set.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, sent)), *skip));
         let mut own: Vec<_> = given.filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
         if !set.iter().any(|p| is_host(&p.0)) {
             let port = crate::vars::request_port(r);
@@ -318,7 +322,7 @@ mod tests {
 
     fn params(set: &Set) -> Params<'_> { Params { set, headers: true, cached: false, conditions: Vec::new() } }
 
-    fn set(name: &str, value: &str, skip: bool) -> (String, Template, bool) { (name.into(), Template::parse(value).unwrap(), skip) }
+    fn set(name: &str, value: &str, skip: bool) -> (String, Template, bool) { twinx_engine::conf::backends::param(name, Template::parse(value).unwrap(), skip) }
 
     fn asked(p: &Params, r: &Request, sent: &Sent, keep: bool, body: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -486,7 +490,6 @@ mod tests {
 
     #[test]
     fn own_params_end_with_the_default_host() {
-        let set = |n: &str, v: &str, skip| (n.to_string(), Template::parse(v).unwrap(), skip);
         let p = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
         let own = |s: &[(String, Template, bool)], r: &Request| own_params(s, r, &Sent::default());
         let mut r = crate::vars::tests::request();
