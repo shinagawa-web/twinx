@@ -2978,7 +2978,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
     }
     let user_text = crate::vars::as_text(&user);
     match crate::auth::password(&text, &user) {
-        Some(stored) if crate::auth::verify(&key, stored) => None,
+        Some(stored) if crate::auth::check(&user, &key, stored) => None,
         Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
         None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path_text(&path))); challenge() }
     }
