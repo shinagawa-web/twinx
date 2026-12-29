@@ -93,11 +93,15 @@ pub struct Conn {
     pub seat: Option<crate::http::Seat>,
     pub timer: crate::stream::Timer,
     pub nodelay: bool,
+    pub ahead: Option<Box<Sent>>,
 }
+
+#[derive(Debug)]
+pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub start: Instant, pub at: Instant, pub failed: Option<std::io::Error> }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
-        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false }
+        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false, ahead: None }
     }
 
     pub fn set_nodelay(&mut self) {
@@ -520,11 +524,19 @@ impl Upstream {
     }
 
     fn lone(&self) -> bool {
-        let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
-        self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin)
+        self.peers.len() == 1 && self.in_turn()
     }
 
-    fn uncounted(&self) -> bool {
+    fn in_turn(&self) -> bool {
+        let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
+        !sticky && matches!(self.balance, Balance::RoundRobin)
+    }
+
+    pub fn plain_turns(&self) -> bool {
+        self.in_turn() && self.resolving.is_empty() && self.peers.iter().all(|p| p.max_conns == 0 && matches!(p.addr, Addr::Inet(_)))
+    }
+
+    pub fn uncounted(&self) -> bool {
         self.lone() && self.peers[0].max_conns == 0 && self.state.zone.get().is_none() && self.state.counts.get().is_none()
     }
 
