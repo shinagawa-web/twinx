@@ -1367,7 +1367,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
         let reset = r.shared.reset_timedout.get() && idle.is_none() && r.shared.timedout.get() && stream.tcp().is_some();
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
-            let drained = if late { Box::pin(discard(&mut u, &mut stream, level.max_body, lingering(level))).await } else { Box::pin(pass_body(&mut u, &mut stream, (level.max_body, 4096), (&mut tokio::io::sink(), None), None)).await.is_ok() };
+            let drained = if late { Box::pin(discard(&mut u, &mut stream, level.max_body, lingering(level))).await } else { Box::pin(pass_body(&mut u, &mut stream, (level.max_body, (4096, false)), (&mut tokio::io::sink(), None), None)).await.is_ok() };
             if !drained { return None; }
             buf = u.rest;
         }
@@ -7767,6 +7767,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         use NoAnswer::{Closed, Gone, Other, TimedOut};
         let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
         let ended = conn.slot.as_ref().filter(|_| unread.is_some()).map(|slot| slot.lock().unwrap().ended());
+        let piece = (level.body_buffer, client.as_deref().is_some_and(|c| c.tcp().is_none()));
         let s = &mut conn.stream;
         let mut answer = Vec::new();
         let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
@@ -7780,7 +7781,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
                 let (sent, answered) = send_until_headed(s, (req, file), send, headed, unread.is_none() && file.is_none()).await?;
                 let cut = match unread {
                     Some(u) if answered => { u.cut |= u.left > 0 || u.chunked.is_some(); true }
-                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, level.body_buffer), (s, send), ended, conn.slot.as_ref(), (watch, level.grpc)).await?,
+                    Some(u) => pass_body_over_h2(u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, piece), (s, send), ended, conn.slot.as_ref(), (watch, level.grpc)).await?,
                     None => answered,
                 };
                 Ok((sent, cut))
@@ -7792,7 +7793,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
             let went = if alone { send_at_once(s, req).await? } else { Some(0) };
             bytes[2] += went.unwrap_or(req.len()) as u64;
             if let Some(went) = went {
-                let body = match unread { Some(u) => Some((u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, level.body_buffer))), None => None };
+                let body = match unread { Some(u) => Some((u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, piece))), None => None };
                 let sent;
                 (sent, cut) = Box::pin(send_until_answered(s, (&req[went..], file, body), send, (&mut answer, level.proxy_buffer_size, level.scgi || level.uwsgi))).await?;
                 bytes[2] += sent;
@@ -8218,7 +8219,9 @@ fn file_reads(level: &Level, ssl: bool) -> crate::spool::Reads {
 
 type Whole<'a> = (&'a std::fs::File, u64, bool, crate::spool::Reads);
 
-type Upload<'a> = (&'a [u8], Option<Whole<'a>>, Option<(&'a mut Unread, &'a mut Stream, (u64, u64))>);
+type Upload<'a> = (&'a [u8], Option<Whole<'a>>, Option<(&'a mut Unread, &'a mut Stream, Pieces)>);
+
+type Pieces = (u64, (u64, bool));
 
 async fn send_until_headed(s: &mut Stream, (req, file): (&[u8], Option<Whole<'_>>), send: Option<Duration>, headed: Arc<tokio::sync::Notify>, whole: bool) -> Result<(u64, bool), NoAnswer> {
     let (sent, failed) = (Cell::new(0), Cell::new(false));
@@ -8281,11 +8284,11 @@ async fn send_until_answered(s: &mut Stream, (head, file, mut body): Upload<'_>,
     answered.map(|()| (sent.get(), true))
 }
 
-async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, sizes: (u64, u64), to: (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>) -> Result<u64, NoAnswer> {
+async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, sizes: Pieces, to: (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>) -> Result<u64, NoAnswer> {
     pass_body_while(u, client, sizes, to, ended, None, async |_: &C| std::future::pending().await).await
 }
 
-async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, sizes: (u64, u64), (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, (watch, both): (bool, bool)) -> Result<bool, NoAnswer> {
+async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, sizes: Pieces, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, (watch, both): (bool, bool)) -> Result<bool, NoAnswer> {
     if let Some(body) = if both { client.share() } else { client.take_parts().map(crate::stream::Body::Parts) } {
         return pass_beside(u, (body, client), sizes, (s, send), ended, slot, watch).await
     }
@@ -8296,7 +8299,7 @@ async fn pass_body_over_h2(u: &mut Unread, client: &mut Stream, sizes: (u64, u64
     Ok(u.cut)
 }
 
-async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Body, &mut Stream), sizes: (u64, u64), (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
+async fn pass_beside(u: &mut Unread, (mut parts, client): (crate::stream::Body, &mut Stream), sizes: Pieces, (s, send): (&mut Stream, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, watch: bool) -> Result<bool, NoAnswer> {
     let (Some(slot), Some((mut to, asking))) = (slot.cloned(), s.split_off()) else { return Err(NoAnswer::Other(String::new())) };
     let (headed, failing) = (slot.lock().unwrap().headed.clone(), slot.clone());
     let mut own = std::mem::replace(u, Unread { left: u64::from(matches!(client, Stream::Shared(..))), chunked: None, rest: Vec::new(), cut: true, wait: None, expired: None });
@@ -8345,9 +8348,10 @@ fn piece_room(buf: &mut Vec<u8>, size: usize) -> Result<usize, u16> {
     buf.try_reserve_exact(room).map(|()| room).map_err(|_| 500)
 }
 
-async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, (max, buffer): (u64, u64), (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, gone: impl AsyncFn(&C) -> bool) -> Result<u64, NoAnswer> {
+async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, (max, (buffer, multiplexed)): Pieces, (to, send): (&mut W, Option<Duration>), ended: Option<Arc<tokio::sync::Notify>>, slot: Option<&crate::h2::Slot>, gone: impl AsyncFn(&C) -> bool) -> Result<u64, NoAnswer> {
     let (mut buf, mut written) = (Vec::new(), 0);
-    let size = if u.chunked.is_none() && u.left < buffer.saturating_add(buffer / 4) { u.left } else { buffer };
+    let framed = multiplexed && u.chunked.is_some();
+    let size = if framed { 4096 } else if u.chunked.is_none() && u.left < buffer.saturating_add(buffer / 4) { u.left } else { buffer };
     let size = usize::try_from(size).unwrap_or(usize::MAX).max(1);
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
     let early = || async { match &ended { Some(n) => n.notified().await, None => std::future::pending().await } };
@@ -8398,6 +8402,7 @@ async fn pass_body_while<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Un
         if !pass(client, &out).await.inspect_err(|e| if matches!(e, NoAnswer::Client(_)) { u.fail(LEFT); })? { u.cut = true; return Ok(written) }
         written += out.len() as u64;
         if ended { (u.rest, u.chunked) = (tail, None); return Ok(written); }
+        if framed { buf.clear(); }
         let room = piece_room(&mut buf, size).map_err(|status| NoAnswer::Client(u.fail(status)))?;
         let from = buf.len();
         let got = tokio::select! { biased; got = within(wait, read_more(client, &mut buf, room)) => got, () = early() => { u.cut = true; return Ok(written) }, () = stalled() => return Err(NoAnswer::TimedOut(SENDING)) };
@@ -9681,7 +9686,7 @@ pub(crate) mod tests {
             ended.notify_one();
             let mut u = Unread { left: 10, chunked: None, rest: Vec::new(), cut: false, wait: None, expired: None };
             tokio::io::AsyncWriteExt::write_all(&mut client, b"ab").await.unwrap();
-            let sent = pass_body(&mut u, &mut from, (100, 4096), (&mut tokio::io::sink(), None), Some(ended)).await;
+            let sent = pass_body(&mut u, &mut from, (100, (4096, false)), (&mut tokio::io::sink(), None), Some(ended)).await;
             assert!(sent.is_ok() && u.cut);
         });
     }
@@ -15635,39 +15640,39 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let unread = |left: u64, chunked: Option<&[u8]>| Unread { left, chunked: chunked.map(|c| Chunked::after(c.to_vec(), 100).1), rest: Vec::new(), cut: false, wait: None, expired: None };
             out.write_all(b"abcdef").await.unwrap();
             let (mut to, mut u) = (Vec::new(), unread(4, None));
-            assert_eq!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), None).await.ok(), Some(4));
+            assert_eq!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), None).await.ok(), Some(4));
             assert_eq!((to.as_slice(), u.left), (&b"abcd"[..], 0));
             let (mut to, mut u) = (Vec::new(), unread(0, Some(b"3\r\nx")));
             out.write_all(b"\r\n4\r\nmany\r\n0\r\n\r\nGET").await.unwrap();
-            assert_eq!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), None).await.ok(), Some(16));
+            assert_eq!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), None).await.ok(), Some(16));
             assert_eq!((String::from_utf8_lossy(&to), u.rest.as_slice()), ("6\r\nefmany\r\n0\r\n\r\n".into(), &b"GET"[..]));
             for (raw, status) in [(&b"z\r\n"[..], 400), (b"65\r\n", 413)] {
                 let mut u = unread(0, None);
                 u.chunked = Some(Chunked::new(raw.to_vec()));
-                assert!(matches!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), None).await, Err(NoAnswer::Client(s)) if s == status));
+                assert!(matches!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), None).await, Err(NoAnswer::Client(s)) if s == status));
                 assert!(u.broken() && u.rest.is_empty());
             }
             drop(out);
             let mut u = unread(5, None);
-            assert_eq!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), None).await.ok(), None);
+            assert_eq!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), None).await.ok(), None);
             assert!(u.broken());
             let (mut client, _out) = pair().await;
             let ended = || { let n = Arc::new(tokio::sync::Notify::new()); n.notify_one(); Some(n) };
             let mut u = unread(5, None);
-            assert_eq!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), ended()).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), ended()).await.ok(), Some(0));
             assert!(u.cut && u.left == 5);
             let mut u = unread(0, Some(b"3\r\nx"));
-            assert_eq!(pass_body(&mut u, &mut client, (100, 4096), (&mut to, None), ended()).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, (100, (4096, false)), (&mut to, None), ended()).await.ok(), Some(0));
             assert!(u.cut && u.chunked.is_some());
             let ((mut client, mut out), (mut up, _held)) = (pair().await, tokio::io::duplex(2));
             out.write_all(b"abcd").await.unwrap();
-            let sent = pass_body(&mut unread(4, None), &mut client, (100, 4096), (&mut up, Some(Duration::from_millis(50))), None).await;
+            let sent = pass_body(&mut unread(4, None), &mut client, (100, (4096, false)), (&mut up, Some(Duration::from_millis(50))), None).await;
             assert!(matches!(sent, Err(NoAnswer::TimedOut(SENDING))));
             let (mut up, held) = tokio::io::duplex(2);
             drop(held);
             out.write_all(b"abcd").await.unwrap();
             assert!(matches!(send_up(&mut up, b"ab", None).await, Err(NoAnswer::Closed(_))));
-            let sent = pass_body(&mut unread(4, None), &mut client, (100, 4096), (&mut up, None), None).await;
+            let sent = pass_body(&mut unread(4, None), &mut client, (100, (4096, false)), (&mut up, None), None).await;
             assert!(matches!(sent, Err(NoAnswer::Other(m)) if m.is_empty()));
         });
     }
