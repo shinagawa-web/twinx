@@ -159,6 +159,10 @@ struct Course { sent: usize, end: Option<Result<(), (std::io::Result<usize>, usi
 #[derive(Debug)]
 pub struct Plain { file: crate::ofc::Handle, start: u64, len: u64, at: u64, course: Arc<Mutex<Course>> }
 
+impl PartialEq for Plain {
+    fn eq(&self, other: &Plain) -> bool { Arc::ptr_eq(&self.course, &other.course) }
+}
+
 pub struct Following(Arc<Mutex<Course>>);
 
 impl Plain {
