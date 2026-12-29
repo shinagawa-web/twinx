@@ -57,7 +57,7 @@ pub(crate) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::tls::Session>>);
 #[derive(Debug, PartialEq)]
 pub(crate) enum Ended { Whole(Fields), Cut }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub plain: Option<crate::stream::Plain>, pub ended: Option<Ended>, pub more: bool }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
 enum Told { Reading(Reading, Duration, usize, bool), Widen, Answer(Part), Taken }
