@@ -1063,8 +1063,8 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp)) -> Option<(&'a Level, bool)> {
-    let (level, short, asked) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), (at, shaken): (usize, Option<usize>), stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp)) -> Option<(&'a Level, bool)> {
+    let (level, short, asked) = short::found(config, (addrs.0, shaken), config.servers[at].level.header_buffer, buf)?;
     if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
     let (went, size) = short.send(level, &asked, stream).await?;
     let whole = size.head + size.body;
@@ -1079,6 +1079,10 @@ async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (S
             let written = send_watched(stream, &[&left], &mut pace, send_timeout(level)).await;
             (written, if short.counts_unsent() { whole } else { whole - left.len() + pace.sent })
         }
+        short::Went::File(head, file) if shaken.is_some() => match short::request(config, addrs, buf) {
+            Some(r) => Box::pin(short::send_large_tls(stream, (&head, file), level, &r)).await,
+            None => (false, 0),
+        },
         short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, addrs, buf, |r| log_at(level, r, severity, msg, "")))).await,
     };
     log(sent);
@@ -1100,7 +1104,12 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     }
     let at = default_at(&owned, listen, crate::tls::over_quic(ssl.as_deref()));
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
-    let shortens = ssl.is_none() && !to_https && origin.is_none() && matches!(stream, Stream::Tcp(_)) && short::listens(&owned, listen);
+    let over_tls = ssl.is_some() && matches!(stream, Stream::Server(..));
+    let shortens = (over_tls || ssl.is_none() && !to_https && matches!(stream, Stream::Tcp(_))) && origin.is_none() && short::listens(&owned, listen, over_tls);
+    let shaken = if shortens && over_tls {
+        let server = server_when_read(&owned, listen, ssl.as_deref(), None);
+        Some(owned.servers.iter().position(|s| std::ptr::eq(s, server)).unwrap_or(at))
+    } else { None };
     'requests: loop {
         let config = &owned;
         let pipelined = !buf.is_empty() && requests > 0;
@@ -1127,7 +1136,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected, started)).await {
+            if shortens && read_on && !in_pieces && ssl.as_ref().is_none_or(|s| !s.early) && let Some((level, sent)) = short_answer(config, (listen, local, peer), (at, shaken), &mut stream, (&buf, requests, connected, started)).await {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
                 if !sent || shutting() {
