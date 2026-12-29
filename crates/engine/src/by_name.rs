@@ -5,10 +5,12 @@ use std::sync::OnceLock;
 use crate::backtrack::Steps;
 use crate::conf::ServerOf;
 use crate::conf::kind::Kind;
-use crate::pattern::Failed;
+use crate::first_look::FirstLook;
+use crate::pattern::{Failed, Regex};
 use crate::request::NameFlags;
 use crate::route::Captures;
 use crate::server_name::ServerName;
+use crate::vars::raw;
 
 type At = (usize, usize);
 
@@ -33,11 +35,13 @@ pub struct ByName {
     leading: Wildcards,
     trailing: Wildcards,
     regexes: Vec<At>,
+    first_look: FirstLook,
 }
 
 impl ByName {
     pub fn new<'a>(servers: impl Iterator<Item = (usize, &'a [ServerName])>) -> ByName {
         let (mut out, mut taken) = (ByName::default(), HashSet::new());
+        let mut patterns = Vec::new();
         for (server, names) in servers {
             let mut names = names.iter().enumerate();
             while let Some((i, name)) = names.next() {
@@ -53,10 +57,11 @@ impl ByName {
                     }
                     ServerName::Leading(suffix) => out.leading.add(suffix, suffix.bytes().next(), at),
                     ServerName::Trailing(prefix) => out.trailing.add(prefix, prefix.bytes().last(), at),
-                    ServerName::Regex(_) => out.regexes.push(at),
+                    ServerName::Regex(re) => { out.regexes.push(at); patterns.push(re) }
                 }
             }
         }
+        out.first_look = FirstLook::new(patterns.into_iter().map(Regex::plain_pattern));
         out
     }
 
@@ -72,8 +77,9 @@ impl ByName {
     pub fn search<'a>(&self, names: impl Fn(usize) -> &'a [ServerName], host: Option<&str>, steps: &Steps) -> Result<Option<(usize, &'a ServerName, Captures)>, Failed> {
         let host = host.unwrap_or_default();
         if let Some((server, i)) = self.without_regexes(host) { return Ok(Some((server, &names(server)[i], Vec::new()))) }
-        if host.is_empty() { return Ok(None) }
-        for &(server, i) in &self.regexes {
+        if host.is_empty() || self.regexes.is_empty() { return Ok(None) }
+        for at in self.first_look.left(&raw(host)) {
+            let (server, i) = self.regexes[at];
             let name = &names(server)[i];
             let ServerName::Regex(re) = name else { continue };
             let Some(c) = re.captures(host, steps)? else { continue };

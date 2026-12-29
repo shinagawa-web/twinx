@@ -67,6 +67,12 @@ pub enum BytesCaptures<'s> {
 }
 
 impl BytesCaptures<'_> {
+    pub fn named(&self, re: &BytesRegex) -> Vec<(String, Vec<u8>)> {
+        let at = |i: usize| self.get(i).to_vec();
+        let numbered = (0..self.count()).map(|i| (i.to_string(), at(i)));
+        numbered.chain(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i))))).collect()
+    }
+
     pub fn count(&self) -> usize {
         match self { BytesCaptures::Plain(c) => c.len(), BytesCaptures::Back(_, spans) => spans.len() }
     }
@@ -85,6 +91,10 @@ impl Regex {
             BytesRegex::Plain(re, names) => Regex::Plain(re, names, p.into()),
             BytesRegex::Back(b) => Regex::Back(b),
         })
+    }
+
+    pub fn plain_pattern(&self) -> Option<&str> {
+        match self { Regex::Plain(re, ..) => Some(re.as_str()), Regex::Back(_) => None }
     }
 
     pub fn as_str(&self) -> &str {
@@ -299,12 +309,20 @@ impl BytesRegex {
         match self { BytesRegex::Plain(re, _) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
     }
 
+    pub fn plain_pattern(&self) -> Option<&str> {
+        match self { BytesRegex::Plain(re, _) => Some(re.as_str()), BytesRegex::Back(_) => None }
+    }
+
     pub fn search(&self, s: &[u8], steps: &Steps) -> Result<Option<Option<Spans>>, Failed> {
-        match self { BytesRegex::Plain(re, _) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
+        match self { BytesRegex::Plain(re, _) if re.captures_len() == 1 => Ok(re.find(s).map(|m| Some(vec![Some(m.range())]))), BytesRegex::Plain(re, _) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
     }
 
     pub fn found<'s>(&self, s: &'s [u8], spans: Option<Spans>) -> Option<BytesCaptures<'s>> {
-        match self { BytesRegex::Plain(re, _) => re.captures(s).map(BytesCaptures::Plain), BytesRegex::Back(_) => spans.map(|spans| BytesCaptures::Back(s, spans)) }
+        match (self, spans) {
+            (_, Some(spans)) => Some(BytesCaptures::Back(s, spans)),
+            (BytesRegex::Plain(re, _), None) => re.captures(s).map(BytesCaptures::Plain),
+            (BytesRegex::Back(_), None) => None,
+        }
     }
 
     pub fn captures<'s>(&self, s: &'s [u8], steps: &Steps) -> Result<Option<BytesCaptures<'s>>, Failed> {
