@@ -531,7 +531,8 @@ impl Session<'_> {
         let mut line = format!("{} [{}] {}#0: *{} {text}", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
         if context {
             line += &format!(", {}client: {}, server: {}", if self.udp { "udp " } else { "" }, crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
-            if let Some(name) = &*self.upstream_name.borrow() {
+            let addr = self.upstream.borrow().addr;
+            if let Some(name) = addr.map(|a| crate::unix::show(&a)).or_else(|| self.upstream_name.borrow().clone()) {
                 let t = &self.traffic;
                 line += &format!(", upstream: \"{name}\", bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
             }
@@ -811,7 +812,7 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
     let mut session = Session::new(&first.maps, (addr, peer, local), false, carried);
     *session.owner.borrow_mut() = Some(first.clone());
     *session.server_name.borrow_mut() = first.server_name.clone();
-    session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
+    session.info(&first.error_log, || format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = tokio::select! {
         biased;
@@ -888,7 +889,7 @@ fn unverified(session: &Session<'_>, owner: &Server) -> bool {
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn close(stream: &mut crate::stream::Stream) {
-    if !stream.buffered() { let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await; }
+    if !matches!(stream, crate::stream::Stream::Tcp(_)) && !stream.buffered() { let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await; }
 }
 
 enum End {
@@ -906,7 +907,7 @@ enum Up {
 
 impl Up {
     async fn close(&mut self) {
-        match self { Up::Tcp(s) => { let _ = s.shutdown().await; } Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Udp(..) => {} }
+        match self { Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Tcp(_) | Up::Udp(..) => {} }
     }
 }
 
@@ -1135,7 +1136,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         return (Some(client), End::Done)
     }
     if let Some(tcp) = client.tcp().filter(|_| server.nodelay) { let _ = tcp.set_nodelay(true); }
-    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
+    let rate = |pieces: &[Piece]| if pieces.is_empty() { 0 } else { crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0) };
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     let head = (server.proxy_protocol && !matches!(up, Up::Tls(_))).then(|| crate::proxy_protocol::header(session.remote, session.local));
@@ -1159,7 +1160,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let t = traffic;
     let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     match piped {
-        Some(piped) => session.error(&server.error_log, INFO, &ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
+        Some(piped) => session.info(&server.error_log, || ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
         None => session.error(&server.error_log, INFO, "shutdown timeout", true),
     }
     let mut u = session.upstream.borrow_mut();
@@ -1346,7 +1347,6 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
             up.addr = Some(addr);
         }
-        *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
         let started = Instant::now();
         begun = started;
         let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
@@ -1422,8 +1422,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
 
 fn udp_to(addr: SocketAddr, bound: Option<socket2::Socket>) -> std::io::Result<tokio::net::UdpSocket> {
     let to = crate::unix::path(&addr).map_or_else(|| Ok(addr.into()), socket2::SockAddr::unix)?;
-    let socket = bound.map_or_else(|| socket2::Socket::new(to.domain(), socket2::Type::DGRAM, None), Ok)?;
-    socket.set_nonblocking(true)?;
+    let socket = match bound {
+        Some(socket) => { socket.set_nonblocking(true)?; socket }
+        None => socket2::Socket::new(to.domain(), socket2::Type::DGRAM.nonblocking(), None)?,
+    };
     socket.connect(&to)?;
     tokio::net::UdpSocket::from_std(socket.into())
 }
@@ -1565,7 +1567,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     first.extend_from_slice(&d.first);
     if d.pass(&up, &first, (buffer, server.timeout)).await { t.upstream_sent.set(first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
-    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
+    let rate = |pieces: &[Piece]| if pieces.is_empty() { 0 } else { crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0) };
     let mut download = Pace::new(rate(&server.download_rate));
     d.inbox.limit(rate(&server.upload_rate));
     let mut waiting: Option<Vec<u8>> = None;
@@ -1781,11 +1783,12 @@ fn after(from: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant 
 pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
     let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
+    let paced = upload != 0 || download != 0;
     let mut deadline = after(tokio::time::Instant::now(), timeout);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
     loop {
         let ended = std::future::poll_fn(|cx| {
-            let polled = tokio::time::Instant::now();
+            let polled = paced.then(tokio::time::Instant::now);
             let mut moved = false;
             if let Some(n) = upward.poll_read(cx, client) {
                 add(&traffic.received, n);
@@ -1815,22 +1818,20 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                 None => {}
             }
             if moved {
-                deadline = after(tokio::time::Instant::now(), timeout);
+                deadline = after(polled.unwrap_or_else(tokio::time::Instant::now), timeout);
                 return Poll::Ready(None);
             }
             let pauses = [upward.pace.ready, downward.pace.ready];
             deadline = pauses.into_iter().flatten().fold(deadline, |a, b| a.max(after(b, timeout)));
-            let pause = pauses.into_iter().flatten().filter(|at| *at > polled).min();
+            let pause = pauses.into_iter().flatten().filter(|at| polled.is_some_and(|now| *at > now)).min();
             let next = pause.unwrap_or(deadline);
-            if timer.deadline() != next { timer.as_mut().reset(next) }
-            match timer.as_mut().poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(()) if pause.is_none() => Poll::Ready(Some(Piped::TimedOut)),
-                Poll::Ready(()) => {
-                    timer.as_mut().reset(deadline);
-                    Poll::Ready(None)
-                }
+            if timer.deadline() > next { timer.as_mut().reset(next) }
+            loop {
+                if timer.as_mut().poll(cx).is_pending() { return Poll::Pending }
+                if timer.deadline() >= next { break }
+                timer.as_mut().reset(next);
             }
+            Poll::Ready(pause.is_none().then_some(Piped::TimedOut))
         }).await;
         if let Some(ended) = ended { return ended }
     }
