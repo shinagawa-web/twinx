@@ -144,7 +144,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
 }
 
 pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { config, journal, mut names, set, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let mut config: Config = build::Build::build(config, &mut build::Levels::default());
     let resolvers = plain_build::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
@@ -187,7 +187,7 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     match filled {
         Ok(()) => {
             config.warnings.append(&mut stapled);
-            let tables = Arc::new(crate::vars::Tables { names, set, geoip: geoip.map(Arc::new) });
+            let tables = Arc::new(crate::vars::Tables { names, set });
             for server in &mut config.servers { server.tables = tables.clone() }
             config.by_address.fill(&config.servers);
             config.stream.by_address();

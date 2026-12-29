@@ -674,7 +674,6 @@ impl Rate {
 pub struct Tables {
     pub names: Names,
     pub set: Vec<String>,
-    pub geoip: Option<std::sync::Arc<crate::geoip::Conf>>,
 }
 
 impl std::fmt::Debug for Tables {
@@ -972,7 +971,6 @@ impl Evaluate for Var {
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.borrow_mut(), name, ", ")?,
             Var::Geo(geo) => return Some(crate::geo::cached(geo, r, s)),
-            Var::Geoip(name) => return crate::geoip::value(name, r),
             Var::Map(map) => return crate::map::value(map, r, s),
             Var::Split(split) => crate::split::value(split, r, s)?,
             Var::Set(name, var) => {

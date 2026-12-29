@@ -416,7 +416,7 @@ fn page_chooses_as_explained(accepted: &twinx_engine::conf::Accepted, path: &Pat
 }
 
 fn page_answers_as(os: &Answer, page: Answer, path: &Path, conf: &str, tally: &mut Tally) {
-    let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in ", "getpwnam(", "getgrnam("].iter().any(|s| e.starts_with(s));
+    let system = |e: &str| ["dlopen(", "open(", "host not found in ", "getpwnam(", "getgrnam("].iter().any(|s| e.starts_with(s));
     let kept = |notes: &[crate::config::Note]| notes.iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).cloned().collect::<Vec<_>>();
     let (os, page) = ((&os.0, kept(&os.1)), (&page.0, kept(&page.1)));
     if os == page { tally.same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { tally.looked += 1 } else { tally.unlike.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }

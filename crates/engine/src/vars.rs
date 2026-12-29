@@ -81,7 +81,7 @@ pub fn changeable(names: &Names, name: &str) -> bool {
 }
 
 fn kept(var: &Var) -> bool {
-    matches!(var, Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
+    matches!(var, Var::Geo(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
         | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_)
         | Var::InvalidReferer | Var::Browser(_) | Var::Msie)
@@ -89,13 +89,6 @@ fn kept(var: &Var) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stat { Accepted, Handled, Requests, Active, Reading, Writing, Waiting }
-
-pub const GEOIP: [&str; 16] = [
-    "geoip_country_code", "geoip_country_code3", "geoip_country_name", "geoip_org",
-    "geoip_city_continent_code", "geoip_city_country_code", "geoip_city_country_code3", "geoip_city_country_name",
-    "geoip_region", "geoip_region_name", "geoip_city", "geoip_postal_code",
-    "geoip_latitude", "geoip_longitude", "geoip_dma_code", "geoip_area_code",
-];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Var {
@@ -198,7 +191,6 @@ pub enum Var {
     ProxyProtocol(bool, bool),
     RealipRemote(bool),
     Geo(std::sync::Arc<geo::Geo>),
-    Geoip(&'static str),
     Map(map::Slot),
     Split(split::Slot),
     Set(String, Box<Var>),
@@ -270,7 +262,7 @@ impl Var {
             let var = known.into_iter().find(|(n, _)| *n == name && crate::nginx_version::since(since)).map(|(_, v)| v)?;
             if kept(&var) || matches!(var, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort) && name != "query_string" { own().or(Some(var)) } else { Some(var) }
         };
-        let var = found.map(|v| own().unwrap_or(v)).or_else(builtin).or_else(|| GEOIP.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
+        let var = found.map(|v| own().unwrap_or(v)).or_else(builtin).or_else(|| names.filter(|_| defines("geo")).and_then(|n| geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.filter(|_| defines("map")).and_then(|n| map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.filter(|_| defines("split_clients")).and_then(|n| split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && !matches!(name, "args" | "limit_rate") && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });

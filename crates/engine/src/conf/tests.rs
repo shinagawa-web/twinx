@@ -37,7 +37,7 @@ fn the_last_stream_geo_map_or_split_clients_defines_a_name() {
 
 #[test]
 fn passes_are_recorded_by_directive() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), unread_blocks: Default::default(), not_given: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, sheet: None, before_http: 0, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
+    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), unread_blocks: Default::default(), not_given: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, sheet: None, before_http: 0, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
@@ -110,16 +110,10 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
     let cases = [
         ("load_module modules/a.so;", file("load_module", "/p/modules/a.so")),
         ("http { server { quic_host_key /k/host.key; } }", file("quic_host_key", "/k/host.key")),
-        ("http { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
         ("http { server { location / { proxy_ssl_password_file /t/passwords; } } }", file("proxy_ssl_password_file", "/t/passwords")),
         ("http { server { location / { grpc_pass grpcs://127.0.0.1:9000; grpc_ssl_verify on; grpc_ssl_trusted_certificate /t/ca.pem; } } }", file("grpc_ssl_trusted_certificate", "/t/ca.pem")),
         ("stream { proxy_ssl_password_file /t/passwords; }", file("proxy_ssl_password_file", "/t/passwords")),
         ("stream { server { listen 5432; proxy_pass 127.0.0.1:5433; proxy_ssl on; proxy_ssl_verify on; proxy_ssl_trusted_certificate /t/ca.pem; } }", file("proxy_ssl_trusted_certificate", "/t/ca.pem")),
-        ("http { geoip_city /g/c.dat utf8; }", file("geoip_city", "/g/c.dat")),
-        ("http { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
-        ("stream { geoip_country /g/c.dat; }", file("geoip_country", "/g/c.dat")),
-        ("stream { geoip_city /g/c.dat; }", file("geoip_city", "/g/c.dat")),
-        ("stream { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
         ("http { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
         ("stream { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
         ("stream { server { listen db.example:5432; return x; } }", host("listen", "db.example")),
@@ -153,7 +147,6 @@ fn a_name_that_is_not_looked_up_causes_no_false_error_and_hides_none() {
         assert_eq!(error(text), Ok(Vec::new()), "{text}");
     }
     assert_eq!(error("http { set_real_ip_from 1/8; }"), Err("host not found in set_real_ip_from \"1/8\"".into()));
-    assert_eq!(error("http { geoip_country /g/c.dat latin1; }"), Err("invalid parameter \"latin1\"".into()));
     assert_eq!(error("stream { upstream u { server db.example:0; } }"), Err("invalid port in upstream \"db.example:0\"".into()));
 }
 

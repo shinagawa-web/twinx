@@ -6,8 +6,8 @@ use crate::piece::Piece;
 use crate::server_name::ServerName;
 use crate::stream_upstream::Maps;
 
-pub struct Connection<'a, G> {
-    pub maps: &'a Maps<G>,
+pub struct Connection<'a> {
+    pub maps: &'a Maps,
     pub level: &'a StreamLevel,
     pub default: &'a StreamLevel,
     pub servers: &'a [StreamRead],
@@ -23,7 +23,7 @@ struct State<'a> {
     evaluating: Vec<String>,
 }
 
-impl<G> Connection<'_, G> {
+impl Connection<'_> {
     pub fn text(&self, pieces: &[Piece]) -> Option<String> {
         let mut state = State { level: self.default, values: Vec::new(), evaluating: Vec::new() };
         for (name, value) in &self.default.sets {

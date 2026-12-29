@@ -688,7 +688,7 @@ impl Builder<'_> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d, "stream").map(drop)).err());
         check_stream_variables(block).map_err(|e| refused_split().or_else(|| stream_log_error(block)).unwrap_or(e))?;
-        block.iter().filter(|d| (d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
+        block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str()) && stream_reads(d, STREAM)).try_for_each(|d| self.check(d, STREAM))?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
         let geo_names = geos.iter().filter_map(|d| d.args.last()?.strip_prefix('$'));
@@ -701,11 +701,10 @@ impl Builder<'_> {
         for n in servers.filter(|e| e.name == "server_name").flat_map(|e| &e.args) {
             if let Some(r) = n.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
         }
-        let geoip = geoip || block.iter().any(|d| d.name.starts_with("geoip_"));
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
             crate::vars::definable(name, "stream").map_err(|e| crate::units::at(d, e))?;
-            if geoip && crate::vars::GEOIP.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            if geoip && crate::nginx_version::variables().iter().any(|v| v.module == "geoip" && v.name.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
@@ -786,12 +785,8 @@ impl Builder<'_> {
         for (name, _) in zones.iter().filter(|(_, size)| **size == 0) { self.zero_zone(name) }
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
-        let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>(), &mut notes, &mut self.obsolete);
-        self.keep(notes);
         let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, plain)?;
-        parsed.3 = Some(geoip?);
         self.stream_tables = parsed;
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();

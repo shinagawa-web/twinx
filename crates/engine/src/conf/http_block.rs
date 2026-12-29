@@ -104,10 +104,6 @@ impl Builder<'_> {
             }
         }
         block.iter().filter(|d| d.name.starts_with("geoip_") || ["geo", "map", "split_clients"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
-        let mut notes = self.notes();
-        let geoip = crate::geoip::parse(self.host.files(), block, &mut notes, &mut self.obsolete);
-        self.keep(notes);
-        self.geoip = Some(geoip?);
         let defined = block.iter().filter_map(|d| match d.name.as_str() { "geo" => d.args.last(), "map" | "split_clients" => d.args.get(1), _ => None }.and_then(|a| a.strip_prefix('$')).map(|n| (n.to_ascii_lowercase(), if d.name == "geo" { "geo" } else if d.name == "map" { "map" } else { "split_clients" })));
         self.names.defined = defined.collect();
         let mut geos = Vec::new();

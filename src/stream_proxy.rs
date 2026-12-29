@@ -345,7 +345,7 @@ pub struct Server {
     pub connect_timeout: Duration,
     pub timeout: Duration,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
-    pub maps: Arc<Maps<crate::geoip::Conf>>,
+    pub maps: Arc<Maps>,
     pub logs: Vec<Arc<AccessLog>>,
     pub log_cache: Option<Arc<crate::log::Cache>>,
     pub download_rate: Vec<Piece>,
@@ -448,7 +448,7 @@ struct Session<'a> {
     proxied: Option<crate::proxy_protocol::Proxied>,
     number: u64,
     start: Instant,
-    maps: &'a Maps<crate::geoip::Conf>,
+    maps: &'a Maps,
     traffic: Traffic,
     upstream: RefCell<Upstream>,
     tries: RefCell<Vec<Upstream>>,
@@ -511,7 +511,7 @@ impl<'a> Session<'a> {
         if let Some((group, i)) = self.picked.borrow_mut().take() { group.free(i, failure) }
     }
 
-    fn new(maps: &'a Maps<crate::geoip::Conf>, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool, carried: Carried) -> Session<'a> {
+    fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool, carried: Carried) -> Session<'a> {
         let Carried { number, passes, proxied, ssl_reused, ssl_server_name, ssl_alpn, ssl_protocol, ssl_session_id, ssl_cipher, ssl_client } = carried;
         Session { remote: peer, peer, local, proxied, number, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused, ssl_server_name, ssl_alpn, ssl_protocol, ssl_session_id, ssl_cipher, ssl_client, preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes, doing: Cell::new(" while initializing session") }
     }
@@ -604,10 +604,6 @@ impl Session<'_> {
             "ssl_preread_alpn_protocols" => self.preread.borrow().as_ref()?.alpn.clone().unwrap_or_default(),
             "ssl_preread_protocol" => self.preread.borrow().as_ref()?.protocol().to_string(),
             "server_name" => self.server_name.borrow().clone(),
-            _ if crate::geoip::VARIABLES.iter().any(|v| *v == name) => {
-                drop(up);
-                return crate::geoip::stream_value(self.maps.3.as_ref(), name, if crate::unix::is(&self.remote) { 0 } else { crate::geo::mapped(self.remote.ip()) })
-            }
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
@@ -2242,7 +2238,7 @@ mod tests {
         assert!(!denied(&[], at("10.0.0.2:1")));
     }
 
-    fn session<'a>(maps: &'a Maps<crate::geoip::Conf>) -> Session<'a> {
+    fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default(), owner: RefCell::default(), path: RefCell::default(), steps: Steps::default(), passes: 0, doing: Cell::default() }
     }
@@ -2281,7 +2277,7 @@ mod tests {
         let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let peer = geo(&["$peer"], "volatile; default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
         let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
-        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)], Vec::new(), None);
+        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)], Vec::new());
         let mut s = session(&maps);
         let now = crate::vars::Now::default();
         let get = |s: &Session, n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
@@ -2298,7 +2294,7 @@ mod tests {
     fn a_split_clients_value_is_chosen_by_the_murmur2_hash_of_its_source() {
         let block = crate::config::parse("51.2% first; 10% second; * third;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let parts = crate::split::parts("$remote_addr", &block, "t:0").unwrap();
-        let maps = Maps(Vec::new(), Vec::new(), vec![("v".into(), template_with("$connection", &[]).unwrap(), parts)], None);
+        let maps = Maps(Vec::new(), Vec::new(), vec![("v".into(), template_with("$connection", &[]).unwrap(), parts)]);
         let mut s = session(&maps);
         let now = crate::vars::Now::default();
         let mut seen = std::collections::BTreeMap::new();
@@ -2313,7 +2309,7 @@ mod tests {
     fn a_set_variable_takes_the_place_of_a_map_and_is_not_found_until_set() {
         let names = ["m".to_string(), "v".to_string()];
         let m = crate::map::parse("0", &crate::config::parse("default original;", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("m".into(), m)], Vec::new(), Vec::new(), None);
+        let maps = Maps(vec![("m".into(), m)], Vec::new(), Vec::new());
         let s = session(&maps);
         let now = crate::vars::Now::default();
         assert_eq!(s.value("v", &now), None);
@@ -2332,7 +2328,7 @@ mod tests {
         let names = ["x".to_string(), "ncap".to_string()];
         let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let x = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("x".into(), x)], Vec::new(), Vec::new(), None);
+        let maps = Maps(vec![("x".into(), x)], Vec::new(), Vec::new());
         let s = session(&maps);
         let now = crate::vars::Now::default();
         assert_eq!(s.eval(&template_with("$x:${x}:$1", &names).unwrap(), &now), b"9-0-90:9-0-90:9");
@@ -2345,7 +2341,7 @@ mod tests {
         let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let port = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let itself = crate::map::parse("$self", &[], &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new(), Vec::new(), None);
+        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new(), Vec::new());
         let s = session(&maps);
         s.traffic.received.set(8);
         let format = |t: &str, escape| Format { line: template_with(t, &names).unwrap(), escape };

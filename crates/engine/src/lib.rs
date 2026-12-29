@@ -16,7 +16,6 @@ pub mod expires;
 pub mod explain;
 pub mod follow;
 pub mod geo;
-pub mod geoip;
 pub mod gzip;
 pub mod hash;
 pub mod host;

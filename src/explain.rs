@@ -56,7 +56,7 @@ answer for that address. Without it, $remote_addr is 127.0.0.1 and allow and
 deny by address are \"unevaluated\". When a set_real_ip_from of the server or of
 one of its locations holds the address, nginx may replace it; then, or when it
 is not of the family of the address the request comes in on, what uses it is
-\"unevaluated\", and so is each map, geo, split_clients and geoip variable.
+\"unevaluated\", and so is each map, geo and split_clients variable.
 
 The lines are:
 
@@ -808,7 +808,7 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
     let of_client = matches!(v, Var::RemoteAddr | Var::BinaryRemoteAddr | Var::RealipRemote(_) | Var::ProxyAddXForwardedFor | Var::Geo(_) | Var::Map(_) | Var::Split(_));
     of_client && r.peer.get() == UNKNOWN_CLIENT || matches!(v,
         Var::LimitReq | Var::LimitConn | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..)
-        | Var::Geoip(_) | Var::SliceRange | Var::RequestBody | Var::RequestBodyFile | Var::TcpInfo(_) | Var::ProxyProtocol(..) | Var::ProxyProtocolTlv(_))
+        | Var::SliceRange | Var::RequestBody | Var::RequestBodyFile | Var::TcpInfo(_) | Var::ProxyProtocol(..) | Var::ProxyProtocolTlv(_))
 }
 
 const NESTED: usize = 20;
@@ -1859,10 +1859,10 @@ mod tests {
 
     #[test]
     fn leaves_what_the_options_do_not_give_unevaluated() {
-        let conf = "location / {\nroot /x/$status;\nadd_header A $document_root;\nadd_header B $realpath_root;\nadd_header C $slice_range;\nadd_header D $request_body;\nadd_header E $request_body_file;\nadd_header F $tcpinfo_rtt;\nadd_header G $proxy_protocol_addr;\nadd_header H $geoip_country_code;\nfastcgi_param R $document_root;\nfastcgi_pass 127.0.0.1:9000;\n}";
+        let conf = "location / {\nroot /x/$status;\nadd_header A $document_root;\nadd_header B $realpath_root;\nadd_header C $slice_range;\nadd_header D $request_body;\nadd_header E $request_body_file;\nadd_header F $tcpinfo_rtt;\nadd_header G $proxy_protocol_addr;\nfastcgi_param R $document_root;\nfastcgi_pass 127.0.0.1:9000;\n}";
         let headers = headers_of(conf, "http://a:8080/");
-        assert_eq!((headers.len(), headers.iter().filter(|l| l.contains(" unevaluated ")).count()), (8, 8), "{headers:?}");
-        assert_eq!(fastcgi_of(conf, "http://a:8080/", &[])[1], "fastcgi_param t:14 unevaluated R: $document_root");
+        assert_eq!((headers.len(), headers.iter().filter(|l| l.contains(" unevaluated ")).count()), (7, 7), "{headers:?}");
+        assert_eq!(fastcgi_of(conf, "http://a:8080/", &[])[1], "fastcgi_param t:13 unevaluated R: $document_root");
         let length = "location / {\nif ($content_length = \"\") { }\n}";
         assert_eq!(ifs_of(length, "http://a:8080/", &[]), ["if t:5 ($content_length =  )"]);
         assert_eq!(ifs_of(length, "http://a:8080/", &["Transfer-Encoding: chunked"]), ["if t:5 unevaluated ($content_length =  )"]);

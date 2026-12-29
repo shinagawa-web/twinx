@@ -3,15 +3,15 @@ use std::time::Duration;
 
 use crate::piece::Piece;
 
-pub struct Maps<G>(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>, pub Option<G>);
+pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>);
 
-impl<G> Default for Maps<G> {
-    fn default() -> Maps<G> {
-        Maps(Vec::new(), Vec::new(), Vec::new(), None)
+impl Default for Maps {
+    fn default() -> Maps {
+        Maps(Vec::new(), Vec::new(), Vec::new())
     }
 }
 
-impl<G> std::fmt::Debug for Maps<G> {
+impl std::fmt::Debug for Maps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0)).chain(self.2.iter().map(|g| &g.0))).finish()
     }
