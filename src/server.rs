@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddrV4;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::time::Duration;
 
 use rustix::buffer::spare_capacity;
 use rustix::event::{Timespec, epoll};
@@ -18,6 +19,44 @@ const READ_SIZE: usize = 16 << 10;
 const MAX_HEAD: usize = 32 << 10;
 const REQUESTS_PER_CONNECTION: u32 = 1000;
 const ACCEPT_PAUSE: Timespec = Timespec { tv_sec: 0, tv_nsec: 500_000_000 };
+
+const NO_WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 0 };
+
+#[derive(Clone, Copy)]
+struct Ways {
+    register_first: bool,
+    delete_at_close: bool,
+    accept_one: bool,
+    spin: bool,
+    nodelay_off: bool,
+    nodelay_at_accept: bool,
+    quickack_off: bool,
+    linger0: bool,
+    level: bool,
+    inherited_listener: bool,
+    inherited_epoll: bool,
+    events: usize,
+}
+
+impl Ways {
+    fn from_env() -> Self {
+        let on = |name: &str| std::env::var_os(name).is_some();
+        Ways {
+            register_first: on("TRIAL_REGISTER_FIRST"),
+            delete_at_close: on("TRIAL_DELETE_AT_CLOSE"),
+            accept_one: on("TRIAL_ACCEPT_ONE"),
+            spin: on("TRIAL_SPIN"),
+            nodelay_off: on("TRIAL_NODELAY_OFF"),
+            nodelay_at_accept: on("TRIAL_NODELAY_AT_ACCEPT"),
+            quickack_off: on("TRIAL_QUICKACK_OFF"),
+            linger0: on("TRIAL_LINGER0"),
+            level: on("TRIAL_LEVEL"),
+            inherited_listener: on("TRIAL_LISTENER_STDIN"),
+            inherited_epoll: on("TRIAL_EPOLL_STDOUT"),
+            events: std::env::var("TRIAL_EVENTS").ok().and_then(|v| v.parse().ok()).unwrap_or(EVENTS),
+        }
+    }
+}
 
 struct Conn {
     fd: OwnedFd,
@@ -150,14 +189,16 @@ struct Server {
     buf: Vec<u8>,
     answers: Answers,
     accept_paused: bool,
+    ways: Ways,
 }
 
 fn now() -> i64 {
     clock_gettime(ClockId::RealtimeCoarse).tv_sec
 }
 
-fn interest(write: bool) -> epoll::EventFlags {
-    let flags = epoll::EventFlags::IN | epoll::EventFlags::RDHUP | epoll::EventFlags::ET;
+fn interest(write: bool, level: bool) -> epoll::EventFlags {
+    let flags = epoll::EventFlags::IN | epoll::EventFlags::RDHUP;
+    let flags = if level { flags } else { flags | epoll::EventFlags::ET };
     if write { flags | epoll::EventFlags::OUT } else { flags }
 }
 
@@ -168,9 +209,19 @@ impl Server {
     }
 
     fn accept(&mut self) -> io::Result<()> {
-        for _ in 0..EVENTS {
+        for _ in 0..if self.ways.accept_one { 1 } else { EVENTS } {
             match net::accept_with(&self.listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC) {
-                Ok(fd) => self.open(Conn::new(fd)),
+                Ok(fd) => {
+                    if self.ways.nodelay_at_accept {
+                        sockopt::set_tcp_nodelay(&fd, true)?;
+                    }
+                    if self.ways.quickack_off {
+                        sockopt::set_tcp_quickack(&fd, false)?;
+                    }
+                    let mut conn = Conn::new(fd);
+                    conn.nodelay = self.ways.nodelay_off || self.ways.nodelay_at_accept;
+                    self.open(conn);
+                }
                 Err(Errno::AGAIN) => break,
                 Err(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM) => {
                     epoll::delete(&self.epoll, &self.listener)?;
@@ -184,17 +235,21 @@ impl Server {
     }
 
     fn open(&mut self, mut conn: Conn) {
-        let write = match conn.drive(&mut self.buf, &self.answers) {
-            Next::Close => return,
-            Next::Read => false,
-            Next::Write => true,
+        let write = if self.ways.register_first {
+            false
+        } else {
+            match conn.drive(&mut self.buf, &self.answers) {
+                Next::Close => return self.before_close(&conn),
+                Next::Read => false,
+                Next::Write => true,
+            }
         };
         conn.waits_to_write = write;
         let slot = self.free.pop().unwrap_or_else(|| {
             self.conns.push(None);
             self.conns.len() - 1
         });
-        if epoll::add(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write)).is_ok() {
+        if epoll::add(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write, self.ways.level)).is_ok() {
             self.conns[slot] = Some(conn);
         } else {
             self.free.push(slot);
@@ -211,7 +266,7 @@ impl Server {
         };
         if write != conn.waits_to_write {
             conn.waits_to_write = write;
-            if epoll::modify(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write)).is_err() {
+            if epoll::modify(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write, self.ways.level)).is_err() {
                 self.close(slot)?;
             }
         }
@@ -219,9 +274,20 @@ impl Server {
     }
 
     fn close(&mut self, slot: usize) -> io::Result<()> {
-        self.conns[slot] = None;
+        if let Some(conn) = self.conns[slot].take() {
+            if self.ways.delete_at_close {
+                epoll::delete(&self.epoll, &conn.fd)?;
+            }
+            self.before_close(&conn);
+        }
         self.free.push(slot);
         self.resume()
+    }
+
+    fn before_close(&self, conn: &Conn) {
+        if self.ways.linger0 {
+            let _ = sockopt::set_socket_linger(&conn.fd, Some(Duration::ZERO));
+        }
     }
 
     fn resume(&mut self) -> io::Result<()> {
@@ -233,10 +299,10 @@ impl Server {
     }
 
     fn run(&mut self) -> io::Result<()> {
-        let mut events = Vec::with_capacity(EVENTS);
+        let mut events = Vec::with_capacity(self.ways.events);
         loop {
             events.clear();
-            let timeout = self.accept_paused.then_some(&ACCEPT_PAUSE);
+            let timeout = if self.ways.spin { Some(&NO_WAIT) } else { self.accept_paused.then_some(&ACCEPT_PAUSE) };
             match epoll::wait(&self.epoll, spare_capacity(&mut events), timeout) {
                 Ok(_) => {}
                 Err(Errno::INTR) => continue,
@@ -257,20 +323,31 @@ impl Server {
     }
 }
 
-pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+fn bind(addr: SocketAddrV4) -> io::Result<OwnedFd> {
     let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
     let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&listener, true)?;
     net::bind(&listener, &addr)?;
     net::listen(&listener, BACKLOG)?;
+    Ok(listener)
+}
+
+pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+    let ways = Ways::from_env();
+    let listener = if ways.inherited_listener { io::stdin().as_fd().try_clone_to_owned()? } else { bind(addr)? };
     let mut server = Server {
-        epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
+        epoll: if ways.inherited_epoll {
+            io::stdout().as_fd().try_clone_to_owned()?
+        } else {
+            epoll::create(epoll::CreateFlags::CLOEXEC)?
+        },
         listener,
         conns: Vec::new(),
         free: Vec::new(),
         buf: Vec::with_capacity(READ_SIZE),
         answers: Answers::new(now()),
         accept_paused: false,
+        ways,
     };
     server.listen()?;
     server.run()
