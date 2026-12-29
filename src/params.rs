@@ -243,7 +243,7 @@ pub struct Line<'a> {
     pub texts: &'a crate::vars::Texts,
 }
 
-fn same_name(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && upper(a).eq(upper(b)) }
+pub fn same_name(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && upper(a).eq(upper(b)) }
 
 impl Line<'_> {
     fn args(&self) -> &[u8] { self.target.iter().position(|&c| c == b'?').map_or(&[], |at| &self.target[at + 1..]) }
