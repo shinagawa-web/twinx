@@ -33,7 +33,7 @@ scenarios = [q for n in NAMES for q in bench.SCENARIOS if q["name"] == n]
 prefix = "/work/twinx"
 for d in ("conf", "logs"):
     os.makedirs(f"{prefix}/{d}", exist_ok=True)
-names = [n for n in WAYS if not only or n in only]
+names = only or list(WAYS)
 middle = names[1:] if not only else []
 if middle:
     k = rnd * 5 % len(middle)
