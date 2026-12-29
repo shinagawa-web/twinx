@@ -33,8 +33,6 @@ const GZIP_PROXIED: &[(&str, u32)] = &[
 
 const KEEPALIVE_DISABLE: &[(&str, u32)] = &[("none", 1 << 1), ("msie6", 1 << 2), ("safari", 1 << 3)];
 
-const DAV_METHODS: &[(&str, u32)] = &[("off", 1 << 1), ("put", 1 << 4), ("delete", 1 << 5), ("mkcol", 1 << 6), ("copy", 1 << 7), ("move", 1 << 8)];
-
 const USERID_FLAGS: &[(&str, u32)] = &[
     ("off", 1 << 1), ("secure", 1 << 2), ("httponly", 1 << 3), ("samesite=strict", (1 << 4) | (1 << 5)), ("samesite=lax", (1 << 4) | (1 << 6)), ("samesite=none", (1 << 4) | (1 << 7)),
 ];
@@ -56,7 +54,6 @@ fn masks(name: &str) -> Option<&'static [(&'static str, u32)]> {
         "proxy_ignore_headers" | "fastcgi_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" | "grpc_ignore_headers" => IGNORE_HEADERS,
         "gzip_proxied" => GZIP_PROXIED,
         "keepalive_disable" => KEEPALIVE_DISABLE,
-        "dav_methods" => DAV_METHODS,
         "userid_flags" => USERID_FLAGS,
         "imap_auth" => IMAP_AUTH,
         "pop3_auth" => POP3_AUTH,

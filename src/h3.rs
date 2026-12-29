@@ -2253,7 +2253,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-h3-limit-req-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("access.log");
-        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_reset:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ limit_req zone=h3_reset burst=2; root {}; dav_methods PUT; }} }} }}", log.display(), dir.display());
+        let (upstream, _told) = crate::http::tests::listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let _ = std::io::Read::read(&mut s, &mut [0; 4096]);
+            let _ = std::io::Write::write_all(&mut s, b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        });
+        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_reset:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ limit_req zone=h3_reset burst=2; proxy_pass http://{upstream}; }} }} }}", log.display());
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
@@ -2598,7 +2602,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-h3-ends-{}", std::process::id()));
         let log = dir.join("access.log");
         let watched = log.clone();
-        let config = configured(&dir, &format!("location / {{ root {}; dav_methods PUT; }}", dir.display()));
+        let config = configured(&dir, &format!("location / {{ root {}; }} location /put {{ proxy_pass http://127.0.0.1:1; }}", dir.display()));
         std::fs::write(dir.join("large"), vec![b'x'; 4 << 20]).unwrap();
         let got = Rc::new(RefCell::new(None));
         let seen = got.clone();
@@ -2702,8 +2706,11 @@ mod tests {
     fn a_body_waiting_on_limit_req_is_not_read_past_the_stream_flow_control() {
         let dir = std::env::temp_dir().join(format!("twinx-h3-held-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("x"), "x").unwrap();
-        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_held:1m rate=1r/m; server {{ listen 127.0.0.1:1; access_log off; location / {{ limit_req zone=h3_held burst=2; root {}; dav_methods PUT; client_max_body_size 8m; }} }} }}", dir.display());
+        let (upstream, _told) = crate::http::tests::listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let _ = std::io::Read::read(&mut s, &mut [0; 4096]);
+            let _ = std::io::Write::write_all(&mut s, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_held:1m rate=1r/m; server {{ listen 127.0.0.1:1; access_log off; location / {{ limit_req zone=h3_held burst=2; proxy_pass http://{upstream}; client_max_body_size 8m; }} }} }}");
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let got = Rc::new(RefCell::new(None));
         let seen = got.clone();

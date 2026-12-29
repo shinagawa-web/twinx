@@ -72,8 +72,6 @@ pub mod filter;
 #[macro_use]
 pub mod charset;
 #[macro_use]
-pub mod dav;
-#[macro_use]
 pub mod mirror;
 mod module;
 #[macro_use]
@@ -149,7 +147,7 @@ macro_rules! level {
 }
 
 level! {
-    [gzip_level http2_level quic_level ssi_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
+    [gzip_level http2_level quic_level ssi_level filter_level charset_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
     pub skipped: Vec<Skipped>,
     pub skipped_own: usize,
     pub script: Vec<OpOf<K>>,
@@ -306,7 +304,6 @@ pub const DIRECTIVES: &[&[Spec]] = &[
     backends::BACKENDS_DIRECTIVES,
     cache::CACHE_DIRECTIVES,
     charset::CHARSET_DIRECTIVES,
-    dav::DAV_DIRECTIVES,
     filter::FILTER_DIRECTIVES,
     gzip::GZIP_DIRECTIVES,
     http::HTTP_DIRECTIVES,
@@ -600,11 +597,11 @@ pub const REPEATED: &[&str] = &[
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
-    "dav_methods", "empty_gif", "fastcgi_split_path_info", "flv", "grpc_set_header", "gzip_disable", "gzip_proxied", "mp4", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "ssi_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
+    "empty_gif", "fastcgi_split_path_info", "flv", "grpc_set_header", "gzip_disable", "gzip_proxied", "mp4", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "ssi_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
 
 const JOINED: &[&str] = &[
-    "addition_types", "charset_types", "dav_methods", "early_hints", "gzip_proxied", "gzip_types", "index", "keepalive_disable", "ssi_types", "sub_filter_types", "userid_flags", "valid_referers", "proxy_next_upstream", "fastcgi_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "scgi_next_upstream", "uwsgi_next_upstream", "tunnel_next_upstream", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
+    "addition_types", "charset_types", "early_hints", "gzip_proxied", "gzip_types", "index", "keepalive_disable", "ssi_types", "sub_filter_types", "userid_flags", "valid_referers", "proxy_next_upstream", "fastcgi_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "scgi_next_upstream", "uwsgi_next_upstream", "tunnel_next_upstream", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
 
 pub const COMBINED: &str =
