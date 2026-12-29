@@ -318,11 +318,19 @@ impl Drop for Busy {
 
 struct Places {
     total: usize,
+    all: usize,
     free: usize,
+    crowd: crate::trim::Crowd,
     waiting: Waiting,
     warned: i64,
     logs: Vec<Arc<crate::log::Log>>,
     retired: bool,
+}
+
+impl Places {
+    fn open(&self) -> usize {
+        self.all.saturating_sub(self.free)
+    }
 }
 
 #[derive(Default)]
@@ -441,7 +449,7 @@ impl std::fmt::Debug for Seat {
 }
 
 thread_local! {
-    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, free: usize::MAX, waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
+    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, all: usize::MAX, free: usize::MAX, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
 }
 
 tokio::task_local! {
@@ -467,6 +475,7 @@ pub(crate) fn seat() -> Result<Seat, usize> {
         }
         if p.free == 0 { return Err(p.total) }
         p.free -= 1;
+        p.crowd.opened(p.open());
         Ok(Seat(p.waiting.enter()))
     })
 }
@@ -504,7 +513,17 @@ impl Drop for Seat {
         PLACES.with_borrow_mut(|p| {
             p.waiting.leave(&self.0);
             if !self.0.freed.replace(true) { p.free += 1 }
+            p.crowd.closed(p.open());
         })
+    }
+}
+
+async fn trim_after_crowds() {
+    let fell = PLACES.with_borrow(|p| p.crowd.fell.clone());
+    loop {
+        fell.notified().await;
+        tokio::time::sleep(PLACES.with_borrow(|p| p.crowd.wait(Instant::now()))).await;
+        if PLACES.with_borrow_mut(|p| p.crowd.due(p.open(), Instant::now())) { crate::trim::trim() }
     }
 }
 
@@ -528,7 +547,10 @@ fn number() -> u64 {
 }
 
 pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> Result<Vec<JoinHandle<()>>, String> {
-    PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
+    PLACES.with_borrow_mut(|p| {
+        (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone());
+        p.all = p.free;
+    });
     let tls: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ssl).copied().collect();
     let addrs: Vec<(SocketAddr, bool, Module)> = listeners.iter().map(|(_, a, m)| (*a, tls.contains(a), *m)).collect();
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
@@ -536,6 +558,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
     let mut quic = crate::stream_udp::serve(&config, worker);
     quic.extend(crate::stream_proxy::resolving(&config, worker == 0));
     quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).flat_map(|u| u.keep_resolved(worker == 0)));
+    if crate::trim::HELPS { quic.push(crate::clock::spawn_local(trim_after_crowds())) }
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
@@ -16657,7 +16680,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     fn places(total: usize, free: usize) {
-        PLACES.with_borrow_mut(|p| *p = Places { total, free, waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
+        PLACES.with_borrow_mut(|p| *p = Places { total, all: free, free, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
     }
 
     fn listed() -> Vec<*const Place> {
