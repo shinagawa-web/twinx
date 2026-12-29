@@ -78,10 +78,9 @@ impl Short {
     }
 
     pub(super) async fn send(&self, level: &Level, asked: &Asked<'_>, stream: &mut Stream) -> Option<(Went, Size)> {
-        let Stream::Tcp(tcp) = stream else { return None };
         std::future::poll_fn(|cx| Poll::Ready(match self {
-            Short::Text(text) => text.write(tcp, cx),
-            Short::Files(files) => files.write(level, asked, tcp, cx),
+            Short::Text(text) => text.write(stream, cx),
+            Short::Files(files) => files.write(level, asked, stream, cx),
         })).await
     }
 
@@ -121,9 +120,9 @@ fn added(level: &Level, code: u16) -> Option<String> {
     Some(lines + "\r\n")
 }
 
-fn put(tcp: &mut TcpStream, cx: &mut Context, answer: &[u8]) -> Option<Went> {
-    match Pin::new(tcp).poll_write(cx, answer) {
-        Poll::Ready(Ok(n)) if n == answer.len() => Some(Went::Whole),
+fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Went> {
+    match Pin::new(&mut *stream).poll_write(cx, answer) {
+        Poll::Ready(Ok(n)) if n == answer.len() && !stream.buffered() => Some(Went::Whole),
         Poll::Ready(Ok(n)) if n > 0 => Some(Went::Left(answer[n..].to_vec())),
         _ => None,
     }
@@ -172,7 +171,7 @@ impl Text {
         of(&head[..head.len() - 4], body)
     }
 
-    fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
+    fn write(&self, stream: &mut Stream, cx: &mut Context) -> Option<(Went, Size)> {
         let now = crate::clock::seconds();
         let mut kept = self.answer.lock().unwrap_or_else(|e| e.into_inner());
         let (at, answer) = &mut *kept;
@@ -180,7 +179,14 @@ impl Text {
             crate::clock::date_line(|line| answer[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
             *at = now;
         }
-        Some((put(tcp, cx, answer)?, Size { head: answer.len() - self.body, body: self.body }))
+        let size = Size { head: answer.len() - self.body, body: self.body };
+        if let Stream::Tcp(_) = stream { return Some((put(stream, cx, answer)?, size)) }
+        ROOM.with_borrow_mut(|room| {
+            room.clear();
+            room.extend_from_slice(answer);
+        });
+        drop(kept);
+        ROOM.with_borrow(|room| Some((put(stream, cx, room)?, size)))
     }
 }
 
@@ -242,11 +248,12 @@ impl Files {
         Some((ready, Size { head, body }))
     }
 
-    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
+    fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Went, Size)> {
         let (file, meta, path) = self.open(level, asked)?;
         let len = meta.len();
-        let large = !asked.head && len > self.once;
-        if large && !level.sendfile { return None }
+        let plain = matches!(stream, Stream::Tcp(_));
+        let large = !asked.head && len > if plain { self.once } else { PIECE };
+        if large && plain && !level.sendfile { return None }
         ROOM.with_borrow_mut(|room| {
             room.clear();
             self.head(level, asked.path, &meta, room);
@@ -257,7 +264,7 @@ impl Files {
                 room.resize(at + len as usize, 0);
                 file.read_exact_at(&mut room[at..], 0).ok()?;
             }
-            Some((put(tcp, cx, room)?, size))
+            Some((put(stream, cx, room)?, size))
         })
     }
 
@@ -299,23 +306,34 @@ pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBo
     (sent, pace.sent)
 }
 
+pub(super) async fn send_large_tls(stream: &mut Stream, (head, file): (&[u8], Box<FileBody>), level: &Level, r: &Request) -> (bool, usize) {
+    let pace = Pace::new(0, 0, crate::clock::seconds());
+    let (written, (sent, _), _) = send_file(stream, file, &Response::default(), (head, false), pace, (r, level), (None, |_, _| Vec::new())).await;
+    (written, sent)
+}
+
 pub fn told(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), (buf, version): (&[u8], &str), tell: impl FnOnce(&Request)) {
-    let Ok((_, _, mut r)) = route(config, &listen, local, &crate::vars::text(buf)) else { return };
+    if let Some(r) = request(config, (listen, local, peer), (buf, version)) { tell(&r) }
+}
+
+pub fn request(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), (buf, version): (&[u8], &str)) -> Option<Request> {
+    let (_, _, mut r) = route(config, &listen, local, &crate::vars::text(buf)).ok()?;
     r.peer.set(peer.0);
     if version != "HTTP/1.1" { r.line = r.line.replace("HTTP/1.1", version); }
     r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
-    tell(&r);
+    Some(r)
 }
 
-pub fn listens(config: &Config, listen: SocketAddr) -> bool {
-    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.ssl && !on.proxy_protocol)
+pub fn listens(config: &Config, listen: SocketAddr, tls: bool) -> bool {
+    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| on.ssl == tls && !on.proxy_protocol)
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+pub fn found<'a, 'b>(config: &'a Config, (listen, shaken): (SocketAddr, Option<usize>), header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
     if buf.len() > header_buffer { return None }
     let asked = asked(buf)?;
-    let (_, level, short) = placed(config, (listen, false), &asked)?;
+    let (server, level, short) = placed(config, (listen, false), &asked)?;
+    if shaken.is_some_and(|at| server.level.ssl_verify_client > 0 || !config.servers.get(at).is_some_and(|s| std::ptr::eq(s, server))) { return None }
     Some((level, short, asked))
 }
 
