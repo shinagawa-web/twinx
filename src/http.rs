@@ -1063,14 +1063,18 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
-    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
+    let (level, short, asked) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
     if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
-    let left = short.send(stream).await?;
-    if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
+    let went = short.send(level, &asked, stream).await?;
+    if let short::Went::Whole = went { crate::shm::count(Stat::Requests); return Some((level, true)) }
     let (mut phase, _busy) = (Phase::default(), Busy::new());
     phase.writing();
-    Some((level, write_all(stream, &left, send_timeout(level)).await))
+    Some((level, match went {
+        short::Went::Whole => true,
+        short::Went::Left(left) => write_all(stream, &left, send_timeout(level)).await,
+        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, (listen, local, peer), buf, level, severity, msg))).await,
+    }))
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1115,7 +1119,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await {
+            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected)).await {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
                 if !sent || shutting() {
@@ -2119,11 +2123,12 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
 
 async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &mut FileBody, mut parts: std::slice::Iter<'_, (Vec<u8>, u64, u64)>, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
     let (tcp, ssl) = match stream { Stream::Tcp(tcp) => (tcp, ""), Stream::Ktls(k) => (k.tcp(), "SSL_"), _ => return false };
+    let told = |severity: &str, msg: &str| log_at(level, r, severity, msg, "");
     let sent = async {
-        if !send_part((tcp, ssl), (before, if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
+        if !send_part((tcp, ssl), (before, if parts.len() == 0 { after } else { &[] }), file, pace, (&told, level)).await { return false }
         while let Some((lead, start, len)) = parts.next() {
             (file.start, file.len) = (*start, *len);
-            if !send_part((tcp, ssl), (&[lead, &[], &[]], if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
+            if !send_part((tcp, ssl), (&[lead, &[], &[]], if parts.len() == 0 { after } else { &[] }), file, pace, (&told, level)).await { return false }
         }
         true
     };
@@ -2135,7 +2140,7 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), fil
     sent
 }
 
-async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
+async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (told, level): (&dyn Fn(&str, &str), &Level)) -> bool {
     let lead = before.iter().map(|b| b.len()).sum::<usize>();
     let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
     let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
@@ -2175,10 +2180,10 @@ async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3]
             Some(e) => {
                 let path = path_text(&file.path);
                 match (e.raw_os_error(), ssl) {
-                    (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
+                    (None, _) => told("alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64)),
                     (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
-                    (Some(_), "") => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
-                    (Some(n), _) => log_at(level, r, ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                    (Some(_), "") => told("alert", &format!("sendfile() failed {} while sending response to client", os_error(&e))),
+                    (Some(n), _) => told(ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e))),
                 }
                 return false
             }
