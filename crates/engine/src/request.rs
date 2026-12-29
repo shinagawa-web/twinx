@@ -31,12 +31,15 @@ thread_local! {
     static SPARE: Cell<Vec<String>> = const { Cell::new(Vec::new()) };
 }
 
+const SPARE_TEXTS: usize = 128;
+const MOST_SPARE_TEXTS: usize = 8192;
+
 pub struct Spare(Vec<String>);
 
 impl Spare {
     #[inline]
     pub fn keep(&mut self, mut text: String) {
-        if self.0.len() >= 128 || !(24..=256).contains(&text.capacity()) { return }
+        if self.0.len() >= MOST_SPARE_TEXTS || !(24..=256).contains(&text.capacity()) { return }
         text.clear();
         self.0.push(text);
     }
@@ -47,6 +50,13 @@ pub fn recycle(give: impl FnOnce(&mut Spare)) {
     let mut spare = Spare(SPARE.take());
     give(&mut spare);
     SPARE.set(spare.0);
+}
+
+pub fn trim_spare() {
+    let mut spare = SPARE.take();
+    spare.truncate(SPARE_TEXTS);
+    spare.shrink_to_fit();
+    SPARE.set(spare);
 }
 
 pub fn lent(text: &str) -> String {
@@ -614,6 +624,18 @@ mod tests {
                 recycle(|spare| again.1.into_iter().chain(again.2.into_iter().flat_map(|(n, v)| [n, v])).for_each(|text| spare.keep(text)));
             }
         }
+    }
+
+    #[test]
+    fn spare_texts_grow_with_a_crowd_up_to_a_limit_and_are_given_back() {
+        let count = || { let spare = SPARE.take(); let count = spare.len(); SPARE.set(spare); count };
+        let crowd = |of: usize| { let texts: Vec<_> = (0..of).map(|_| lent("text")).collect(); recycle(|spare| texts.into_iter().for_each(|text| spare.keep(text))) };
+        for of in [1000, 100, 1500] { crowd(of); }
+        assert_eq!(count(), 1500);
+        crowd(MOST_SPARE_TEXTS + 1);
+        assert_eq!(count(), MOST_SPARE_TEXTS);
+        trim_spare();
+        assert_eq!(count(), SPARE_TEXTS);
     }
 
     #[test]

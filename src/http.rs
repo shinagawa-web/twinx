@@ -539,7 +539,11 @@ async fn trim_after_crowds() {
     loop {
         fell.notified().await;
         tokio::time::sleep(PLACES.with_borrow(|p| p.crowd.wait(Instant::now()))).await;
-        if PLACES.with_borrow_mut(|p| p.crowd.due(p.open(), Instant::now())) { crate::trim::trim() }
+        if PLACES.with_borrow_mut(|p| p.crowd.due(p.open(), Instant::now())) {
+            Turns::trim_spare();
+            twinx_engine::request::trim_spare();
+            crate::trim::trim();
+        }
     }
 }
 
@@ -574,7 +578,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
     let mut quic = crate::stream_udp::serve(&config, worker);
     quic.extend(crate::stream_proxy::resolving(&config, worker == 0));
     quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).flat_map(|u| u.keep_resolved(worker == 0)));
-    if crate::trim::HELPS { quic.push(crate::clock::spawn_local(trim_after_crowds())) }
+    quic.push(crate::clock::spawn_local(trim_after_crowds()));
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
@@ -1022,6 +1026,7 @@ struct Turns {
 }
 
 const SPARE_TURNS: usize = 8;
+const MOST_SPARE_TURNS: usize = 256;
 
 thread_local! {
     static TURNS: RefCell<Vec<Turns>> = const { RefCell::new(Vec::new()) };
@@ -1031,6 +1036,15 @@ impl Turns {
     fn new() -> Turns {
         let steps = Handover::default();
         Turns { future: Box::pin(turns(steps.clone())), steps }
+    }
+
+    fn trim_spare() {
+        let more = TURNS.with_borrow_mut(|t| {
+            let more = t.split_off(t.len().min(SPARE_TURNS));
+            t.shrink_to_fit();
+            more
+        });
+        drop(more);
     }
 
     fn begin(client: Client, asked: Asked) -> Turns {
@@ -1047,7 +1061,7 @@ impl Turns {
                 other => { self.steps.set(other); Poll::Pending }
             }
         }).await;
-        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(self) });
+        TURNS.with_borrow_mut(|t| if t.len() < MOST_SPARE_TURNS { t.push(self) });
         client
     }
 }

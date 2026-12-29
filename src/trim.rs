@@ -2,8 +2,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-pub(crate) const HELPS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
-
 const CROWD: usize = 32;
 const SETTLE: Duration = Duration::from_secs(2);
 const APART: Duration = Duration::from_secs(10);
