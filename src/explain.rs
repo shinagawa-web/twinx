@@ -145,8 +145,7 @@ location matched, or for a regex location the alias with its captures, with
 serving's own code. For a URI that ends in \"/\", the index in effect
 (\"index default index.html\" for nginx's default) and one file line for each
 name it tries; a name that starts with \"/\" is an internal redirect to that
-URI. A method that dav_methods of the location allows says \"dav unevaluated\"
-in place of the file: its status depends on the files there. POST says
+URI. POST says
 \"file PATH status=405 when it exists\", for each name of the index too: the
 server refuses it once it has opened the file. Another method
 but GET, HEAD and POST says \"file status=405\"; alias after a
@@ -157,7 +156,6 @@ unevaluated\":
   index FILE:LINE NAME ...
   file PATH[ status=405 when it exists]
   internal FILE:LINE URI
-  dav unevaluated
 
 then one line for each response header that add_header adds:
 
@@ -677,7 +675,6 @@ fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, lim
         Some((name, w)) => format!("{name} {} {}", w.at, w.value),
         None => format!("root default {}", level.root.display()),
     }];
-    if crate::dav::method(&r.method).is_some_and(|m| level.dav_methods & m != 0) { lines.push("dav unevaluated".into()); return lines }
     let vars = if level.alias.is_some() { &level.alias_vars } else { &level.root_vars };
     if vars.as_ref().is_some_and(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         lines.push("file unevaluated".into());
@@ -2066,28 +2063,8 @@ mod tests {
     }
 
     #[test]
-    fn leaves_a_method_of_dav_methods_unevaluated() {
-        let conf = "root /srv;\nlocation / { }\nlocation /dav/ {\ndav_methods PUT DELETE MKCOL COPY MOVE;\nlocation /dav/off/ { dav_methods off; }\nlocation /dav/in/ { }\n}\nlocation /put/ { dav_methods put; }\nlocation /var/ { root /srv/$request_id; dav_methods PUT; }\nlocation /gif/ { empty_gif; dav_methods PUT; }";
-        let last = |method: &str, path: &str| files_of(conf, method, &format!("http://a:8080{path}")).pop();
-        for method in ["PUT", "DELETE", "MKCOL", "COPY", "MOVE"] {
-            for path in ["/dav/f", "/dav/d/", "/dav/in/f"] {
-                assert_eq!(files_of(conf, method, &format!("http://a:8080{path}")), ["root t:4 /srv"], "{method} {path}");
-                assert_eq!(explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), method, &format!("http://a:8080{path}"), &[]).last().unwrap(), "dav unevaluated", "{method} {path}");
-            }
-            for path in ["/f", "/dav/off/f"] { assert_eq!(last(method, path).unwrap(), "file status=405", "{method} {path}"); }
-            assert_eq!(last(method, "/put/f").unwrap() == "file status=405", method != "PUT", "{method}");
-        }
-        assert_eq!(last("PATCH", "/dav/f").unwrap(), "file status=405");
-        assert_eq!(last("GET", "/dav/f").unwrap(), "file /srv/dav/f");
-        assert_eq!(last("DELETE", "/var/f").unwrap(), "file unevaluated");
-        assert!(last("PUT", "/var/f").unwrap().starts_with("root "));
-        let gif = explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "PUT", "http://a:8080/gif/f", &[]);
-        assert!(gif.last().unwrap().starts_with("empty_gif ") && gif.last().unwrap().ends_with("status=405"), "{gif:?}");
-    }
-
-    #[test]
     fn says_that_a_post_to_a_file_that_exists_is_refused() {
-        let conf = "root /srv;\nlocation / { }\nlocation /ix/ {\nindex a.html b.html /fallback;\n}\nlocation /al/ {\nalias /data/;\n}\nlocation /dav/ { dav_methods PUT DELETE MKCOL COPY MOVE; }\nlocation /le/ {\nlimit_except GET {\nallow all;\n}\n}\nlocation /var/ { root /srv/$request_id; }\nlocation /iv/ { index $request_id b.html; }";
+        let conf = "root /srv;\nlocation / { }\nlocation /ix/ {\nindex a.html b.html /fallback;\n}\nlocation /al/ {\nalias /data/;\n}\nlocation /dav/ { }\nlocation /le/ {\nlimit_except GET {\nallow all;\n}\n}\nlocation /var/ { root /srv/$request_id; }\nlocation /iv/ { index $request_id b.html; }";
         for (method, refused) in [("GET", ""), ("HEAD", ""), ("POST", " status=405 when it exists")] {
             let said = |path: &str| files_of(conf, method, &format!("http://a:8080{path}"));
             for (path, root, file) in [("/f", "root t:4 /srv", "/srv/f"), ("/al/f", "alias t:10 /data/", "/data/f"), ("/dav/f", "root t:4 /srv", "/srv/dav/f"), ("/le/f", "root t:4 /srv", "/srv/le/f")] {

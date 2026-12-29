@@ -535,12 +535,11 @@ pub struct Request {
 pub struct BodyFile {
     path: PathBuf,
     file: Arc<std::fs::File>,
-    moved: Rc<Cell<bool>>,
 }
 
 impl From<(PathBuf, std::fs::File)> for BodyFile {
     fn from((path, file): (PathBuf, std::fs::File)) -> BodyFile {
-        BodyFile { path, file: Arc::new(file), moved: Rc::default() }
+        BodyFile { path, file: Arc::new(file) }
     }
 }
 
@@ -551,10 +550,6 @@ impl AsRef<std::path::Path> for BodyFile {
 }
 
 impl BodyFile {
-    pub fn moved(&self) {
-        self.moved.set(true);
-    }
-
     pub fn opened(&self) -> std::io::Result<(u64, Arc<std::fs::File>)> {
         Ok((self.file.metadata()?.len(), self.file.clone()))
     }
@@ -564,7 +559,7 @@ impl BodyFile {
     }
 
     pub fn remove(self) {
-        if !self.moved.get() { let _ = std::fs::remove_file(&self.path); }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

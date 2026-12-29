@@ -487,9 +487,8 @@ fn repeated_directives_keep_every_line() {
     assert_eq!([l.proxy_cache_post, l.fastcgi_cache_post, l.scgi_cache_post, l.uwsgi_cache_post], [true; 4]);
     let l = read("proxy_cache_use_stale error; proxy_cache_use_stale timeout; fastcgi_cache_use_stale error; fastcgi_cache_use_stale timeout; scgi_cache_use_stale error; scgi_cache_use_stale timeout; uwsgi_cache_use_stale error; uwsgi_cache_use_stale timeout;");
     for stale in [&l.proxy_cache_use_stale, &l.fastcgi_cache_use_stale, &l.scgi_cache_use_stale, &l.uwsgi_cache_use_stale] { assert_eq!(*stale, ["error", "timeout"]); }
-    let l = read("proxy_next_upstream error; proxy_next_upstream timeout; uwsgi_next_upstream error; uwsgi_next_upstream timeout; fastcgi_next_upstream off; fastcgi_next_upstream error; index a; index b; dav_methods PUT; dav_methods DELETE; userid_flags secure; userid_flags httponly;");
+    let l = read("proxy_next_upstream error; proxy_next_upstream timeout; uwsgi_next_upstream error; uwsgi_next_upstream timeout; fastcgi_next_upstream off; fastcgi_next_upstream error; index a; index b; userid_flags secure; userid_flags httponly;");
     assert_eq!((l.proxy_next_upstream, l.uwsgi_next_upstream.0, l.fastcgi_next_upstream.len(), l.index.len()), (vec!["error".to_string(), "timeout".into()], vec!["error".to_string(), "timeout".into()], 0, 2));
-    assert_eq!(l.dav_methods, read("dav_methods PUT DELETE;").dav_methods);
     assert!(l.userid.secure && l.userid.httponly);
     let l = read("valid_referers none; valid_referers blocked; valid_referers a.com;");
     assert!(l.referers.is_some_and(|r| r.none && r.blocked));

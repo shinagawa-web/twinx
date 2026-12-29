@@ -1,5 +1,3 @@
-pub const METHODS: &[(&str, u8)] = &[("PUT", 1), ("DELETE", 2), ("MKCOL", 4), ("COPY", 8), ("MOVE", 16)];
-
 pub fn dir_access(access: u32) -> u32 {
     access | (access & 0o444) >> 2
 }

@@ -95,15 +95,6 @@ events { } http { keepalive_requests 9223372036854775807; server { listen 127.0.
 events { } http { keepalive_requests 9223372036854775808; server { listen 127.0.0.1:8080; } }	"keepalive_requests" directive invalid number
 events { } http { keepalive_requests 18446744073709551615; server { listen 127.0.0.1:8080; } }	"keepalive_requests" directive invalid number
 events { } http { keepalive_requests 18446744073709551616; server { listen 127.0.0.1:8080; } }	"keepalive_requests" directive invalid number
-events { } http { min_delete_depth 2147483647; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 2147483648; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 3000000000; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 4294967295; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 4294967296; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 9223372036854775807; server { listen 127.0.0.1:8080; } }	
-events { } http { min_delete_depth 9223372036854775808; server { listen 127.0.0.1:8080; } }	"min_delete_depth" directive invalid number
-events { } http { min_delete_depth 18446744073709551615; server { listen 127.0.0.1:8080; } }	"min_delete_depth" directive invalid number
-events { } http { min_delete_depth 18446744073709551616; server { listen 127.0.0.1:8080; } }	"min_delete_depth" directive invalid number
 events { } http { ssl_verify_depth 2147483647; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_verify_depth 2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { ssl_verify_depth 3000000000; server { listen 127.0.0.1:8080; } }	

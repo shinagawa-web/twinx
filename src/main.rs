@@ -69,7 +69,7 @@ use conf::ConfigMethods;
 use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t, sigset_t};
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module \
---with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_random_index_module --with-http_secure_link_module --with-http_slice_module \
+--with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_random_index_module --with-http_secure_link_module --with-http_slice_module \
 --with-stream --with-stream_realip_module --with-stream_ssl_module --with-stream_ssl_preread_module;
 
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
