@@ -1422,8 +1422,10 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
 
 fn udp_to(addr: SocketAddr, bound: Option<socket2::Socket>) -> std::io::Result<tokio::net::UdpSocket> {
     let to = crate::unix::path(&addr).map_or_else(|| Ok(addr.into()), socket2::SockAddr::unix)?;
-    let socket = bound.map_or_else(|| socket2::Socket::new(to.domain(), socket2::Type::DGRAM, None), Ok)?;
-    socket.set_nonblocking(true)?;
+    let socket = match bound {
+        Some(socket) => { socket.set_nonblocking(true)?; socket }
+        None => socket2::Socket::new(to.domain(), socket2::Type::DGRAM.nonblocking(), None)?,
+    };
     socket.connect(&to)?;
     tokio::net::UdpSocket::from_std(socket.into())
 }
