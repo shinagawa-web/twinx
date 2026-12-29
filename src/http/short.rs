@@ -26,7 +26,7 @@ pub enum Short { Text(Text), Files(Files), Proxy(Direct), Fastcgi(Records) }
 pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
-enum Bit { Text(Vec<u8>), Host, Addr, Forwarded }
+enum Bit { Text(Vec<u8>), Scheme, Host, Port, Addr, Forwarded }
 
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8> }
@@ -182,6 +182,17 @@ fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Went> {
     }
 }
 
+fn over_tls(stream: &Stream) -> Option<bool> {
+    match stream { Stream::Tcp(_) => Some(false), Stream::Server(..) => Some(true), _ => None }
+}
+
+async fn sealed(stream: &mut Stream, answer: Vec<u8>) -> Went {
+    let went = std::future::poll_fn(|cx| Poll::Ready(put(stream, cx, &answer))).await;
+    let Some(went) = went else { return Went::Left(answer) };
+    recycle(answer);
+    went
+}
+
 impl Text {
     fn of(level: &Level) -> Option<Text> {
         let Some(Op::Return(code, text, _)) = level.script.first() else { return None };
@@ -296,7 +307,8 @@ impl Direct {
             for part in &value.0 {
                 match part {
                     Part::Text(text) => text_on(&mut set, text),
-                    Part::Var(Var::Scheme) => text_on(&mut set, "http"),
+                    Part::Var(Var::Scheme) => set.push(Bit::Scheme),
+                    Part::Var(Var::ServerPort) => set.push(Bit::Port),
                     Part::Var(Var::Host) => set.push(Bit::Host),
                     Part::Var(Var::RemoteAddr) => set.push(Bit::Addr),
                     Part::Var(Var::ProxyAddXForwardedFor) => set.push(Bit::Forwarded),
@@ -311,13 +323,15 @@ impl Direct {
         Some(Direct { up: up.clone(), set, own, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
     }
 
-    fn asking(&self, (buf, asked, peer): (&[u8], &Asked, SocketAddr), to: &mut Vec<u8>) -> Option<()> {
+    fn asking(&self, (buf, asked, (local, peer, tls)): (&[u8], &Asked, (SocketAddr, SocketAddr, bool)), to: &mut Vec<u8>) -> Option<()> {
         let mut head = lines(buf);
         to.extend_from_slice(head.next()?);
         to.extend_from_slice(b"\r\n");
         for bit in &self.set {
             match bit {
                 Bit::Text(text) => to.extend_from_slice(text),
+                Bit::Scheme => to.extend_from_slice(if tls { b"https" } else { b"http" }),
+                Bit::Port => { let _ = write!(to, "{}", local.port()); }
                 Bit::Host => to.extend_from_slice(asked.host.as_bytes()),
                 Bit::Addr => { let _ = write!(to, "{}", peer.ip()); }
                 Bit::Forwarded => {
@@ -372,11 +386,11 @@ impl Direct {
         Some((answer.len() - body, whole))
     }
 
-    pub(super) async fn pass(&self, level: &Level, (buf, asked, peer): (&[u8], &Asked<'_>, SocketAddr), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
+    pub(super) async fn pass(&self, level: &Level, (buf, asked, (local, peer)): (&[u8], &Asked<'_>, (SocketAddr, SocketAddr)), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
         let up = &self.up;
-        if !matches!(stream, Stream::Tcp(_)) { return None }
+        let tls = over_tls(stream)?;
         let mut text = crate::stream::buffer();
-        self.asking((buf, asked, peer), &mut text)?;
+        self.asking((buf, asked, (local, peer, tls)), &mut text)?;
         let i = up.pick(&mut [false; MOST_PEERS][..up.peers.len()])?;
         let (held, addr, tag) = (up.held(i), &up.peers[i].addr, level as *const Level as usize);
         let ahead = |conn: Option<Conn>, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, kept: conn.is_some(), conn: conn.map(Ok), start: crate::clock::tick_instant(), held: Some(held) })), Size { head: 0, body: 0 }));
@@ -412,6 +426,11 @@ impl Direct {
         }
         up.put(conn, addr.clone(), tag);
         drop(held);
+        if tls {
+            text.extend_from_slice(&answer[end..]);
+            recycle(answer);
+            return Some((sealed(stream, text).await, size))
+        }
         let parts = [&text[..], &answer[end..]];
         let sent = std::future::poll_fn(|cx| Poll::Ready(match poll_parts(stream, cx, &parts) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
         let went = if sent == size.head + size.body { Went::Whole } else { Went::Left(parts.concat().split_off(sent)) };
@@ -434,7 +453,7 @@ impl Records {
         Some(Records { up: up.clone(), params, server: server_line(level).as_bytes(), after: kept_alive(level).into() })
     }
 
-    fn asking(&self, buf: &[u8], (server, asked): (&Server, &Asked<'_>), (local, peer, texts): Sides<'_>, to: &mut Vec<u8>) -> Option<()> {
+    fn asking(&self, buf: &[u8], (server, asked): (&Server, &Asked<'_>), ((local, peer, texts), tls): (Sides<'_>, bool), to: &mut Vec<u8>) -> Option<()> {
         let mut head = lines(buf);
         let line = head.next()?;
         let mut headers: Vec<(&[u8], &[u8])> = Vec::with_capacity(16);
@@ -444,7 +463,7 @@ impl Records {
             if !name.is_ascii() || headers.iter().any(|h| crate::params::same_name(h.0, name)) { return None }
             headers.push((name, value));
         }
-        self.params.write(&crate::params::Line { path: asked.path, target: asked.target, line, host: asked.host, server_name: &server.name, headers, local, peer, texts }, to)
+        self.params.write(&crate::params::Line { path: asked.path, target: asked.target, line, host: asked.host, server_name: &server.name, headers, local, peer, texts, tls }, to)
     }
 
     fn content(answer: &[u8], to: &mut Vec<u8>) -> Option<Came> {
@@ -522,9 +541,10 @@ impl Records {
 
     pub(super) async fn pass(&self, level: &Level, (buf, found, ends): (&[u8], (&Server, &Asked<'_>), Sides<'_>), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size, u16)> {
         let up = &self.up;
-        if !matches!(stream, Stream::Tcp(_)) || !up.uncounted() { return None }
+        let tls = over_tls(stream)?;
+        if !up.uncounted() { return None }
         let mut text = crate::stream::buffer();
-        self.asking(buf, found, ends, &mut text)?;
+        self.asking(buf, found, (ends, tls), &mut text)?;
         let (addr, tag) = (&up.peers[0].addr, level as *const Level as usize);
         let taken = if level.fastcgi_keep_conn { up.take_for(addr, tag, false) } else { None };
         let (held, kept) = (up.held(0), taken.is_some());
@@ -568,6 +588,7 @@ impl Records {
         if level.fastcgi_keep_conn { up.put(conn, addr.clone(), tag) } else { drop(conn) }
         drop(held);
         recycle(answer);
+        if tls { return Some((sealed(stream, text).await, told.size, told.status)) }
         let sent = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut *stream).poll_write(cx, &text) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
         let went = if sent == text.len() { Went::Whole } else { Went::Left(text.split_off(sent)) };
         recycle(text);

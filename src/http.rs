@@ -1082,7 +1082,7 @@ async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (S
     let (went, size, mut status) = match short {
         Short::Proxy(direct) => {
             let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
-            let (went, size) = direct.pass(level, (buf, &asked, addrs.2.0), stream, timer, begin, stays).await?;
+            let (went, size) = direct.pass(level, (buf, &asked, (addrs.1, addrs.2.0)), stream, timer, begin, stays).await?;
             (went, size, 200)
         }
         Short::Fastcgi(records) => {
