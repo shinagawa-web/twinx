@@ -23,7 +23,7 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Text), Files(Files), Proxy(Direct) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
 enum Bit { Text(Vec<u8>), Host, Addr, Forwarded }
@@ -53,7 +53,7 @@ pub(super) enum Went { Whole, Left(Vec<u8>), File(Vec<u8>, Box<FileBody>), Rest(
 
 pub(super) struct Size { pub head: usize, pub body: usize }
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, named: &'a [u8], pub line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, basic: bool, flags: Option<NameFlags> }
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, named: &'a [u8], pub line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, basic: bool, flags: Option<NameFlags>, forwarded: (usize, &'a [u8]) }
 
 impl Asked<'_> {
     fn keeps(&self, name: &[u8]) -> bool { self.flags.is_none_or(|flags| kept(name, flags)) }
@@ -185,6 +185,23 @@ fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
+fn stop(line: &[u8]) -> Option<usize> {
+    let (words, _) = line.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let mut low = !(((word & 0x7f7f_7f7f_7f7f_7f7f) + 0x7272_7272_7272_7272) | word) & 0x8080_8080_8080_8080;
+        while low != 0 {
+            let at = i * 8 + low.trailing_zeros() as usize / 8;
+            if matches!(line[at], 0 | b'\r' | b'\n') { return Some(at) }
+            low &= low - 1;
+        }
+    }
+    let done = words.len() * 8;
+    line[done..].iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).map(|at| done + at)
+}
+
+fn length_bit(length: usize) -> u64 { 1 << length.min(63) }
+
 fn text_on(set: &mut Vec<Bit>, text: &str) {
     let text = crate::vars::bytes(text);
     if let Some(Bit::Text(before)) = set.last_mut() { before.extend(text) } else { set.push(Bit::Text(text)) }
@@ -221,30 +238,41 @@ impl Direct {
         }
         let named = || level.proxy_set_header.iter().map(|h| h.0.to_ascii_lowercase());
         if !named().any(|name| name == "host") { text_on(&mut set, &host); }
-        let own = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
-        Some(Direct { up: up.clone(), set, own, hide: level.proxy_hide_header.clone(), server: (if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }).as_bytes(), after: kept_alive(level).into() })
+        let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
+        let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
+        Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: (if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }).as_bytes(), after: kept_alive(level).into() })
     }
 
     fn asking(&self, (buf, asked, peer): (&[u8], &Asked, SocketAddr), to: &mut Vec<u8>) -> Option<()> {
-        let mut head = lines(buf);
-        to.extend_from_slice(head.next()?);
-        to.extend_from_slice(b"\r\n");
+        let first = stop(buf)? + 2;
+        to.extend_from_slice(&buf[..first]);
         for bit in &self.set {
             match bit {
                 Bit::Text(text) => to.extend_from_slice(text),
                 Bit::Host => to.extend_from_slice(asked.host.as_bytes()),
                 Bit::Addr => { let _ = write!(to, "{}", peer.ip()); }
                 Bit::Forwarded => {
-                    for (_, value) in lines(buf).skip(1).filter_map(named_line).filter(|h| asked.keeps(h.0) && forwarded(h.0)) { [value, b", "].iter().for_each(|p| to.extend_from_slice(p)); }
+                    if asked.forwarded.0 == 1 { [asked.forwarded.1, b", "].iter().for_each(|p| to.extend_from_slice(p)); }
+                    if asked.forwarded.0 > 1 { for (_, value) in lines(buf).skip(1).filter_map(named_line).filter(|h| asked.keeps(h.0) && forwarded(h.0)) { [value, b", "].iter().for_each(|p| to.extend_from_slice(p)); } }
                     let _ = write!(to, "{}", peer.ip());
                 }
             }
         }
-        for line in head {
-            let (name, value) = named_line(line)?;
-            if among(&self.own, name) || !asked.keeps(name) { continue }
-            [name, b": ", value, b"\r\n"].iter().for_each(|p| to.extend_from_slice(p));
+        let (mut same, mut at) = (first, first);
+        while buf.get(at).is_some_and(|&c| c != b'\r') {
+            let end = at + stop(&buf[at..])?;
+            let line = &buf[at..end];
+            let colon = line.iter().position(|&c| c == b':')?;
+            let (name, value) = (&line[..colon], &line[colon + 1..]);
+            let leaves = self.own_lengths & length_bit(colon) != 0 && among(&self.own, name) || !asked.keeps(name);
+            if leaves || !matches!(value, [b' ', from, ..] if *from != b' ' && !value.ends_with(b" ")) {
+                to.extend_from_slice(&buf[same..at]);
+                if !leaves { [name, b": ", spaces_off(value), b"\r\n"].iter().for_each(|p| to.extend_from_slice(p)); }
+                same = end + 2;
+            }
+            at = end + 2;
         }
+        to.extend_from_slice(&buf[same..at]);
         to.extend_from_slice(b"\r\n");
         Some(())
     }
@@ -439,9 +467,9 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
     let (path, dot, mut rest) = target(rest)?;
     let line = &buf[..buf.len() - rest.len() + " HTTP/1.1".len().min(rest.len())];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
-    let (mut named, mut host, mut referer, mut agent, mut basic, mut flags, mut seen, mut count) = (&[][..], None, None, None, false, None, 0u32, 0);
+    let (mut named, mut host, mut referer, mut agent, mut basic, mut flags, mut forwards, mut seen, mut count) = (&[][..], None, None, None, false, None, (0, &[][..]), 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, named, line, referer, agent, basic, flags }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, named, line, referer, agent, basic, flags, forwarded: forwards }) }
         let mut colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-'))?;
         if rest[colon] != b':' {
             colon = rest.iter().position(|&c| c == b':' || c <= b' ' || c == 0x7f).filter(|&at| rest[at] == b':')?;
@@ -458,6 +486,7 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
             if name[4..].len() >= 9 && name[4..13].eq_ignore_ascii_case(b"websocket") { return None }
             continue
         }
+        if forwarded(name) && flags.is_none_or(|flags| kept(name, flags)) { forwards = (forwards.0 + 1, spaces_off(value)); }
         let Some(known) = WATCHED.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else { continue };
         if known > 4 || seen & 1 << known != 0 { return None }
         seen |= 1 << known;
