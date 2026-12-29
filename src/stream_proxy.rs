@@ -811,7 +811,7 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
     let mut session = Session::new(&first.maps, (addr, peer, local), false, carried);
     *session.owner.borrow_mut() = Some(first.clone());
     *session.server_name.borrow_mut() = first.server_name.clone();
-    session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
+    session.info(&first.error_log, || format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = tokio::select! {
         biased;
@@ -1159,7 +1159,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let t = traffic;
     let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     match piped {
-        Some(piped) => session.error(&server.error_log, INFO, &ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
+        Some(piped) => session.info(&server.error_log, || ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
         None => session.error(&server.error_log, INFO, "shutdown timeout", true),
     }
     let mut u = session.upstream.borrow_mut();
