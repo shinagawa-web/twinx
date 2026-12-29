@@ -359,19 +359,19 @@ impl Files {
         })
     }
 
-    fn open(&self, level: &Level, asked: &Asked) -> Option<(crate::ofc::Handle, std::fs::Metadata, PathBuf)> {
+    fn open(&self, level: &Level, asked: &Asked) -> Option<(crate::ofc::Handle, std::fs::Metadata, Option<Arc<[u8]>>, PathBuf)> {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
-        let (file, meta) = match &level.open_file_cache {
-            None => nonblocking(&path, None).map(|(file, meta)| (file.into(), meta)),
-            Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
+        let (file, meta, body) = match &level.open_file_cache {
+            None => kept::open(&path, self.once).map(|found| (crate::ofc::Handle::Shared(found.file), found.meta, found.body)),
+            Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)).map(|(file, meta)| (file, meta, None)),
         }.ok()?;
-        meta.is_file().then_some((file, meta, path))
+        meta.is_file().then_some((file, meta, body, path))
     }
 
     fn frames(&self, level: &Level, asked: &Asked, out: &mut Vec<u8>, to: &crate::h2::Within) -> Option<Size> {
         let fields = self.fields.as_ref()?;
-        let (file, meta, _) = self.open(level, asked)?;
+        let (file, meta, kept, _) = self.open(level, asked)?;
         let len = usize::try_from(meta.len()).ok()?;
         if !asked.head && (meta.len() > self.once || len > to.window) { return None }
         let (mtime, from) = (modified(&meta), out.len());
@@ -379,13 +379,13 @@ impl Files {
         let etag = level.etag.then(|| format!("\"{mtime:x}-{len:x}\""));
         let head = fields.write(out, to.sid, (&ctype, len, expires::http_date(mtime as i64).as_bytes(), etag.as_deref()), asked.head || len == 0)?;
         let body = if asked.head { 0 } else { len };
-        if !crate::h2::data_frames(out, to, body, |part, at| file.read_exact_at(part, at as u64).is_ok()) { out.truncate(from); return None }
+        if !crate::h2::data_frames(out, to, body, |part, at| filled(&file, kept.as_deref(), part, at)) { out.truncate(from); return None }
         Some(Size { head, body })
     }
 
     fn streamed(&self, level: &Level, asked: &Asked, most: u64) -> Option<(crate::h3::Ready, Size)> {
         let fields = self.streamed.as_ref()?;
-        let (file, meta, _) = self.open(level, asked)?;
+        let (file, meta, kept, _) = self.open(level, asked)?;
         let len = usize::try_from(meta.len()).ok()?;
         if !asked.head && meta.len() > self.once.min(most) { return None }
         let mtime = modified(&meta);
@@ -394,13 +394,13 @@ impl Files {
         let body = if asked.head { 0 } else { len };
         let modified = expires::http_date(mtime as i64);
         let of = (&ctype[..], len, modified.as_bytes(), etag.as_deref());
-        let ready = fields.answer(of, body, |part| file.read_exact_at(part, 0).is_ok())?;
+        let ready = fields.answer(of, body, |part| filled(&file, kept.as_deref(), part, 0))?;
         let head = ready.head;
         Some((ready, Size { head, body }))
     }
 
     fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Went, Size)> {
-        let (file, meta, path) = self.open(level, asked)?;
+        let (file, meta, body, path) = self.open(level, asked)?;
         let len = meta.len();
         let plain = matches!(stream, Stream::Tcp(_));
         let large = !asked.head && len > if plain { self.once } else { PIECE };
@@ -410,7 +410,9 @@ impl Files {
             self.head(level, asked.path, &meta, room);
             let size = Size { head: room.len(), body: if asked.head { 0 } else { len as usize } };
             if large { return Some((Went::File(room.clone(), Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 })), size)) }
-            if !asked.head {
+            if let Some(body) = body.filter(|_| !asked.head) {
+                room.extend_from_slice(&body);
+            } else if !asked.head {
                 let at = room.len();
                 room.resize(at + len as usize, 0);
                 file.read_exact_at(&mut room[at..], 0).ok()?;
@@ -435,6 +437,13 @@ impl Files {
         out.extend_from_slice(b"\r\n");
         if level.etag { let _ = write!(out, "ETag: \"{mtime:x}-{:x}\"\r\n", meta.len()); }
         out.extend_from_slice(&self.after);
+    }
+}
+
+fn filled(file: &std::fs::File, kept: Option<&[u8]>, part: &mut [u8], at: usize) -> bool {
+    match kept.and_then(|body| body.get(at..at + part.len())) {
+        Some(body) => { part.copy_from_slice(body); true }
+        None => file.read_exact_at(part, at as u64).is_ok(),
     }
 }
 
