@@ -1986,9 +1986,9 @@ impl FileBody {
     }
 
     fn got(&self, got: std::io::Result<usize>, len: usize, (r, level): (&Request, &Level)) -> bool {
+        if matches!(got, Ok(n) if n == len) { return true }
         let path = path_text(&self.path);
         match got {
-            Ok(n) if n == len => return true,
             Ok(n) => log_at(level, r, "alert", &format!("pread() read only {n} of {len} from \"{path}\" while sending response to client"), ""),
             Err(e) => log_at(level, r, "crit", &format!("pread() \"{path}\" failed {} while sending response to client", os_error(&e)), ""),
         }
