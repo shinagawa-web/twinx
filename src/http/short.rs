@@ -15,6 +15,18 @@ const WATCHED: &[&str] = &[
     "expect", "upgrade", "transfer-encoding", "content-length", "content-range", "proxy-authorization", "keep-alive",
 ];
 
+const WATCHED_LENGTHS: u64 = {
+    let (mut bits, mut i) = (0, 0);
+    while i < WATCHED.len() { bits |= length_bit(WATCHED[i].len()); i += 1; }
+    bits
+};
+
+const NAMED: [bool; 256] = {
+    let (mut named, mut c) = ([false; 256], 0);
+    while c < 256 { named[c] = (c as u8).is_ascii_alphanumeric() || c as u8 == b'-'; c += 1; }
+    named
+};
+
 const PASSED_ONCE: &[&str] = &["content-type", "content-length", "last-modified", "etag", "expires", "connection", "keep-alive", "date", "server", "x-pad"];
 
 thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) } }
@@ -200,7 +212,7 @@ fn stop(line: &[u8]) -> Option<usize> {
     line[done..].iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).map(|at| done + at)
 }
 
-fn length_bit(length: usize) -> u64 { 1 << length.min(63) }
+const fn length_bit(length: usize) -> u64 { 1 << if length < 63 { length } else { 63 } }
 
 fn text_on(set: &mut Vec<Bit>, text: &str) {
     let text = crate::vars::bytes(text);
@@ -470,14 +482,14 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
     let (mut named, mut host, mut referer, mut agent, mut basic, mut flags, mut forwards, mut seen, mut count) = (&[][..], None, None, None, false, None, (0, &[][..]), 0u32, 0);
     loop {
         if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, named, line, referer, agent, basic, flags, forwarded: forwards }) }
-        let mut colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-'))?;
+        let mut colon = rest.iter().position(|&c| !NAMED[c as usize])?;
         if rest[colon] != b':' {
             colon = rest.iter().position(|&c| c == b':' || c <= b' ' || c == 0x7f).filter(|&at| rest[at] == b':')?;
             if flags.is_none() { flags = Some(flags_for()?); }
         }
         if colon == 0 { return None }
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
-        let end = after.iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).filter(|&at| after[at..].starts_with(b"\r\n"))?;
+        let end = stop(after).filter(|&at| after[at..].starts_with(b"\r\n"))?;
         let value = &after[..end];
         rest = &after[end + 2..];
         count += 1;
@@ -487,7 +499,9 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
             continue
         }
         if forwarded(name) && flags.is_none_or(|flags| kept(name, flags)) { forwards = (forwards.0 + 1, spaces_off(value)); }
-        let Some(known) = WATCHED.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else { continue };
+        if WATCHED_LENGTHS & length_bit(colon) == 0 { continue }
+        let first = name[0] | 0x20;
+        let Some(known) = WATCHED.iter().position(|n| n.len() == colon && n.as_bytes()[0] == first && n.as_bytes().eq_ignore_ascii_case(name)) else { continue };
         if known > 4 || seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         let value = spaces_off(value);
