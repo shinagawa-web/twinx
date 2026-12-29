@@ -11,6 +11,7 @@ const MOST_HEADERS: usize = 32;
 const NAMES: &[&str] = &[
     "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
     "referer", "cookie", "dnt", "priority", "origin", "upgrade-insecure-requests",
+    "accept-charset", "save-data", "purpose", "x-requested-with", "te", "from", "alt-used",
 ];
 
 thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) } }
@@ -20,6 +21,8 @@ pub enum Short { Text(Text), Files(Files) }
 
 #[derive(Debug)]
 pub struct Text {
+    code: u16,
+    body: usize,
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
 }
@@ -36,11 +39,25 @@ pub struct Files {
 
 pub(super) enum Went { Whole, Left(Vec<u8>), File(Vec<u8>, Box<FileBody>) }
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str }
+pub(super) struct Size { pub head: usize, pub body: usize }
+
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
+
+impl Asked<'_> {
+    pub(super) fn log(&self, level: &Level, short: &Short, (sent, size): (usize, &Size), (peer, requests, started, length): ((SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
+        if level.access_log.is_empty() { return }
+        let method = if self.head { "HEAD" } else { "GET" };
+        let brief = crate::vars::Brief {
+            method, uri: self.path, target: &self.line[method.len() + 1..self.line.len() - " HTTP/1.1".len()], line: self.line, host: self.host, referer: self.referer, agent: self.agent,
+            peer: peer.0, number: peer.1, requests, started, length, status: short.code(), bytes: sent, body: sent.saturating_sub(size.head),
+        };
+        level.access_log.iter().for_each(|log| log.write_brief(&brief, &tell));
+    }
+}
 
 impl Short {
     pub fn of(level: &Level) -> Option<Short> {
-        let plain = level.access_log.is_empty() && level.unguarded && !level.internal && level.limit_except.is_none()
+        let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
             && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
             && level.expires.is_none() && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
             && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.try_files.is_none() && level.slice == 0
@@ -49,13 +66,17 @@ impl Short {
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Short::Text) }
     }
 
-    pub(super) async fn send(&self, level: &Level, asked: &Asked<'_>, stream: &mut Stream) -> Option<Went> {
+    pub(super) async fn send(&self, level: &Level, asked: &Asked<'_>, stream: &mut Stream) -> Option<(Went, Size)> {
         let Stream::Tcp(tcp) = stream else { return None };
         std::future::poll_fn(|cx| Poll::Ready(match self {
             Short::Text(text) => text.write(tcp, cx),
             Short::Files(files) => files.write(level, asked, tcp, cx),
         })).await
     }
+
+    fn code(&self) -> u16 { match self { Short::Text(text) => text.code, Short::Files(_) => 200 } }
+
+    pub(super) fn counts_unsent(&self) -> bool { matches!(self, Short::Text(_)) }
 }
 
 fn started(level: &Level, code: u16) -> String {
@@ -97,10 +118,10 @@ impl Text {
         head += &added(level, code)?;
         let mut answer = crate::vars::bytes(&head);
         answer.extend(crate::vars::bytes(text));
-        Some(Text { date_at, answer: Mutex::new((i64::MIN, answer)) })
+        Some(Text { code, body: crate::vars::bytes(text).len(), date_at, answer: Mutex::new((i64::MIN, answer)) })
     }
 
-    fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<Went> {
+    fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
         let now = crate::clock::seconds();
         let mut kept = self.answer.lock().unwrap_or_else(|e| e.into_inner());
         let (at, answer) = &mut *kept;
@@ -108,7 +129,7 @@ impl Text {
             crate::clock::date_line(|line| answer[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
             *at = now;
         }
-        put(tcp, cx, answer)
+        Some((put(tcp, cx, answer)?, Size { head: answer.len() - self.body, body: self.body }))
     }
 }
 
@@ -128,7 +149,7 @@ impl Files {
         })
     }
 
-    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<Went> {
+    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
         let (file, meta) = match &level.open_file_cache {
@@ -141,13 +162,14 @@ impl Files {
         ROOM.with_borrow_mut(|room| {
             room.clear();
             self.head(level, asked.path, &meta, room);
-            if large { return Some(Went::File(room.clone(), Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }))) }
+            let size = Size { head: room.len(), body: if asked.head { 0 } else { len as usize } };
+            if large { return Some((Went::File(room.clone(), Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 })), size)) }
             if !asked.head {
                 let at = room.len();
                 room.resize(at + len as usize, 0);
                 file.read_exact_at(&mut room[at..], 0).ok()?;
             }
-            put(tcp, cx, room)
+            Some((put(tcp, cx, room)?, size))
         })
     }
 
@@ -170,8 +192,8 @@ impl Files {
     }
 }
 
-pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBody>), level: &Level, told: impl Fn(&str, &str)) -> bool {
-    let Stream::Tcp(tcp) = stream else { return false };
+pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBody>), level: &Level, told: impl Fn(&str, &str)) -> (bool, usize) {
+    let Stream::Tcp(tcp) = stream else { return (false, 0) };
     let mut pace = Pace::new(0, 0, crate::clock::seconds());
     let (socket, head) = (socket2::SockRef::from(tcp), [head, &[], &[]]);
     if level.tcp_nopush { let _ = socket.set_tcp_cork(true); }
@@ -182,14 +204,14 @@ pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBo
         () = halted() => false,
     };
     if level.tcp_nopush { let _ = socket.set_tcp_cork(false); }
-    sent
+    (sent, pace.sent)
 }
 
-pub fn told(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), buf: &[u8], level: &Level, severity: &str, msg: &str) {
-    let Ok((_, _, mut r)) = route(config, &listen, local, &String::from_utf8_lossy(buf)) else { return };
+pub fn told(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), buf: &[u8], tell: impl FnOnce(&Request)) {
+    let Ok((_, _, mut r)) = route(config, &listen, local, &crate::vars::text(buf)) else { return };
     r.peer.set(peer.0);
     r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
-    log_at(level, &r, severity, msg, "");
+    tell(&r);
 }
 
 pub fn listens(config: &Config, listen: SocketAddr) -> bool {
@@ -213,13 +235,14 @@ pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usiz
 fn asked(buf: &[u8]) -> Option<Asked<'_>> {
     let (head, rest) = match buf.strip_prefix(b"GET ") { Some(rest) => (false, rest), None => (true, buf.strip_prefix(b"HEAD ")?) };
     let (path, dot, mut rest) = target(rest)?;
+    let line = &buf[..buf.len() - rest.len() + " HTTP/1.1".len().min(rest.len())];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
-    let (mut host, mut seen, mut count) = (None, 0u32, 0);
+    let (mut host, mut referer, mut agent, mut seen, mut count) = (None, None, None, 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host? }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, line, referer, agent }) }
         let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
-        let end = after.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| after[at..].starts_with(b"\r\n"))?;
+        let end = after.iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).filter(|&at| after[at..].starts_with(b"\r\n"))?;
         let value = &after[..end];
         rest = &after[end + 2..];
         count += 1;
@@ -232,8 +255,10 @@ fn asked(buf: &[u8]) -> Option<Asked<'_>> {
         if seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         match known {
-            0 => host = Some(plain_host(value.trim_ascii())?),
-            1 if !value.trim_ascii().eq_ignore_ascii_case(b"keep-alive") => return None,
+            0 => host = Some(plain_host(spaces_off(value))?),
+            2 => agent = Some(spaces_off(value)),
+            8 => referer = Some(spaces_off(value)),
+            1 if !spaces_off(value).eq_ignore_ascii_case(b"keep-alive") => return None,
             _ => {}
         }
     }
@@ -260,6 +285,12 @@ fn target(rest: &[u8]) -> Option<(&str, bool, &[u8])> {
         None => after,
     };
     Some((std::str::from_utf8(path).ok()?, dot, args))
+}
+
+fn spaces_off(value: &[u8]) -> &[u8] {
+    let from = value.iter().position(|&c| c != b' ').unwrap_or(value.len());
+    let to = value.iter().rposition(|&c| c != b' ').map_or(from, |at| at + 1);
+    &value[from..to]
 }
 
 fn plain_host(value: &[u8]) -> Option<&str> {

@@ -1063,18 +1063,26 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
-    let (level, short, asked) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp)) -> Option<(&'a Level, bool)> {
+    let (level, short, asked) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
     if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
-    let went = short.send(level, &asked, stream).await?;
-    if let short::Went::Whole = went { crate::shm::count(Stat::Requests); return Some((level, true)) }
+    let (went, size) = short.send(level, &asked, stream).await?;
+    let whole = size.head + size.body;
+    let log = |sent: usize| asked.log(level, short, (sent, &size), (addrs.2, requests, started, buf.len()), |severity, msg| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg)));
+    if let short::Went::Whole = went { crate::shm::count(Stat::Requests); log(whole); return Some((level, true)) }
     let (mut phase, _busy) = (Phase::default(), Busy::new());
     phase.writing();
-    Some((level, match went {
-        short::Went::Whole => true,
-        short::Went::Left(left) => write_all(stream, &left, send_timeout(level)).await,
-        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, (listen, local, peer), buf, level, severity, msg))).await,
-    }))
+    let (written, sent) = match went {
+        short::Went::Whole => (true, whole),
+        short::Went::Left(left) => {
+            let mut pace = Pace::new(0, 0, crate::clock::seconds());
+            let written = send_watched(stream, &[&left], &mut pace, send_timeout(level)).await;
+            (written, if short.counts_unsent() { whole } else { whole - left.len() + pace.sent })
+        }
+        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, addrs, buf, |r| log_at(level, r, severity, msg, "")))).await,
+    };
+    log(sent);
+    Some((level, written))
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1119,7 +1127,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected)).await {
+            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected, started)).await {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
                 if !sent || shutting() {
