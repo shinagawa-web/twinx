@@ -4585,6 +4585,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if r.method != "HEAD" && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect") && !ignored("x-accel-redirect")) { seen.count([after, received as u64, wrote.get()]); }
         if level.fastcgi_keep_conn && whole && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
         broken = invalid.filter(|_| !stalled && (r.method != "HEAD" || stored.is_some() && refused != Some(true))).map(|why| (why, drained));
+        recycle(buf);
         break (out, headers, (at, status), i, None, None);
     };
     recycle_asked(req);

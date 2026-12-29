@@ -496,7 +496,7 @@ pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize
 pub fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
-        if lent { *buf = buffer(); }
+        if lent { *buf = buffer_of(max.min(4096)); }
         buf.reserve(max.min(4096));
         let spare = buf.spare_capacity_mut();
         let room = spare.len().min(max);
@@ -552,6 +552,11 @@ pub fn recycle_body(mut buf: Vec<u8>) {
 
 pub fn buffer() -> Vec<u8> {
     SPARE.with_borrow_mut(Vec::pop).unwrap_or_default()
+}
+
+fn buffer_of(room: usize) -> Vec<u8> {
+    let large = SPARE.with_borrow_mut(|spare| spare.iter().rposition(|b| b.capacity() >= room).map(|i| spare.swap_remove(i)));
+    large.unwrap_or_else(|| Vec::with_capacity(room))
 }
 
 pub fn recycle(mut buf: Vec<u8>) {
