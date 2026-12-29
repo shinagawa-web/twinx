@@ -4,6 +4,7 @@ use crate::backtrack::{Spans, Steps};
 use crate::by_name::{ByName, OnAddress, names_of};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
+use crate::first_look::FirstLook;
 use crate::loc_tree::{self, Kind as Tree, Loc, Node};
 use crate::location::Match;
 use crate::pattern::Failed;
@@ -87,9 +88,11 @@ impl Search<'_> {
             if step != Ended::Other { return step; }
         }
         if noregex { return Ended::Other; }
-        for &i in inside.iter() {
+        let subject = if inside.regexes.is_empty() { Default::default() } else { raw(uri) };
+        for at in inside.first_look.left(&subject) {
+            let i = inside.regexes[at];
             let Match::Regex(re) = &locs[i].kind else { continue };
-            let spans = match re.search(&raw(uri), self.steps) {
+            let spans = match re.search(&subject, self.steps) {
                 Ok(None) => continue,
                 Ok(Some(spans)) => spans,
                 Err(failed) => { self.failed = Some(failed); return if crate::nginx_version::since("1.31") { Ended::Error } else { Ended::Other } }
@@ -98,7 +101,7 @@ impl Search<'_> {
             let step = self.level(locs, &locs[i].children, uri);
             return if step == Ended::Error { step } else if self.failed.is_some() { Ended::Other } else { Ended::Exact };
         }
-        for &i in inside.iter() {
+        for &i in &inside.predicates {
             let Match::Predicate(t) = &locs[i].kind else { continue };
             match (self.test)(i, t, self.regex.as_ref()) {
                 Some(false) => continue,
@@ -118,6 +121,9 @@ enum Static { Exact(usize), Redirect(usize), Inclusive(usize), None }
 #[derive(Debug, Default)]
 pub struct Children {
     inside: Vec<usize>,
+    regexes: Vec<usize>,
+    first_look: FirstLook,
+    predicates: Vec<usize>,
     tree: Option<Box<Node>>,
 }
 
@@ -128,7 +134,10 @@ impl Children {
             Loc::new(kind, &locs[i].path)
         }).collect();
         let tree = loc_tree::build(&names).unwrap_or(None);
-        Children { inside, tree }
+        let regexes: Vec<usize> = inside.iter().copied().filter(|&i| matches!(locs[i].kind, Match::Regex(_))).collect();
+        let first_look = FirstLook::new(regexes.iter().map(|&i| match &locs[i].kind { Match::Regex(re) => re.plain_pattern(), _ => None }));
+        let predicates = inside.iter().copied().filter(|&i| matches!(locs[i].kind, Match::Predicate(_))).collect();
+        Children { inside, regexes, first_look, predicates, tree }
     }
 }
 
