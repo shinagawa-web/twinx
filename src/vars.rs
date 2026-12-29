@@ -772,16 +772,16 @@ pub struct Sent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyHost {
-    pub host: Box<str>,
+    pub host: Arc<str>,
     pub ssl: bool,
     pub unix: bool,
 }
 
 impl ProxyHost {
-    pub fn new(mut host: String, ssl: bool, unix: bool) -> ProxyHost {
-        let default = if ssl { 443 } else { 80 };
-        if !unix && let Some((name, port)) = host.rsplit_once(':') && !port.contains(']') && port.parse() == Ok(default) { host.truncate(name.len()) }
-        ProxyHost { host: host.into(), ssl, unix }
+    pub fn new(host: impl Into<Arc<str>>, ssl: bool, unix: bool) -> ProxyHost {
+        let (mut host, default) = (host.into(), if ssl { 443 } else { 80 });
+        if !unix && let Some((name, port)) = host.rsplit_once(':') && !port.contains(']') && port.parse() == Ok(default) { host = name.into() }
+        ProxyHost { host, ssl, unix }
     }
 
     fn port(&self) -> &str {

@@ -660,7 +660,7 @@ fn proxy_lines(passes: &HashMap<usize, PlainPass>, l: &ReadLocation, level: &Rea
         None => w.value.strip_suffix(p.uri.unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("{}://{host}", if ssl { "https" } else { "http" }),
     };
-    let uri = if level.try_files.is_some() && !tried || later(&Var::Args, r) { "unevaluated".to_string() } else { uri };
+    let uri = if level.try_files.is_some() && !tried || later(&Var::Args, r) { "unevaluated".into() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     let unix = p.unix || host.starts_with("unix:");
     lines.extend(proxy_header_lines(level, r, Some(ProxyHost::new(host, ssl, unix))));
@@ -727,7 +727,7 @@ fn proxy_header_lines(level: &ReadLevel, r: &crate::vars::Request, host: Option<
     if !level.proxy_set_header.iter().any(|h| h.0.eq_ignore_ascii_case("host")) {
         let host = match &level.proxy_default_host {
             Some(own) => Some(own).filter(|t| !t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))).map(|t| t.render(r, &sent)),
-            None => host.map(|h| h.host.into_string()),
+            None => host.map(|h| h.host.to_string()),
         };
         lines.push(host.map_or_else(|| "proxy_header default unevaluated Host: $proxy_host".to_string(), |h| format!("proxy_header default Host: {h}")));
     }

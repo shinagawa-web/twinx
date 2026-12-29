@@ -29,7 +29,7 @@ fn locations_and_peers() {
     assert_eq!(peer(&crate::host::Os, &["unix:/a.sock".into()], false).unwrap().addr.to_string(), "unix:/a.sock");
     let c = build_text("http { server { location /a { proxy_pass http://unix:/a.sock; } location /b { proxy_pass http://unix:/b.sock:/u/; } } }").unwrap();
     let p = |i: usize| c.servers[0].locations[i].level.proxy.clone().unwrap();
-    assert_eq!((p(0).host.as_str(), p(0).uri.clone(), p(0).upstream.peers[0].addr.to_string()), ("localhost", None, "unix:/a.sock".into()));
+    assert_eq!((p(0).host.as_ref(), p(0).uri.clone(), p(0).upstream.peers[0].addr.to_string()), ("localhost", None, "unix:/a.sock".into()));
     assert_eq!((p(1).uri.as_deref(), p(1).upstream.peers[0].addr.to_string()), (Some("/u/"), "unix:/b.sock".into()));
     assert!(build_text("http { server { location / { proxy_pass $arg_u; } } }").unwrap().servers[0].locations[0].level.proxy.as_ref().unwrap().url.is_some());
 }

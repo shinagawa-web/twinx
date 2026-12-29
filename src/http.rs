@@ -2204,7 +2204,7 @@ struct Cut { length: Option<usize>, malformed: bool, failed: Option<String> }
 struct Raw { came: Arc<std::sync::atomic::AtomicU64>, before: u64, start: Instant }
 
 #[derive(Debug)]
-struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, part: Option<(usize, usize)>, to: Option<(String, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
+struct Rest { conn: Option<Conn>, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, part: Option<(usize, usize)>, to: Option<(Cow<'static, str>, Addr, String)>, store: Option<Box<Store>>, raw: Option<Raw> }
 
 #[derive(Debug)]
 struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String, [u8; 16]), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, crate::vars::Lines), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Kept, lock: Option<crate::cache::Held>, refreshed: Option<crate::cache::Refreshed>, temp: Option<crate::cache::Temp>, filling: Option<Result<crate::cache::Filling, String>>, log: Logged }
@@ -2492,6 +2492,7 @@ impl Rest {
 
 impl Drop for Rest {
     fn drop(&mut self) {
+        if let Some((.., uri)) = self.to.take() { twinx_engine::request::recycle(|spare| spare.keep(uri)); }
         if self.store.is_none() { return }
         self.keep(&[]);
         let Some(mut store) = self.store.take() else { return };
@@ -4317,8 +4318,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     };
     let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
     let (host, up) = match &f.url {
-        None => (Cow::Borrowed(f.host.as_str()), f.upstream.renewed()),
-        Some(_) => match Box::pin(async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }).await { Ok(t) => (Cow::Owned(t.0), Some(t.2)), Err(status) => return special(status) },
+        None => (Cow::Borrowed(&*f.host), f.upstream.renewed()),
+        Some(_) => match Box::pin(async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri.into_owned(), f, level).await }).await { Ok(t) => (Cow::Owned(t.0), Some(t.2)), Err(status) => return special(status) },
     };
     let up = up.as_ref().unwrap_or(&f.upstream);
     let bind = level.fastcgi_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
@@ -4695,7 +4696,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let next = |cause: &'static str, sent: bool| next_server(Cause::Named(cause), (&level.memcached_next_upstream, level.memcached_next_upstream_timeout, first.elapsed()), sent, ("GET", false));
     loop {
-        let none = || format!("memcached://{}", if up.name.is_empty() { &m.host } else { &up.name });
+        let none = || format!("memcached://{}", if up.name.is_empty() { &*m.host } else { &*up.name });
         let i = match choose_server(&up, (&mut tried, &mut hashed), (tries > 0, timed), (level, r), none, || seen.none_left(&up.name)) {
             Ok(i) => i,
             Err(status) => return seen.on(special(status)),
@@ -7076,13 +7077,18 @@ fn gunzip(resp: &mut Response) -> Result<(), String> {
     read
 }
 
-fn passed(r: &Request) -> String {
-    if r.shared.unparsed.get().is_none() { r.target.clone() } else { format!("{}{}", escape_uri(&r.uri), args(r)) }
+fn passed(r: &Request) -> Cow<'_, str> {
+    if r.shared.unparsed.get().is_none() { Cow::Borrowed(&r.target) } else { format!("{}{}", escape_uri(&r.uri), args(r)).into() }
 }
 
 fn body_read(r: &Request) {
     r.shared.body_taken.set(true);
     if r.shared.unread.borrow().is_none() { r.shared.body_read.set(true) }
+}
+
+fn lasting(scheme: &str) -> Cow<'static, str> {
+    const USUAL: [&str; 7] = ["http", "https", "grpc", "grpcs", "uwsgi", "suwsgi", "scgi"];
+    USUAL.into_iter().find(|usual| *usual == scheme).map_or_else(|| scheme.to_string().into(), Cow::Borrowed)
 }
 
 fn pooled(level: &Level) -> bool {
@@ -7095,19 +7101,19 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let unix = p.unix || host.starts_with("unix:");
     let secured = (ssl != p.ssl).then(|| Box::new(Proxy { ssl, ..p.clone() }));
     let p = secured.as_deref().unwrap_or(p);
-    let (host, mut uri, up) = match &p.url {
-        None => (host, uri, p.upstream.renewed()),
-        Some(_) => match Box::pin(resolved(&host, uri, p, level)).await {
-            Ok((host, uri, up)) => (host, uri, Some(up)),
+    let (host, uri, up) = match &p.url {
+        None => (p.host.clone(), uri, p.upstream.renewed()),
+        Some(_) => match Box::pin(resolved(&host, uri.into_owned(), p, level)).await {
+            Ok((host, uri, up)) => (host.into(), Cow::Owned(uri), Some(up)),
             Err(status) => return special(status),
         },
     };
     let up = up.as_ref().unwrap_or(&p.upstream);
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.proxy_cache_post;
     let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
-    let mut sent = Sent { proxy_host: Some(if p.grpc { ProxyHost { host: host.into(), ssl: p.ssl, unix } } else { ProxyHost::new(host, p.ssl, unix) }), ..Sent::default() };
+    let mut sent = Sent { proxy_host: Some(if p.grpc { ProxyHost { host, ssl: p.ssl, unix } } else { ProxyHost::new(host, p.ssl, unix) }), ..Sent::default() };
     let host = sent.proxy_host.as_ref().map_or("", |h| &*h.host);
-    let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [p.scheme(), "://", host, uri.as_str()].concat(), |k| k.render(r, &sent)) } else { String::new() };
+    let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| [p.scheme(), "://", host, &*uri].concat(), |k| k.render(r, &sent)) } else { String::new() };
     let bypass = cache.is_some() && any_set(&level.proxy_cache_bypass, r, &sent);
     let (mut key, found, looked) = cache_look(cache.filter(|_| !bypass), &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
@@ -7210,7 +7216,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             passed.for_each(|(n, v)| put(n, v));
         };
         if level.proxy_h2 && crate::h2::hands_heads() {
-            let mut head = crate::h2::AskedUp::new(&method, if p.ssl { "https" } else { "http" }, uri.as_str(), sending.authority.then_some(host), room);
+            let mut head = crate::h2::AskedUp::new(&method, if p.ssl { "https" } else { "http" }, &uri, sending.authority.then_some(host), room);
             fields(&mut |n, v| head.add(n, v));
             asked = head.sound().map(Arc::new);
         }
@@ -7220,7 +7226,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Vec::with_capacity(body.len())
         } else {
             let mut req = asking(room);
-            req.extend([&*method, " ", uri.as_str(), if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
+            req.extend([&*method, " ", &*uri, if level.proxy_http_11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" }]);
             fields(&mut |n, v| req.extend([n, ": ", v, "\r\n"]));
             req.push_str("\r\n");
             let req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
@@ -7393,7 +7399,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         }
         if let Some(up) = answer.as_mut().and_then(|a| a.tunnel.as_mut()) { (up.1, up.2) = (url(&addr, &uri), start); }
         if let Some(rest) = answer.as_mut().and_then(|a| a.rest.as_mut()).filter(|_| !again) {
-            (rest.started, rest.trailers, rest.to) = (start, trailers, Some((scheme.to_string(), addr.clone(), if named { std::mem::take(&mut uri) } else { String::new() })));
+            (rest.started, rest.trailers, rest.to) = (start, trailers, Some((lasting(scheme), addr.clone(), if named { twinx_engine::request::lent(&uri) } else { String::new() })));
             (rest.slot, rest.home, rest.held) = (slot, pooled(level).then(|| (up.clone(), addr.clone(), tag)), held.take());
         }
         let action = why.rsplit_once(" while ").map_or(READING_HEAD, |w| w.1);
@@ -7669,21 +7675,21 @@ impl<'a> From<&'a PlainPass> for Pass<'a> {
     }
 }
 
-pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
+pub fn upstream_uri<'a>(p: Pass<'a>, r: &'a Request, prefix: &str) -> Result<(Cow<'a, str>, Cow<'a, str>, bool), String> {
     let Some(url) = p.url else {
         let rest = || escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
-        return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{}{}", rest(), args(r))), p.ssl));
+        return Ok((p.host.into(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{}{}", rest(), args(r)).into()), p.ssl));
     };
     let url = url.render(r, &Sent::default());
     let schemes: &[(&str, bool)] = if p.grpc { &[("grpc://", false), ("grpcs://", true), ("", false)] } else { &[("http://", false), ("https://", true)] };
     let scheme = schemes.iter().find(|(s, _)| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s)));
     let Some((rest, ssl)) = scheme.map(|(s, ssl)| (&url[s.len()..], *ssl)) else { return Err(format!("invalid URL prefix in \"{url}\"")) };
     let rooted = |uri: &str| if p.args && uri.starts_with('?') { format!("/{uri}") } else { uri.to_string() };
-    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}"), uri.map_or_else(|| passed(r), |u| rooted(&u)), ssl)) }
+    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}").into(), uri.map_or_else(|| passed(r), |u| rooted(&u).into()), ssl)) }
     let args = p.args && !rest.starts_with('[');
     let (host, uri) = rest.find(|c| c == '/' || args && c == '?').map_or((rest, None), |i| (&rest[..i], Some(rooted(&rest[i..]))));
     if host.is_empty() { return Err(format!("no host in upstream \"{rest}\"")) }
-    Ok((host.to_string(), uri.unwrap_or_else(|| passed(r)), ssl))
+    Ok((host.to_string().into(), uri.map_or_else(|| passed(r), Cow::Owned), ssl))
 }
 
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
@@ -9569,7 +9575,7 @@ pub(crate) mod tests {
         let limited = &level("/u").limit_except.as_ref().unwrap().1;
         for (own, host) in [(&**inner, "127.0.0.1:2"), (&**limited, "127.0.0.1:1")] {
             same(own, 3);
-            assert_eq!(grpc_level(own).proxy.as_ref().unwrap().host, host);
+            assert_eq!(grpc_level(own).proxy.as_ref().unwrap().host.as_ref(), host);
         }
         assert!(level("/g").passed.as_ref().unwrap().0.proxy_ssl.client().is_some());
         for path in ["/f", "/p"] { assert!(level(path).passed.is_none() && std::ptr::eq(&*grpc_level(level(path)), level(path))); }
@@ -14492,14 +14498,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
         let p = Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
         let (host, uri, _) = upstream_uri((&p).into(), r, "").map_err(|_| 500u16)?;
-        resolved(&host, uri, &p, level).await
+        resolved(&host, uri.into_owned(), &p, level).await
     }
 
     #[test]
     fn urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = Proxy { host: String::new(), scheme: String::new(), ssl: false, unix: false, upstream: group.clone(), uri: None, url: None, grpc: false, groups: Arc::new([("u".to_string(), group)].into()), implicit: Default::default() };
+        let p = Proxy { host: "".into(), scheme: String::new(), ssl: false, unix: false, upstream: group.clone(), uri: None, url: None, grpc: false, groups: Arc::new([("u".to_string(), group)].into()), implicit: Default::default() };
         assert_eq!(block_on(resolved_url("http://u/y", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/y".into())));
         assert_eq!(block_on(resolved_url("HTTP://u", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/a?b".into())));
         for url in ["ftp://u/", "u/x", "http://", "http:///x", "", "http://a:b/"] {
@@ -14514,7 +14520,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(block_on(resolved_url("http://example.net/x", &p, &Level::default(), &r)).err(), Some(502));
         let (_, _, up) = block_on(resolved_url("http://[::1]:82/x", &p, &Level::default(), &r)).unwrap();
         assert_eq!(up.peers[0].addr.to_string(), "[::1]:82");
-        let target = |p: &Proxy, url: &str| upstream_uri((&Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }).into(), &r, "");
+        let target = |p: &Proxy, url: &str| upstream_uri((&Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }).into(), &r, "").map(|(host, uri, ssl)| (host.into_owned(), uri.into_owned(), ssl));
         assert_eq!(target(&p, "HTTPS://u/y"), Ok(("u".into(), "/y".into(), true)));
         assert!(target(&p, "grpc://u").is_err());
         let grpc = Proxy { grpc: true, ..p.clone() };
@@ -14529,15 +14535,15 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn grpc_urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = |url: &str| Proxy { host: String::new(), scheme: String::new(), ssl: false, unix: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: Arc::new([("u".to_string(), group.clone())].into()), implicit: Default::default() };
-        let to = |url: &str| upstream_uri((&p(url)).into(), &r, "").unwrap();
+        let p = |url: &str| Proxy { host: "".into(), scheme: String::new(), ssl: false, unix: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: Arc::new([("u".to_string(), group.clone())].into()), implicit: Default::default() };
+        let to = |url: &str| upstream_uri((&p(url)).into(), &r, "").map(|(host, uri, ssl)| (host.into_owned(), uri.into_owned(), ssl)).unwrap();
         assert_eq!(to("grpc://u"), ("u".into(), "/a?b".into(), false));
         assert_eq!(to("GRPCS://127.0.0.1:1"), ("127.0.0.1:1".into(), "/a?b".into(), true));
         assert_eq!(to("127.0.0.1:2"), ("127.0.0.1:2".into(), "/a?b".into(), false));
         assert_eq!(to("grpc://unix:/s.sock").0, "unix:/s.sock");
         let ssl = Proxy { ssl: true, ..p("grpcs://127.0.0.2") };
         let (host, uri, _) = upstream_uri((&ssl).into(), &r, "").unwrap();
-        assert_eq!(block_on(resolved(&host, uri, &ssl, &Level::default())).unwrap().2.peers[0].addr.to_string(), "127.0.0.2:443");
+        assert_eq!(block_on(resolved(&host, uri.into_owned(), &ssl, &Level::default())).unwrap().2.peers[0].addr.to_string(), "127.0.0.2:443");
         assert_eq!(block_on(resolved("u", "/".into(), &p("u"), &Level::default())).unwrap().0, "u");
     }
 
