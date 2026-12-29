@@ -1886,6 +1886,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let id = id.hex(conn);
     let resumed_name = (reused && protocol == "TLSv1.2").then(|| was.lock().unwrap().take()).flatten();
     let mut stream = stream;
+    if crate::h2::trial('l') { stream.get_mut().1.set_buffer_limit(Some(512 << 10)); }
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
     let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < 16384).map(|b| b as usize);

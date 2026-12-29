@@ -50,6 +50,28 @@ const CONCURRENT: usize = 128;
 pub(crate) const WAITING: usize = 65536;
 pub(crate) const PIPE: usize = 16384;
 const FRAME: usize = 16384;
+
+pub(crate) fn trial(what: char) -> bool {
+    static ON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| std::fs::read_to_string("/work/trial").unwrap_or_default());
+    ON.contains(what)
+}
+
+thread_local! { static LARGE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+fn give(mut out: Vec<u8>) {
+    if out.capacity() <= 16384 || out.capacity() > 512 << 10 || !trial('k') { return recycle(out) }
+    out.clear();
+    LARGE.with_borrow_mut(|spare| if spare.len() < 4 { spare.push(out) });
+}
+
+fn grown(out: &mut Vec<u8>, waits: usize) {
+    if waits > 16384 && out.capacity() <= 16384 && trial('k') {
+        let mut large = LARGE.with_borrow_mut(Vec::pop).unwrap_or_else(|| Vec::with_capacity(160 << 10));
+        large.extend_from_slice(out);
+        recycle(std::mem::replace(out, large));
+    }
+}
+
 const TABLE_SIZE: usize = 4096;
 const UNREAD_ALLOWANCE: u64 = 1 << 20;
 
@@ -1179,6 +1201,8 @@ impl Connection {
         let waits = |s: &Open| s.answer.as_ref().is_some_and(|body| s.sent < body.len() || s.end.is_some() || s.more);
         let mut order: Vec<_> = self.streams.iter().filter(|(_, s)| waits(s)).map(|(&sid, _)| (self.tree.rank(sid), sid)).collect();
         order.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let waits = order.iter().filter_map(|(_, sid)| self.streams.get(sid)).filter_map(|s| s.answer.as_ref()).map(Vec::len).sum();
+        grown(&mut self.out, waits);
         let mut claimed = 0;
         for (_, sid) in order {
             self.send(sid, claimed);
@@ -1298,7 +1322,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
         reads = false;
         let out = std::mem::take(&mut c.out);
         if !out.is_empty() && !write_all(&mut stream, &out, send).await { return }
-        recycle(out);
+        give(out);
         c.written();
         let asking = c.block.as_ref().is_some_and(|b| !b.3 && c.dropped != Some(b.0));
         if c.goaway && c.streams.is_empty() && !asking { return crate::http::close(&mut stream, lingers).await }
@@ -2071,7 +2095,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
         let (feed, parts) = crate::stream::parts(WAITING + 16384);
         (Some(feed), crate::stream::Asked::Parts(parts))
     } else { (None, crate::stream::Asked::Nothing) };
-    let (mut ours, mut theirs) = crate::stream::answer(PIPE, asked, true);
+    let (mut ours, mut theirs) = crate::stream::answer(if trial('p') { 32768 } else { PIPE }, asked, true);
     let gathers = origin.sending.is_some();
     theirs.tell_sending(origin.sending.take());
     let connection = crate::http::asked(config, theirs, (listen, local, peer, ssl), Box::new(origin));
