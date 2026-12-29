@@ -23,7 +23,6 @@ mod secure_link;
 mod explain;
 mod geo;
 mod map;
-mod memcached;
 mod split;
 mod sub;
 mod limit;

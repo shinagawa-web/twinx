@@ -511,7 +511,7 @@ fn directives_repeated_only_in_http() {
 fn ports_that_are_not_numbers() {
     for port in ["x", "0", "70000"] {
         let a = format!("127.0.0.1:{port}");
-        for pass in ["grpc_pass ", "fastcgi_pass ", "scgi_pass ", "uwsgi_pass ", "memcached_pass ", "proxy_pass http://", "grpc_pass grpcs://"] {
+        for pass in ["grpc_pass ", "fastcgi_pass ", "scgi_pass ", "uwsgi_pass ", "proxy_pass http://", "grpc_pass grpcs://"] {
             assert_eq!(build_text(&format!("http {{ server {{ location / {{ {pass}{a}; }} }} }}")).unwrap_err(), format!("invalid port in upstream \"{a}\" in t.conf:1"));
         }
         for (conf, what) in [

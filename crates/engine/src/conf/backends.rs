@@ -3,17 +3,6 @@ use super::*;
 pub const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("proxy_send_lowat", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
-    ("memcached_pass", LOC | LIF, 1, 1, false),
-    ("memcached_gzip_flag", HSL, 1, 1, false),
-    ("memcached_next_upstream", HSL, 1, usize::MAX, false),
-    ("memcached_bind", HSL, 1, 2, false),
-    ("memcached_socket_keepalive", HSL, 1, 1, false),
-    ("memcached_buffer_size", HSL, 1, 1, false),
-    ("memcached_connect_timeout", HSL, 1, 1, false),
-    ("memcached_send_timeout", HSL, 1, 1, false),
-    ("memcached_read_timeout", HSL, 1, 1, false),
-    ("memcached_next_upstream_tries", HSL, 1, 1, false),
-    ("memcached_next_upstream_timeout", HSL, 1, 1, false),
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass_request_headers", HSL, 1, 1, false),
     ("fastcgi_ignore_client_abort", HSL, 1, 1, false),
@@ -168,21 +157,21 @@ impl Builder<'_> {
             "grpc_pass" => {
                 let proxy = self.record_pass(PassModule::Grpc, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
+                (level.proxy_id, level.fastcgi_id) = (Some(std::ptr::from_ref(d) as usize), None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, true, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "uwsgi_pass" => {
                 let proxy = self.record_pass(PassModule::Uwsgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
+                (level.proxy_id, level.fastcgi_id) = (Some(std::ptr::from_ref(d) as usize), None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, true, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "scgi_pass" => {
                 let proxy = self.record_pass(PassModule::Scgi, d).map_err(at)?;
                 level.pass_facts = Some(PassFacts::of(&proxy));
-                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (Some(std::ptr::from_ref(d) as usize), None, None);
+                (level.proxy_id, level.fastcgi_id) = (Some(std::ptr::from_ref(d) as usize), None);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, true);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
@@ -272,28 +261,12 @@ impl Builder<'_> {
             }
             "fastcgi_pass" => {
                 self.record_pass(PassModule::Fastcgi, d).map_err(at)?;
-                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (None, Some(std::ptr::from_ref(d) as usize), None);
+                (level.proxy_id, level.fastcgi_id) = (None, Some(std::ptr::from_ref(d) as usize));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
-            }
-            "memcached_pass" => {
-                self.record_pass(PassModule::Memcached, d).map_err(at)?;
-                (level.proxy_id, level.fastcgi_id, level.memcached_id) = (None, None, Some(std::ptr::from_ref(d) as usize));
-            }
-            "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
-            "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
-            "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
-            "memcached_connect_timeout" => level.memcached_timeouts[0] = millis(&d.args[0]).map_err(at)?,
-            "memcached_send_timeout" => level.memcached_timeouts[1] = millis(&d.args[0]).map_err(at)?,
-            "memcached_read_timeout" => level.memcached_timeouts[2] = millis(&d.args[0]).map_err(at)?,
-            "memcached_next_upstream_tries" => level.memcached_next_upstream_tries = crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?,
-            "memcached_next_upstream_timeout" => level.memcached_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
-            "memcached_gzip_flag" => level.memcached_gzip_flag = u32::try_from(crate::units::num(&d.args[0]).map_err(|()| at(format!("\"{}\" directive invalid number", d.name)))?).map_err(|_| invalid())?,
-            "memcached_next_upstream" => {
-                level.memcached_next_upstream = bitmask::chosen(&d.name, &d.args).map_err(at)?;
             }
             "grpc_next_upstream" => {
                 level.grpc_next_upstream.0 = bitmask::chosen(&d.name, &d.args).map_err(at)?;
@@ -364,16 +337,6 @@ impl Builder<'_> {
 macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub fastcgi: K::Proxy,
     pub fastcgi_id: Option<usize>,
-    pub memcached: K::Proxy,
-    pub memcached_id: Option<usize>,
-    pub memcached_gzip_flag: u32,
-    pub memcached_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
-    pub memcached_bind: Option<(Template, bool)>,
-    pub memcached_socket_keepalive: bool,
-    pub memcached_buffer_size: K::Size = 4 << 10,
-    pub memcached_timeouts: [Duration; 3] = [Duration::from_secs(60); 3],
-    pub memcached_next_upstream_tries: K::Size,
-    pub memcached_next_upstream_timeout: Duration,
     pub fastcgi_pass_request_body: bool = true,
     pub fastcgi_pass_request_headers: bool = true,
     pub fastcgi_ignore_client_abort: bool,

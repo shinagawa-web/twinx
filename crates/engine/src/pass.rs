@@ -33,7 +33,7 @@ impl PassFacts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached, Tunnel }
+pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Tunnel }
 
 pub fn proxy_bind(names: &Names, args: &[String]) -> Result<Option<(Template, bool)>, String> {
     if args.len() == 1 && args[0] == "off" { return Ok(None); }

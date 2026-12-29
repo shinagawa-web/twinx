@@ -40,7 +40,7 @@ fn passes_are_recorded_by_directive() {
     let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), unread_blocks: Default::default(), not_given: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, sheet: None, before_http: 0, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
-    let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
+    let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000")];
     let mut groups = Vec::new();
     for (module, target) in targets {
         let old = b.pass(module, target);
@@ -52,7 +52,7 @@ fn passes_are_recorded_by_directive() {
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()), target)), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()), target)));
     }
     let implicit = |key: &str| PassGroup::Implicit(key.into());
-    assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000"), implicit("127.0.0.1:11211")]);
+    assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000")]);
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix"), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
     for (module, target, error) in errors {
         assert_eq!(b.pass(module, target).unwrap_err(), error);
@@ -828,7 +828,6 @@ fn a_pass_without_a_port_is_refused_at_its_line() {
         ("location / { fastcgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
         ("location / { uwsgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
         ("location / { scgi_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
-        ("location / { memcached_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
         ("location / { grpc_pass 127.0.0.1; }", "no port in upstream \"127.0.0.1\" in t.conf:4"),
         ("location / { grpc_pass grpcs://[::1]; }", "no port in upstream \"[::1]\" in t.conf:4"),
         ("location / { fastcgi_pass localhost; }", "no port in upstream \"localhost\" in t.conf:4"),

@@ -1,19 +1,6 @@
 use super::*;
 
 #[test]
-fn memcached_options_are_inherited() {
-    let c = build_text("http { memcached_bind 127.0.0.2; memcached_buffer_size 1k; memcached_connect_timeout 1s; memcached_send_timeout 2s; memcached_read_timeout 3s; memcached_next_upstream_tries 2; memcached_next_upstream_timeout 500ms; memcached_socket_keepalive on; server { location / { memcached_bind off; } location /v { memcached_bind $arg_a transparent; } } }").unwrap();
-    let (off, var) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
-    assert_eq!((c.servers[0].level.memcached_bind.is_some(), off.memcached_bind.is_some(), var.memcached_bind.as_ref().map(|b| b.1)), (true, false, Some(true)));
-    assert_eq!((off.memcached_buffer_size, off.memcached_timeouts.map(|t| t.as_millis()), off.memcached_next_upstream_tries, off.memcached_next_upstream_timeout.as_millis(), off.memcached_socket_keepalive), (1024, [1000, 2000, 3000], 2, 500, true));
-    let d = build_text("http { server { } }").unwrap();
-    let l = &d.servers[0].level;
-    assert_eq!((l.memcached_buffer_size, l.memcached_timeouts, l.memcached_next_upstream_tries, l.memcached_socket_keepalive), (4096, [Duration::from_secs(60); 3], 0, false));
-    assert_eq!(build_text("http { memcached_buffer_size x; }").unwrap_err(), "\"memcached_buffer_size\" directive invalid value in t.conf:1");
-    assert_eq!(build_text("http { memcached_next_upstream_tries x; }").unwrap_err(), "\"memcached_next_upstream_tries\" directive invalid number in t.conf:1");
-}
-
-#[test]
 fn grpc_pass_takes_grpc_urls_and_its_own_headers() {
     let c = build_text("http { grpc_set_header X a; proxy_set_header Y b; server { location /a { grpc_pass grpc://127.0.0.1:1; location /a/b { } } \
         location /s { grpc_pass grpcs://127.0.0.1:2; grpc_set_header Z c; grpc_buffer_size 8k; grpc_read_timeout 5s; } location /p { grpc_pass 127.0.0.1:3; proxy_pass http://127.0.0.1:4; } } }").unwrap();
@@ -29,19 +16,6 @@ fn grpc_pass_takes_grpc_urls_and_its_own_headers() {
     let c = build_text("http { server { location / { grpc_pass $arg_b; } } }").unwrap();
     let p = c.servers[0].locations[0].level.proxy.clone().unwrap();
     assert!(p.grpc && p.url.as_ref().unwrap().0.len() == 1);
-}
-
-#[test]
-fn memcached_directives() {
-    let c = build_text("http { memcached_gzip_flag 2; server { listen 127.0.0.1:8080; location / { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; memcached_next_upstream not_found error; } location /a { } } }").unwrap();
-    let (l, a) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
-    assert!(l.memcached.is_some() && a.memcached.is_none());
-    assert_eq!((l.memcached_gzip_flag, l.memcached_next_upstream.clone()), (2, vec!["not_found".to_string(), "error".to_string()]));
-    assert_eq!(a.memcached_next_upstream, ["error", "timeout"]);
-    let e = build_text("http { server { location / { memcached_next_upstream http_404; } } }").unwrap_err();
-    assert!(e.contains("invalid value \"http_404\""), "{e}");
-    let e = build_text("http { memcached_gzip_flag x; }").unwrap_err();
-    assert!(e.contains("\"memcached_gzip_flag\" directive invalid number"), "{e}");
 }
 
 #[test]
@@ -124,6 +98,6 @@ fn uwsgi_pass_takes_uwsgi_and_suwsgi_addresses() {
 #[test]
 fn runtime_backend_fields_keep_their_types() {
     let level = Level::default();
-    let _: (&Option<Arc<Proxy>>, &Option<Arc<Proxy>>) = (&level.fastcgi, &level.memcached);
+    let _: &Option<Arc<Proxy>> = &level.fastcgi;
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }

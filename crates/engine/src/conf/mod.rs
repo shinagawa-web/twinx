@@ -545,7 +545,7 @@ pub const MOD_NOTES: &[(&str, &str, &str)] = &[
 
 pub const REPEATED: &[&str] = &[
     "error_log", "env", "debug_connection", "load_module", "thread_pool", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "ssl_ech_file", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream", "tunnel_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "ssl_ech_file", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream", "tunnel_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
@@ -553,7 +553,7 @@ pub const REPEATED: &[&str] = &[
 ];
 
 const JOINED: &[&str] = &[
-    "addition_types", "charset_types", "early_hints", "gzip_proxied", "gzip_types", "index", "keepalive_disable", "sub_filter_types", "userid_flags", "valid_referers", "proxy_next_upstream", "fastcgi_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "scgi_next_upstream", "uwsgi_next_upstream", "tunnel_next_upstream", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
+    "addition_types", "charset_types", "early_hints", "gzip_proxied", "gzip_types", "index", "keepalive_disable", "sub_filter_types", "userid_flags", "valid_referers", "proxy_next_upstream", "fastcgi_next_upstream", "grpc_next_upstream", "scgi_next_upstream", "uwsgi_next_upstream", "tunnel_next_upstream", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
 
 pub const COMBINED: &str =
@@ -950,7 +950,7 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 config.warnings.extend(level_hashes(b.host, block, Some(d.end.as_str()).filter(|_| !b.partial.contains(&Context::Http)))?);
                 config.warnings.extend(missing_cache_keys(block, &d.end));
-                if b.not_given.is_empty() && !b.partial.contains(&Context::Http) && let Some(e) = crate::unknown_variable::in_filters_and_memcached(written, d) { return Err(e) }
+                if b.not_given.is_empty() && !b.partial.contains(&Context::Http) && let Some(e) = crate::unknown_variable::in_filters(written, d) { return Err(e) }
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 if !b.notes.borrow().refused() { config.conflicts.extend(conflicting_names(b.host, block, &sockets)?) }
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(|d| block_server_names(b.host, d)).collect();
@@ -1321,11 +1321,10 @@ impl Builder<'_> {
 
     fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
         let wrapped = |plain: &str, secure: &str| match (pass_ports::strip_scheme(a, plain), pass_ports::strip_scheme(a, secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-        if module != PassModule::Proxy && !pass_ports::takes_variables(module, a) && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
+        if module != PassModule::Proxy && !pass_ports::takes_variables(a) && let Some(e) = pass_ports::address_error(pass_ports::address(module, a), false) { return Err(e) }
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
             PassModule::Fastcgi => return self.proxy(&format!("http://{a}")),
-            PassModule::Memcached => return self.fixed_proxy(&format!("http://{a}")),
             PassModule::Grpc => wrapped("grpc://", "grpcs://"),
             PassModule::Uwsgi => wrapped("uwsgi://", "suwsgi://"),
             PassModule::Scgi | PassModule::Tunnel => format!("http://{a}"),
@@ -1444,7 +1443,7 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 
 const NONZERO_SIZES: &[&str] = &[
     "client_body_buffer_size", "client_header_buffer_size", "fastcgi_buffer_size", "grpc_buffer_size", "http3_stream_buffer_size",
-    "memcached_buffer_size", "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
+    , "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
     "scgi_buffer_size", "ssl_buffer_size", "subrequest_output_buffer_size", "tunnel_buffer_size", "uwsgi_buffer_size",
 ];
 

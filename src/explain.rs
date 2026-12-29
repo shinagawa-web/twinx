@@ -664,7 +664,7 @@ fn backend_line(p: Pass<'_>, w: &Written, level: &ReadLevel, r: &crate::vars::Re
 }
 
 fn file_lines(l: &ReadLocation, level: &ReadLevel, r: &crate::vars::Request, limited: bool, tried: bool) -> Vec<String> {
-    if level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() { return Vec::new() }
+    if level.proxy_id.is_some() || level.fastcgi_id.is_some() { return Vec::new() }
     let untried = level.try_files.is_some() && !limited;
     if let Some((name, at)) = [("stub_status", level.stub_status, &level.stub_status_at), ("empty_gif", level.empty_gif, &level.empty_gif_at)].into_iter().find(|(_, on, _)| *on).map(|(name, _, at)| (name, at)) {
         let status = if untried && !tried { "unevaluated" } else if matches!(r.method.as_str(), "GET" | "HEAD") { "status=200" } else { "status=405" };

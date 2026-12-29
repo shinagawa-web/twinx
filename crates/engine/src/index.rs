@@ -21,7 +21,7 @@ pub fn target(names: impl Iterator<Item = Option<String>>, uri: &str, exists: im
 }
 
 fn read<K: Kind>(level: &LevelOf<K>, method: &str) -> bool {
-    let content = level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some() || level.stub_status || level.empty_gif;
+    let content = level.proxy_id.is_some() || level.fastcgi_id.is_some() || level.stub_status || level.empty_gif;
     matches!(method, "GET" | "HEAD" | "POST") && !content
 }
 
