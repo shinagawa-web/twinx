@@ -1932,7 +1932,7 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
+struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -1984,7 +1984,7 @@ impl FileBody {
 
 fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     match e.source.take() {
-        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0 }))),
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0, keep: Default::default() }))),
         None => (Some(e.body.clone()), None),
     }
 }
@@ -2005,7 +2005,10 @@ fn load(r: &Request, level: &Level, resp: &mut Response) {
         code_whole(coder, &body[from..]).map(|coded| { body.truncate(from); body.extend(coded); }).is_some()
     });
     match read {
-        true => resp.body = body,
+        true => {
+            file.keep.add(&body);
+            match file.keep.end(&file.file) { Some(kept) => resp.cached = Some(kept), None => resp.body = body }
+        }
         false => resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None })),
     }
 }
@@ -2061,6 +2064,10 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
                     if all && file.len == 0 && parts.len() == 0 && c.end().is_err() { return false }
                 }
                 let last = all && file.len == 0 && parts.len() == 0;
+                if let Some(c) = &file.coder {
+                    file.keep.add(c.ready());
+                    if last { file.keep.end(&file.file); }
+                }
                 if let Some(t) = &mut through {
                     t.feed(file.coder.as_ref().map_or(piece, |c| c.ready()));
                     if last { t.end(); }
@@ -5104,10 +5111,18 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             if resp.file.is_some() && resp.len() as u64 >= level.gzip_min_length && gzips(level, &resp) {
                 resp.vary = true;
                 if gzip_ok(r, level, Some(&resp)) {
-                    if resp.len() as u64 > PIECE || r.method == "HEAD" {
+                    let key = if flow.is_none() { kept_as(r, level, &resp) } else { None };
+                    if let Some(kept) = key.as_ref().and_then(crate::kept::find) {
+                        recoded(&mut resp);
+                        *r.shared.gzip.borrow_mut() = Some((resp.len() as u64, kept.len() as u64));
+                        (resp.file, resp.cached, resp.unknown_length) = (None, Some(kept), true);
+                        resp.headers.push(("Content-Encoding".into(), "gzip".into()));
+                    } else if resp.len() as u64 > PIECE || r.method == "HEAD" || key.is_some() {
                         let length = resp.len() as u64;
                         coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(length)).shaped((level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers)));
                         resp.headers.push(("Content-Encoding".into(), "gzip".into()));
+                        if let Some((file, key)) = resp.file.as_mut().zip(key) { file.keep.begin(key); }
+                        if length <= PIECE && r.method != "HEAD" { load(r, level, &mut resp); }
                     } else { load(r, level, &mut resp); }
                 }
             }
@@ -6605,7 +6620,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0 }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -6645,7 +6660,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0 }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
@@ -6924,7 +6939,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
-    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, keep: crate::kept::Keep::of(&meta) }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
@@ -7017,6 +7032,13 @@ fn gzip(r: &Request, level: &Level, resp: &mut Response) {
         if all { break }
     }
     (resp.body, resp.cached, resp.unknown_length) = (body, None, true);
+}
+
+fn kept_as(r: &Request, level: &Level, resp: &Response) -> Option<crate::kept::Key> {
+    let file = resp.file.as_ref().filter(|f| f.coder.is_none() && f.start == 0 && resp.lead.is_empty() && resp.parts.is_empty())?;
+    let whole = resp.status == 200 && r.method == "GET" && header(r, "range").is_none() && resp.pool_missing.is_none();
+    let state = file.keep.state.filter(|state| whole && (matches!(file.file, crate::ofc::Handle::Own(_)) || state.still(&file.file)))?;
+    Some(crate::kept::Key { state, deflate: level.gzip_deflate(), shape: (level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers) })
 }
 
 fn gzips(level: &Level, resp: &Response) -> bool {
@@ -14246,7 +14268,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
         table[usize::from(b'X')] = b'Y';
         let coder = Some(Box::new(Coder::recode(&table)));
-        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0 }));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0, keep: Default::default() }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
         let r = request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1;
         range(&r, &Level::default(), &mut resp);
@@ -14263,7 +14285,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
         std::fs::write(&path, b"..0123456789").unwrap();
         for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
-            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0 }));
+            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0, keep: Default::default() }));
             let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
             let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
             range(&r, &Level::default(), &mut resp);
@@ -16460,16 +16482,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = files("coded");
         let mut x = 1u32;
         let data: Vec<u8> = (0..300_001).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
-        std::fs::write(dir.join("f"), &data).unwrap();
-        let http = serves_files(&dir, "gzip on; gzip_types *; location /t { alias DIR/f; add_trailer X-T v; }".replace("DIR", &dir.display().to_string()).as_str());
+        for name in ["f", "g"] { std::fs::write(dir.join(name), &data).unwrap(); }
+        let http = serves_files(&dir, "gzip on; gzip_types *; location /t { alias DIR/g; add_trailer X-T v; }".replace("DIR", &dir.display().to_string()).as_str());
         let got = |line: &str, more: &str| block_on(received(&http, &format!("{line}\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: gzip\r\n{more}\r\n")));
-        for (line, trailer) in [("GET /f HTTP/1.1", false), ("GET /t HTTP/1.1", true)] {
+        for (line, trailer, first) in [("GET /f HTTP/1.1", false, true), ("GET /t HTTP/1.1", true, true), ("GET /f HTTP/1.1", false, false), ("GET /t HTTP/1.1", true, false)] {
             let answer = got(line, "");
             let (head, body, sizes) = parted(&answer);
             assert!(head.contains("\r\nContent-Encoding: gzip\r\n") && head.contains("ETag: W/") && !head.contains("Content-Length") && !head.contains("Accept-Ranges"), "{head}");
             let mut plain = Vec::new();
             flate2::read::GzDecoder::new(body.as_slice()).read_to_end(&mut plain).unwrap();
-            assert!(plain == data && sizes.len() > 4 && sizes.iter().all(|n| *n <= 1 << 17), "{sizes:?}");
+            assert!(plain == data && (!first || sizes.len() > 4 && sizes.iter().all(|n| *n <= 1 << 17)), "{sizes:?}");
             assert_eq!(answer.ends_with(b"0\r\nX-T: v\r\n\r\n"), trailer);
         }
         assert!(parted(&got("GET /f HTTP/1.1", "Range: bytes=1-2\r\n")).0.starts_with("HTTP/1.1 200 "));
