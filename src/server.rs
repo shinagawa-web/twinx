@@ -13,7 +13,7 @@ use quinn_proto::RandomConnectionIdGenerator;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::answer::Answers;
+use crate::answer::{Answers, Source};
 use crate::request::{self, Parsed};
 use crate::runtime::{self, Passes, begin, spawn_local};
 
@@ -44,15 +44,14 @@ impl Shared {
         request::parse(buf, &mut scratch.name, &mut scratch.value)
     }
 
-    fn answer(&self, found: bool, head_only: bool) -> Bytes {
+    fn answer(&self, found: bool, head_only: bool) -> (Bytes, Source) {
         let mut answers = self.answers.borrow_mut();
         answers.renew(second());
-        let answer = answers.get(found);
-        if head_only { answer.head.clone() } else { answer.whole.clone() }
+        answers.source(found, head_only)
     }
 }
 
-async fn read(recv: &mut RecvStream, shared: &Shared) -> Option<Bytes> {
+async fn read(recv: &mut RecvStream, shared: &Shared) -> Option<(Bytes, Source)> {
     let mut kept = Vec::new();
     loop {
         let chunk = recv.read_chunk(usize::MAX, true).await.ok()??;
@@ -77,10 +76,15 @@ async fn drain(recv: &mut RecvStream) {
 
 async fn request(mut send: SendStream, mut recv: RecvStream, shared: Rc<Shared>) {
     match read(&mut recv, &shared).await {
-        Some(answer) => {
-            if send.write_chunk(answer).await.is_ok() {
-                let _ = send.finish();
+        Some((head, mut source)) => {
+            let mut next = Some(head);
+            while let Some(chunk) = next {
+                if send.write_chunk(chunk).await.is_err() {
+                    return;
+                }
+                next = source.next();
             }
+            let _ = send.finish();
         }
         None => {
             let _ = send.reset(VarInt::from_u32(0x10e));
@@ -128,6 +132,7 @@ fn config(cert: &str, key: &str) -> Result<ServerConfig, Failure> {
     transport.max_idle_timeout(Some(VarInt::from_u32(IDLE_MS).into()));
     transport.receive_window(VarInt::MAX);
     transport.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
+    transport.stream_send_window(STREAM_WINDOW.into());
     transport.max_concurrent_bidi_streams(VarInt::from_u32(BIDI_STREAMS));
     transport.max_concurrent_uni_streams(VarInt::from_u32(UNI_STREAMS));
     let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
@@ -135,7 +140,7 @@ fn config(cert: &str, key: &str) -> Result<ServerConfig, Failure> {
     Ok(server)
 }
 
-async fn listen(addr: SocketAddrV4, server: ServerConfig) -> io::Result<()> {
+async fn listen(addr: SocketAddrV4, server: ServerConfig, file: String) -> io::Result<()> {
     let udp = UdpSocket::bind(addr)?;
     udp.set_nonblocking(true)?;
     let tcp = TcpListener::bind(addr)?;
@@ -145,7 +150,7 @@ async fn listen(addr: SocketAddrV4, server: ServerConfig) -> io::Result<()> {
     ends.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(ID)));
     ends.max_udp_payload_size(65527).map_err(io::Error::other)?;
     let endpoint = Endpoint::new_with_abstract_socket(ends, Some(server), runtime::wrap(udp)?, Arc::new(Passes))?;
-    let shared = Shared { answers: RefCell::new(Answers::new(second())), scratch: RefCell::default() };
+    let shared = Shared { answers: RefCell::new(Answers::new(second(), file)?), scratch: RefCell::default() };
     spawn_local(accept(endpoint, Rc::new(shared)));
     loop {
         let _ = tcp.accept().await;
@@ -158,7 +163,7 @@ fn block_on<F: Future>(fut: F) -> io::Result<F::Output> {
     Ok(runtime.block_on(set.run_until(fut)))
 }
 
-pub fn serve(addr: SocketAddrV4, cert: &str, key: &str) -> io::Result<()> {
+pub fn serve(addr: SocketAddrV4, cert: &str, key: &str, file: String) -> io::Result<()> {
     let server = config(cert, key).map_err(io::Error::other)?;
-    block_on(listen(addr, server))?
+    block_on(listen(addr, server, file))?
 }

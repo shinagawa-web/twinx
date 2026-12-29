@@ -1,4 +1,10 @@
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+
 use bytes::Bytes;
+
+const PIECE: usize = 32768;
+const FROM_FILE: bool = cfg!(feature = "file");
 
 const SERVER: &str = "nginx/1.30.6";
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
@@ -25,9 +31,9 @@ fn http_date(seconds: i64) -> String {
     )
 }
 
-pub struct Answer {
-    pub head: Bytes,
-    pub whole: Bytes,
+struct Answer {
+    head: Bytes,
+    whole: Bytes,
 }
 
 const DATA: u8 = 0;
@@ -43,6 +49,36 @@ fn literal(out: &mut Vec<u8>, name: u8, value: &str) {
     out.extend(value.as_bytes());
 }
 
+fn long_frame(out: &mut Vec<u8>, len: usize) {
+    out.push(DATA);
+    out.extend((0x8000_0000 | len as u32).to_be_bytes());
+}
+
+pub struct Source {
+    ready: Bytes,
+    file: Option<File>,
+    at: usize,
+    len: usize,
+}
+
+impl Source {
+    pub fn next(&mut self) -> Option<Bytes> {
+        if !self.ready.is_empty() {
+            return Some(std::mem::take(&mut self.ready));
+        }
+        if self.at == self.len {
+            return None;
+        }
+        let n = PIECE.min(self.len - self.at);
+        let mut out = Vec::with_capacity(n + 5);
+        long_frame(&mut out, n);
+        out.resize(n + 5, 0);
+        self.file.as_ref()?.read_exact_at(&mut out[5..], self.at as u64).ok()?;
+        self.at += n;
+        Some(out.into())
+    }
+}
+
 fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     out.push(kind);
     out.extend((0x4000 | payload.len() as u16).to_be_bytes());
@@ -50,11 +86,11 @@ fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
 }
 
 impl Answer {
-    fn new(date: &str, status: &str, reason: &str) -> Self {
+    fn new(date: &str, status: &str, reason: &str, size: usize) -> Self {
         let mut fields = vec![0, 0];
         let body = if status == "200" {
             fields.push(0xc0 | 25);
-            "ok\n".to_owned()
+            String::new()
         } else {
             fields.push(0xc0 | 27);
             format!(
@@ -69,11 +105,13 @@ impl Answer {
         } else {
             literal(&mut fields, 44, "text/html");
         }
-        literal(&mut fields, 4, &body.len().to_string());
+        literal(&mut fields, 4, &(if status == "200" { size } else { body.len() }).to_string());
         let mut whole = Vec::new();
         frame(&mut whole, HEADERS, &fields);
         let head = whole.len();
-        frame(&mut whole, DATA, body.as_bytes());
+        if status != "200" {
+            frame(&mut whole, DATA, body.as_bytes());
+        }
         let whole = Bytes::from(whole);
         Answer { head: whole.slice(..head), whole }
     }
@@ -83,21 +121,47 @@ pub struct Answers {
     second: i64,
     ok: Answer,
     not_found: Answer,
+    path: String,
+    body: Bytes,
+    size: usize,
 }
 
 impl Answers {
-    pub fn new(second: i64) -> Self {
+    pub fn new(second: i64, path: String) -> std::io::Result<Self> {
+        let file = std::fs::read(&path)?;
+        let mut body = Vec::with_capacity(file.len() + 5);
+        long_frame(&mut body, file.len());
+        body.extend_from_slice(&file);
+        Ok(Self::at(second, path, body.into(), file.len()))
+    }
+
+    fn at(second: i64, path: String, body: Bytes, size: usize) -> Self {
         let date = http_date(second);
-        Answers { second, ok: Answer::new(&date, "200", "OK"), not_found: Answer::new(&date, "404", "Not Found") }
+        let ok = Answer::new(&date, "200", "OK", size);
+        Answers { second, ok, not_found: Answer::new(&date, "404", "Not Found", 0), path, body, size }
+    }
+
+    pub fn source(&self, found: bool, head_only: bool) -> (Bytes, Source) {
+        let answer = self.get(found);
+        let none = Source { ready: Bytes::new(), file: None, at: 0, len: 0 };
+        if head_only || !found {
+            return (if head_only { answer.head.clone() } else { answer.whole.clone() }, none);
+        }
+        let source = if FROM_FILE {
+            Source { file: File::open(&self.path).ok(), len: self.size, ..none }
+        } else {
+            Source { ready: self.body.clone(), ..none }
+        };
+        (answer.head.clone(), source)
     }
 
     pub fn renew(&mut self, second: i64) {
         if second != self.second {
-            *self = Self::new(second);
+            *self = Self::at(second, std::mem::take(&mut self.path), self.body.clone(), self.size);
         }
     }
 
-    pub fn get(&self, found: bool) -> &Answer {
+    fn get(&self, found: bool) -> &Answer {
         if found { &self.ok } else { &self.not_found }
     }
 }

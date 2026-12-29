@@ -7,6 +7,7 @@ autotests = false
 
 [dependencies]
 bytes = "1"
+libc = { version = "0.2", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
@@ -14,6 +15,8 @@ tokio = { version = "1", default-features = false, features = ["macros", "net", 
 
 [features]
 gso = []
+file = []
+proto = ["dep:libc"]
 
 [patch.crates-io]
 quinn = { path = "vendor/quinn" }

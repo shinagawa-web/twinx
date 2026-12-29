@@ -1,8 +1,17 @@
 mod answer;
 mod huffman;
 mod request;
+#[cfg(feature = "proto")]
+mod proto;
+#[cfg(not(feature = "proto"))]
 mod runtime;
+#[cfg(not(feature = "proto"))]
 mod server;
+#[cfg(feature = "proto")]
+mod udp;
+
+#[cfg(feature = "proto")]
+use proto as server;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
@@ -25,12 +34,13 @@ fn run() -> Result<(), String> {
             prefix = args.next();
         }
     }
-    let path = format!("{}/conf/nginx.conf", prefix.ok_or("-p PREFIX is missing")?);
+    let prefix = prefix.ok_or("-p PREFIX is missing")?;
+    let path = format!("{prefix}/conf/nginx.conf");
     let conf = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let port = listen_port(&conf).ok_or_else(|| format!("{path}: no listen 127.0.0.1:PORT"))?;
     let cert = value(&conf, "ssl_certificate").ok_or("no ssl_certificate")?;
     let key = value(&conf, "ssl_certificate_key").ok_or("no ssl_certificate_key")?;
-    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), cert, key).map_err(|e| format!("port {port}: {e}"))
+    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), cert, key, format!("{prefix}/html/static/1m.bin")).map_err(|e| format!("port {port}: {e}"))
 }
 
 fn main() -> ExitCode {

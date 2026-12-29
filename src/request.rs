@@ -81,7 +81,7 @@ fn fields(mut buf: &[u8], name: &mut Vec<u8>, value: &mut Vec<u8>) -> Option<Req
         }
         string(&mut buf, 7, value)?;
         if path {
-            request.found = value.split(|&b| b == b'?').next() == Some(b"/return");
+            request.found = value.split(|&b| b == b'?').next() == Some(b"/static/1m.bin");
         } else if method {
             request.head_only = value == b"HEAD";
         }
