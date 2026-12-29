@@ -46,13 +46,22 @@ pub struct Files {
     after: Vec<u8>,
 }
 
-pub(super) enum Went { Whole, Left(Vec<u8>), File(Vec<u8>, Box<FileBody>), Ahead(Box<Ahead>) }
+pub(super) enum Went { Whole, Left(Vec<u8>), File(Vec<u8>, Box<FileBody>), Rest(Vec<u8>, Box<Rest>), Ahead(Box<Ahead>) }
 
 pub(super) struct Size { pub head: usize, pub body: usize }
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, named: &'a [u8], pub line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
 
 impl Asked<'_> {
+    pub(super) fn request(&self, server: &Server, (_, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64))) -> Request {
+        let mut r = unread(server.name.clone(), local, 0);
+        r.line = crate::vars::text(self.line);
+        r.headers = vec![("Host".to_string(), crate::vars::text(self.named))].into();
+        r.peer.set(peer.0);
+        r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
+        r
+    }
+
     pub(super) fn log(&self, level: &Level, status: u16, (sent, size): (usize, &Size), (peer, requests, started, length): ((SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
         if level.access_log.is_empty() { return }
         let method = if self.head { "HEAD" } else { "GET" };
@@ -187,7 +196,7 @@ impl Direct {
         Some(())
     }
 
-    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> {
+    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<(usize, usize)> {
         let head = answer.strip_prefix(b"HTTP/1.1 200 OK\r\n")?;
         let (mut rest, mut seen, mut ctype, mut length) = (head, 0u32, None, None);
         while !rest.starts_with(b"\r\n") {
@@ -210,7 +219,8 @@ impl Direct {
             }
         }
         let (ctype, length, body) = (ctype?, length?, rest.len() - 2);
-        if body == 0 || length != digits(&mut [0; 20], body as u64) { return None }
+        let whole = std::str::from_utf8(length).ok()?.parse::<usize>().ok()?;
+        if whole == 0 || body > whole || length != digits(&mut [0; 20], whole as u64) { return None }
         to.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
         to.extend_from_slice(self.server);
         crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
@@ -220,10 +230,10 @@ impl Direct {
             if known.is_none_or(|k| (2..5).contains(&k)) { [name, b": ", value, b"\r\n"].iter().for_each(|p| to.extend_from_slice(p)); }
         }
         to.extend_from_slice(b"\r\n");
-        Some(answer.len() - body)
+        Some((answer.len() - body, whole))
     }
 
-    pub(super) async fn pass(&self, level: &Level, buf: &[u8], stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
+    pub(super) async fn pass(&self, level: &Level, (buf, line): (&[u8], &[u8]), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
         let up = &self.up;
         if !matches!(stream, Stream::Tcp(_)) { return None }
         let mut text = crate::stream::buffer();
@@ -246,17 +256,25 @@ impl Direct {
             tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, read = read => failed = read.and_then(Result::err) }
         }
         text.clear();
-        let Some(end) = self.answered(&answer, &mut text).filter(|_| stays()) else {
+        let Some((end, length)) = self.answered(&answer, &mut text).filter(|_| stays()) else {
             recycle(text);
             conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
             return ahead(Some(conn), held)
         };
         up.done(i, false);
+        let size = Size { head: text.len(), body: length };
+        if answer.len() - end < length {
+            let (first, (count, each)) = (level.proxy_buffer_size, level.proxy_buffers);
+            let sizes = Sizes { first, count, size: each, busy: level.proxy_busy_buffers_size.unwrap_or(2 * first.max(each)) };
+            let target = crate::vars::text(&line["GET ".len()..line.len() - " HTTP/1.1".len()]);
+            let (to, home) = (Some(("http".to_string(), addr.clone(), target)), Some((up.clone(), addr.clone(), tag)));
+            let rest = Rest { conn: Some(conn), answer, end, length: Some(length), chunked: false, rate: 0, started: start, wait, keep: true, home, held: Some(held), trailers: None, slot: None, sizes: Ok(sizes), coder: None, part: None, to, store: None, raw: None };
+            return Some((Went::Rest(text, Box::new(rest)), size))
+        }
         up.put(conn, addr.clone(), tag);
         drop(held);
         let parts = [&text[..], &answer[end..]];
         let sent = std::future::poll_fn(|cx| Poll::Ready(match poll_parts(stream, cx, &parts) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
-        let size = Size { head: text.len(), body: answer.len() - end };
         let went = if sent == size.head + size.body { Went::Whole } else { Went::Left(parts.concat().split_off(sent)) };
         recycle(text);
         recycle(answer);
@@ -350,7 +368,7 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Server, (&'a Level, &'a Short, Asked<'b>))> {
     if buf.len() > header_buffer { return None }
     let asked = asked(buf)?;
     let steps = Steps::default();
@@ -360,7 +378,7 @@ pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usiz
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
     let short = level.short.as_deref()?;
     if match short { Short::Text(_) => asked.head || asked.dot, Short::Files(_) => false, Short::Proxy(_) => asked.head } { return None }
-    Some((level, short, asked))
+    Some((server, (level, short, asked)))
 }
 
 fn asked(buf: &[u8]) -> Option<Asked<'_>> {
@@ -368,9 +386,9 @@ fn asked(buf: &[u8]) -> Option<Asked<'_>> {
     let (path, dot, mut rest) = target(rest)?;
     let line = &buf[..buf.len() - rest.len() + " HTTP/1.1".len().min(rest.len())];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
-    let (mut host, mut referer, mut agent, mut seen, mut count) = (None, None, None, 0u32, 0);
+    let (mut named, mut host, mut referer, mut agent, mut seen, mut count) = (&[][..], None, None, None, 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, line, referer, agent }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, named, line, referer, agent }) }
         let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
         let end = after.iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).filter(|&at| after[at..].starts_with(b"\r\n"))?;
@@ -386,7 +404,7 @@ fn asked(buf: &[u8]) -> Option<Asked<'_>> {
         if seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         match known {
-            0 => host = Some(plain_host(spaces_off(value))?),
+            0 => (named, host) = (spaces_off(value), Some(plain_host(spaces_off(value))?)),
             2 => agent = Some(spaces_off(value)),
             8 => referer = Some(spaces_off(value)),
             1 if !spaces_off(value).eq_ignore_ascii_case(b"keep-alive") => return None,

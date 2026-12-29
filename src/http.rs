@@ -1065,14 +1065,14 @@ async fn turns(steps: Handover) {
 }
 
 async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
-    let (level, short, asked) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
+    let (server, (level, short, asked)) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
     let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
     if !stays() { return None }
     let proxied = matches!(short, Short::Proxy(_));
     let (went, size) = match short {
         Short::Proxy(direct) => {
             let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
-            direct.pass(level, buf, stream, timer, begin, stays).await?
+            direct.pass(level, (buf, asked.line), stream, timer, begin, stays).await?
         }
         _ => short.send(level, &asked, stream).await?,
     };
@@ -1088,6 +1088,14 @@ async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (S
     phase.writing();
     let mut status = short.code();
     let (written, sent) = match went {
+        short::Went::Rest(head, rest) => {
+            let (r, mut resp) = (asked.request(server, addrs), Response { status, proxied: true, ..Response::default() });
+            let pace = Pace::new(0, 0, crate::clock::seconds());
+            let (written, (sent, _), _) = Box::pin(pass(stream, rest, &mut resp, (&head, false), pace, (level, &r), (None, |_: &Response, _: &mut Vec<u8>| Vec::new()))).await;
+            recycle(head);
+            status = resp.status;
+            (written && resp.cut.is_none(), sent)
+        }
         short::Went::Whole | short::Went::Ahead(_) => (true, whole),
         short::Went::Left(left) => {
             let mut pace = Pace::new(0, 0, crate::clock::seconds());
