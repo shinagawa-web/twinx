@@ -1,4 +1,4 @@
-use quiche::h3::Header;
+use bytes::Bytes;
 
 const SERVER: &str = "nginx/1.30.6";
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
@@ -26,28 +26,56 @@ fn http_date(seconds: i64) -> String {
 }
 
 pub struct Answer {
-    pub head: Vec<Header>,
-    pub body: Vec<u8>,
+    pub head: Bytes,
+    pub whole: Bytes,
+}
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+
+fn literal(out: &mut Vec<u8>, name: u8, value: &str) {
+    if name < 15 {
+        out.push(0x50 | name);
+    } else {
+        out.extend([0x5f, name - 15]);
+    }
+    out.push(value.len() as u8);
+    out.extend(value.as_bytes());
+}
+
+fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
+    out.push(kind);
+    out.extend((0x4000 | payload.len() as u16).to_be_bytes());
+    out.extend(payload);
 }
 
 impl Answer {
     fn new(date: &str, status: &str, reason: &str) -> Self {
-        let (kind, body) = if status == "200" {
-            ("text/plain", "ok\n".to_owned())
+        let mut fields = vec![0, 0];
+        let body = if status == "200" {
+            fields.push(0xc0 | 25);
+            "ok\n".to_owned()
         } else {
-            (
-                "text/html",
-                format!(
-                    "<html>\r\n<head><title>{status} {reason}</title></head>\r\n<body>\r\n<center><h1>{status} {reason}</h1></center>\r\n\
-                     <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
-                ),
+            fields.push(0xc0 | 27);
+            format!(
+                "<html>\r\n<head><title>{status} {reason}</title></head>\r\n<body>\r\n<center><h1>{status} {reason}</h1></center>\r\n\
+                 <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
             )
         };
-        let length = body.len().to_string();
-        let head = [(":status", status), ("server", SERVER), ("date", date), ("content-type", kind), ("content-length", &length)]
-            .map(|(name, value)| Header::new(name.as_bytes(), value.as_bytes()))
-            .to_vec();
-        Answer { head, body: body.into_bytes() }
+        literal(&mut fields, 92, SERVER);
+        literal(&mut fields, 6, date);
+        if status == "200" {
+            fields.push(0xc0 | 53);
+        } else {
+            literal(&mut fields, 44, "text/html");
+        }
+        literal(&mut fields, 4, &body.len().to_string());
+        let mut whole = Vec::new();
+        frame(&mut whole, HEADERS, &fields);
+        let head = whole.len();
+        frame(&mut whole, DATA, body.as_bytes());
+        let whole = Bytes::from(whole);
+        Answer { head: whole.slice(..head), whole }
     }
 }
 

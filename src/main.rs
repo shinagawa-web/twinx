@@ -1,4 +1,6 @@
 mod answer;
+mod huffman;
+mod request;
 mod server;
 mod udp;
 

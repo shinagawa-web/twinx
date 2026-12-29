@@ -6,8 +6,13 @@ publish = false
 autotests = false
 
 [dependencies]
-quiche = "=0.24.9"
+bytes = "1"
 libc = "0.2"
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [profile.release]
 codegen-units = 1

@@ -6,8 +6,7 @@ use std::os::fd::AsRawFd;
 const BATCH: usize = 32;
 const RECV_SIZE: usize = 65536;
 const SEND_SIZE: usize = 1 << 20;
-const MAX_RUN: usize = 65000;
-const MAX_SEGMENTS: usize = 64;
+pub const MAX_RUN: usize = 65000;
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -71,7 +70,7 @@ impl Receiver {
         n == BATCH
     }
 
-    pub fn message(&mut self, i: usize) -> (SocketAddrV4, usize, &mut [u8]) {
+    pub fn message(&self, i: usize) -> (SocketAddrV4, usize, &[u8]) {
         let len = self.headers[i].msg_len as usize;
         let mut segment = len;
         let header = &self.headers[i].msg_hdr;
@@ -86,21 +85,18 @@ impl Receiver {
         }
         let name = &self.names[i];
         let from = SocketAddrV4::new(Ipv4Addr::from(u32::from_be(name.sin_addr.s_addr)), u16::from_be(name.sin_port));
-        (from, segment.max(1), &mut self.data[i * RECV_SIZE..][..len])
+        (from, segment.max(1), &self.data[i * RECV_SIZE..][..len])
     }
 }
 
 struct Run {
     to: SocketAddrV4,
-    start: usize,
-    end: usize,
+    data: Vec<u8>,
     segment: usize,
-    count: usize,
-    ended: bool,
 }
 
 pub struct Sender {
-    data: Vec<u8>,
+    spare: Vec<Vec<u8>>,
     used: usize,
     runs: Vec<Run>,
     names: Vec<libc::sockaddr_in>,
@@ -112,7 +108,7 @@ pub struct Sender {
 impl Sender {
     pub fn new() -> Self {
         Sender {
-            data: vec![0; SEND_SIZE],
+            spare: Vec::new(),
             used: 0,
             runs: Vec::new(),
             names: Vec::new(),
@@ -122,29 +118,22 @@ impl Sender {
         }
     }
 
-    pub fn space(&mut self, socket: &UdpSocket, size: usize) -> &mut [u8] {
-        if self.used + size > SEND_SIZE {
+    pub fn buffer(&mut self, socket: &UdpSocket) -> Vec<u8> {
+        if self.used + MAX_RUN > SEND_SIZE {
             self.flush(socket);
         }
-        &mut self.data[self.used..][..size]
+        self.spare.pop().unwrap_or_else(|| Vec::with_capacity(4096))
     }
 
-    pub fn push(&mut self, to: SocketAddrV4, len: usize) {
-        let start = self.used;
-        self.used += len;
-        if let Some(run) = self.runs.last_mut()
-            && !run.ended
-            && run.to == to
-            && len <= run.segment
-            && run.count < MAX_SEGMENTS
-            && self.used - run.start <= MAX_RUN
-        {
-            run.end = self.used;
-            run.count += 1;
-            run.ended = len < run.segment;
-            return;
-        }
-        self.runs.push(Run { to, start, end: self.used, segment: len, count: 1, ended: false });
+    pub fn give_back(&mut self, mut buffer: Vec<u8>) {
+        buffer.clear();
+        self.spare.push(buffer);
+    }
+
+    pub fn push(&mut self, to: SocketAddrV4, data: Vec<u8>, segment: Option<usize>) {
+        self.used += data.len();
+        let segment = segment.unwrap_or(data.len());
+        self.runs.push(Run { to, data, segment });
     }
 
     pub fn flush(&mut self, socket: &UdpSocket) {
@@ -158,18 +147,18 @@ impl Sender {
         self.iovs.resize(n, libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 });
         self.headers.clear();
         self.headers.resize(n, zero);
-        for (i, run) in self.runs.iter().enumerate() {
+        for (i, run) in self.runs.iter_mut().enumerate() {
             let name = &mut self.names[i];
             name.sin_family = libc::AF_INET as _;
             name.sin_port = run.to.port().to_be();
             name.sin_addr.s_addr = u32::from(*run.to.ip()).to_be();
-            self.iovs[i] = libc::iovec { iov_base: self.data[run.start..run.end].as_mut_ptr().cast(), iov_len: run.end - run.start };
+            self.iovs[i] = libc::iovec { iov_base: run.data.as_mut_ptr().cast(), iov_len: run.data.len() };
             let h = &mut self.headers[i].msg_hdr;
             h.msg_name = (&raw mut *name).cast();
             h.msg_namelen = size_of::<libc::sockaddr_in>() as _;
             h.msg_iov = &raw mut self.iovs[i];
             h.msg_iovlen = 1;
-            if run.count > 1 {
+            if run.data.len() > run.segment {
                 h.msg_control = (&raw mut self.controls[i]).cast();
                 unsafe {
                     h.msg_controllen = libc::CMSG_SPACE(2) as _;
@@ -197,7 +186,9 @@ impl Sender {
                 Err(_) => at += 1,
             }
         }
-        self.runs.clear();
+        for run in std::mem::take(&mut self.runs) {
+            self.give_back(run.data);
+        }
         self.used = 0;
     }
 }
