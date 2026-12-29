@@ -18,6 +18,7 @@ pub struct Short {
     body: Vec<u8>,
     chunk: usize,
     frames: Mutex<(i64, crate::h2::Ready)>,
+    streamed: Mutex<(i64, crate::h3::Ready)>,
 }
 
 impl Short {
@@ -44,7 +45,7 @@ impl Short {
         let mut answer = crate::vars::bytes(&head);
         let body = crate::vars::bytes(text).to_vec();
         answer.extend(&body);
-        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)), body, chunk: level.http2_chunk_size, frames: Mutex::new((i64::MIN, crate::h2::Ready::default())) })
+        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)), body, chunk: level.http2_chunk_size, frames: Mutex::new((i64::MIN, crate::h2::Ready::default())), streamed: Mutex::new((i64::MIN, crate::h3::Ready::default())) })
     }
 
     pub fn length(&self) -> usize { self.body.len() }
@@ -56,13 +57,24 @@ impl Short {
         let mut kept = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let (at, ready) = &mut *kept;
         if *at != now {
-            let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
-            crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
-            let head = answer.1.len() - self.body.len() - 4;
-            *ready = crate::h2::Ready::of(&answer.1[..head], &self.body);
+            *ready = self.dated(crate::h2::Ready::of);
             *at = now;
         }
         ready.write(out, sid)
+    }
+
+    pub fn streamed(&self) -> crate::h3::Ready {
+        let now = crate::clock::seconds();
+        let mut kept = self.streamed.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0 != now { *kept = (now, self.dated(crate::h3::Ready::of)); }
+        kept.1.clone()
+    }
+
+    fn dated<T>(&self, of: impl FnOnce(&[u8], &[u8]) -> T) -> T {
+        let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+        crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
+        let head = answer.1.len() - self.body.len() - 4;
+        of(&answer.1[..head], &self.body)
     }
 
     fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(usize, Vec<u8>)> {
@@ -93,7 +105,7 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
 pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
     if buf.len() > header_buffer { return None }
     let (path, host) = asked(buf)?;
-    placed(config, listen, path, host).map(|(_, level, short)| (level, short))
+    placed(config, (listen, false), path, host).map(|(_, level, short)| (level, short))
 }
 
 pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
@@ -101,7 +113,22 @@ pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Short> {
+pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
+    route::on_address(config, &listen, true).is_some() && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+}
+
+pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Short> {
+    let (server, short) = found_fields(config, (listen, false), header_buffer, asked)?;
+    (http2(config, listen, server) && short.in_one_frame()).then_some(short)
+}
+
+pub fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])> + Clone, usize)) -> Option<&'a Short> {
+    let named = asked.0.clone().skip_while(|f| f.0.starts_with(b":")).any(|f| f.0.starts_with(b":"));
+    if named { return None }
+    found_fields(config, (listen, true), header_buffer, asked).map(|(_, short)| short)
+}
+
+fn found_fields<'a, 'b>(config: &'a Config, on: (SocketAddr, bool), header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Short)> {
     let (mut own, mut seen, mut count) = ([None; 4], 0u32, 0);
     for (name, value) in fields {
         count += 1;
@@ -120,13 +147,13 @@ pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: u
     let (path, rest) = target(path)?;
     if !rest.is_empty() { return None }
     let size = size + 4 * count + 32;
-    let (server, _, short) = placed(config, listen, path, plain_host(host)?)?;
-    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0 && http2(config, listen, server) && short.in_one_frame()).then_some(short)
+    let (server, _, short) = placed(config, on, path, plain_host(host)?)?;
+    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0).then_some((server, short))
 }
 
-fn placed<'a>(config: &'a Config, listen: SocketAddr, path: &str, host: &str) -> Option<(&'a Server, &'a Level, &'a Short)> {
+fn placed<'a>(config: &'a Config, (listen, quic): (SocketAddr, bool), path: &str, host: &str) -> Option<(&'a Server, &'a Level, &'a Short)> {
     let steps = Steps::default();
-    let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
+    let (server, captures, failed) = server(config, listen, quic, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
