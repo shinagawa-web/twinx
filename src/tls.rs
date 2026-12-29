@@ -580,16 +580,18 @@ impl rustls::server::StoresServerSessions for Builtin {
     }
 }
 
+const KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[rustls::crypto::aws_lc_rs::kx_group::X25519, rustls::crypto::aws_lc_rs::kx_group::SECP256R1, rustls::crypto::aws_lc_rs::kx_group::SECP384R1];
+
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(CryptoProvider { kx_groups: KX_GROUPS.to_vec(), ..rustls::crypto::aws_lc_rs::default_provider() })
 }
 
 fn suites(ids: &[u16]) -> Vec<rustls::SupportedCipherSuite> {
-    ids.iter().filter_map(|&id| rustls::crypto::ring::ALL_CIPHER_SUITES.iter().find(|s| u16::from(s.suite()) == id).copied()).collect()
+    ids.iter().filter_map(|&id| rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES.iter().find(|s| u16::from(s.suite()) == id).copied()).collect()
 }
 
 fn groups(ids: &[u16]) -> Vec<&'static dyn rustls::crypto::SupportedKxGroup> {
-    ids.iter().filter_map(|&id| rustls::crypto::ring::ALL_KX_GROUPS.iter().find(|g| u16::from(g.name()) == id).copied()).collect()
+    ids.iter().filter_map(|&id| KX_GROUPS.iter().find(|g| u16::from(g.name()) == id).copied()).collect()
 }
 
 #[derive(Debug)]
@@ -2156,7 +2158,7 @@ fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rust
     let provider = match (suites, groups) {
         (None, None) => provider(),
         (suites, groups) => {
-            let base = rustls::crypto::ring::default_provider();
+            let base = (*provider()).clone();
             Arc::new(CryptoProvider { cipher_suites: suites.unwrap_or(base.cipher_suites.clone()), kx_groups: groups.unwrap_or(base.kx_groups.clone()), ..base })
         }
     };
@@ -3054,8 +3056,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn the_name_tables_hold_what_rustls_offers() {
         use crate::tls_names::{GROUPS, SUITES, ciphers, ciphersuites, curves, tls13, usable};
         let ids = |all: &[rustls::SupportedCipherSuite]| all.iter().map(|s| u16::from(s.suite())).collect::<Vec<_>>();
-        for all in [rustls::crypto::ring::ALL_CIPHER_SUITES, rustls::crypto::ring::DEFAULT_CIPHER_SUITES, provider().cipher_suites.as_slice(), suites(SUITES).as_slice()] { assert_eq!(ids(all), SUITES) }
-        for suite in rustls::crypto::ring::ALL_CIPHER_SUITES {
+        for all in [rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES, rustls::crypto::aws_lc_rs::DEFAULT_CIPHER_SUITES, provider().cipher_suites.as_slice(), suites(SUITES).as_slice()] { assert_eq!(ids(all), SUITES) }
+        for suite in rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES {
             let (id, name) = (u16::from(suite.suite()), suite.suite().as_str().unwrap());
             assert_eq!(tls13(id), suite.tls13().is_some(), "{name}");
             if tls13(id) {
@@ -3069,7 +3071,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         }
         let names = |all: &[&dyn rustls::crypto::SupportedKxGroup]| all.iter().map(|g| (u16::from(g.name()), format!("{:?}", g.name()))).collect::<Vec<_>>();
         let known: Vec<_> = GROUPS.iter().map(|g| (g.0, g.1.to_string())).collect();
-        for all in [rustls::crypto::ring::ALL_KX_GROUPS, provider().kx_groups.as_slice(), groups(&curves("auto").unwrap()).as_slice()] { assert_eq!(names(all), known) }
+        for all in [KX_GROUPS, provider().kx_groups.as_slice(), groups(&curves("auto").unwrap()).as_slice()] { assert_eq!(names(all), known) }
         for protocols in [[false, false], [true, false], [false, true], [true, true]] {
             assert_eq!(client((true, true, protocols), None, None).map(drop), usable(protocols));
             for suite in SUITES.iter().filter(|&&id| protocols[usize::from(tls13(id))]) {
