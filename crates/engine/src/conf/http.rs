@@ -313,7 +313,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub ignore_invalid_headers: bool = true,
     pub underscores_in_headers: bool,
     pub merge_slashes: bool = true,
-    pub body_buffer: u64 = 16 << 10,
+    pub body_buffer: u64 = 8 << 10,
     pub body_in_file_only: bool,
     pub body_clean: bool,
     pub expires: Option<(bool, Template)>,
