@@ -66,6 +66,10 @@ impl Answers {
         Answers { second, all: [Reply::Ok, Reply::NotFound, Reply::BadRequest].map(both) }
     }
 
+    pub fn is_of(&self, second: i64) -> bool {
+        self.second == second
+    }
+
     pub fn renew(&mut self, second: i64) {
         if second != self.second {
             *self = Self::new(second);

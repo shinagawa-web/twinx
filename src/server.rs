@@ -15,8 +15,8 @@ const LISTENER: u64 = u64::MAX;
 const BACKLOG: i32 = 511;
 const EVENTS: usize = 512;
 const READ_SIZE: usize = 16 << 10;
-const MAX_HEAD: usize = 32 << 10;
-const REQUESTS_PER_CONNECTION: u32 = 1000;
+pub const MAX_HEAD: usize = 32 << 10;
+pub const REQUESTS_PER_CONNECTION: u32 = 1000;
 const ACCEPT_PAUSE: Timespec = Timespec { tv_sec: 0, tv_nsec: 500_000_000 };
 
 struct Conn {
@@ -152,7 +152,7 @@ struct Server {
     accept_paused: bool,
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     clock_gettime(ClockId::RealtimeCoarse).tv_sec
 }
 
@@ -257,12 +257,17 @@ impl Server {
     }
 }
 
-pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+pub fn bound(addr: SocketAddrV4) -> io::Result<OwnedFd> {
     let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
     let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&listener, true)?;
     net::bind(&listener, &addr)?;
     net::listen(&listener, BACKLOG)?;
+    Ok(listener)
+}
+
+pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+    let listener = bound(addr)?;
     let mut server = Server {
         epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
         listener,
