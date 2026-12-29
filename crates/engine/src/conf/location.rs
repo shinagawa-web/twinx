@@ -94,7 +94,7 @@ impl Builder<'_> {
                 level.index = index;
                 level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
             }
-            "default_type" => level.default_type = d.args[0].clone(),
+            "default_type" => level.default_type = d.args[0].as_str().into(),
             "types" => {
                 let types = types.get_or_insert_default();
                 for t in d.block.as_deref().unwrap_or_default() {
@@ -126,7 +126,7 @@ macro_rules! location_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [
     pub alias_vars: Option<Template>,
     pub try_files: Option<Arc<TryFiles>>,
     pub recursive_error_pages: bool,
-    pub default_type: String = "text/plain".into(),
+    pub default_type: Arc<str> = "text/plain".into(),
     pub types: Option<Arc<HashMap<String, String>>>,
 } } }
 

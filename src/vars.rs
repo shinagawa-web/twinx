@@ -454,6 +454,7 @@ pub type Field = (Text, Text);
 #[derive(Clone)]
 pub enum Text {
     Fixed(&'static str),
+    Shared(Arc<str>),
     Own(String),
     Name(std::rc::Rc<Lines>, u32),
     Value(std::rc::Rc<Lines>, u32),
@@ -473,6 +474,7 @@ impl std::ops::Deref for Text {
     fn deref(&self) -> &str {
         match self {
             Text::Fixed(text) => text,
+            Text::Shared(text) => text,
             Text::Own(text) => text,
             Text::Name(of, i) => of.line(*i as usize).0,
             Text::Value(of, i) => of.line(*i as usize).1,
@@ -494,6 +496,10 @@ impl PartialEq for Text {
 
 impl From<&'static str> for Text {
     fn from(text: &'static str) -> Text { Text::Fixed(text) }
+}
+
+impl From<Arc<str>> for Text {
+    fn from(text: Arc<str>) -> Text { Text::Shared(text) }
 }
 
 impl From<String> for Text {
@@ -757,7 +763,7 @@ pub struct Sent {
     pub status: u16,
     pub bytes: usize,
     pub body: usize,
-    pub ctype: Option<Cow<'static, str>>,
+    pub ctype: Option<Text>,
     pub headers: Vec<Field>,
     pub upstream: Lines,
     pub trailers: Vec<(String, String)>,

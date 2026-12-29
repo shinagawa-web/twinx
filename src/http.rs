@@ -1888,7 +1888,7 @@ fn goal(target: String) -> Option<Box<(String, Goal)>> {
 #[derive(Debug, Default)]
 pub(crate) struct Response {
     status: u16,
-    ctype: Option<Cow<'static, str>>,
+    ctype: Option<Text>,
     headers: Vec<Field>,
     body: Vec<u8>,
     cached: Option<Arc<Vec<u8>>>,
@@ -3188,7 +3188,7 @@ async fn sub_answer<'a>(server: &'a Server, r: &Request, mut sub: Request, vars:
     (got, limit)
 }
 
-struct Stub { text: Vec<u8>, ctype: Option<Cow<'static, str>> }
+struct Stub { text: Vec<u8>, ctype: Option<Text> }
 
 fn unanswered(resp: &Response) -> bool { resp.status >= 300 && !resp.proxied && !resp.fastcgi }
 
@@ -3668,7 +3668,7 @@ fn sub_clears(level: &Level, resp: &mut Response) {
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1 = format!("W/{}", h.1).into(); true });
 }
 
-fn sub_filter(level: &Level, r: &Request, resp: &mut Response, ctype: Option<Cow<'static, str>>, streamed: bool) {
+fn sub_filter(level: &Level, r: &Request, resp: &mut Response, ctype: Option<Text>, streamed: bool) {
     let charset = std::mem::replace(&mut resp.ctype, ctype);
     let matches = patterns(level, r, resp);
     resp.ctype = charset;
@@ -6804,7 +6804,7 @@ fn tests_head(templates: &[Template]) -> bool {
     templates.iter().flat_map(|t| &t.0).any(|p| matches!(p, Part::Var(Var::SentHttp(_) | Var::Map(_) | Var::Geo(_) | Var::Split(_) | Var::Set(..))))
 }
 
-fn head_sent(level: &Level, r: &Request, mut head: Response) -> (Option<Cow<'static, str>>, Vec<Field>) {
+fn head_sent(level: &Level, r: &Request, mut head: Response) -> (Option<Text>, Vec<Field>) {
     if !r.shared.updater && !r.shared.subrequest {
         not_modified(r, level, &mut head);
         let status = match r.shared.err_status.get() { 0 => head.status, status => status };
@@ -6983,7 +6983,7 @@ fn directio_set(file: &std::fs::File, on: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-fn content_type(level: &Level, ext: &str) -> Cow<'static, str> {
+fn content_type(level: &Level, ext: &str) -> Text {
     const TYPES: &[(&str, &str)] = &[("html", "text/html"), ("gif", "image/gif"), ("jpg", "image/jpeg")];
     let ctype = match &level.types {
         Some(types) => types.get(ext).or_else(|| types.get(&ext.to_ascii_lowercase())).map(|t| t.clone().into()),
@@ -16000,7 +16000,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let level = location(s, &r.uri).1;
             let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
             if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
-            (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
+            (resp.ctype.map_or_else(String::new, |t| t.to_string()), String::from_utf8(resp.body).unwrap())
         };
         assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));
         assert_eq!(run("/r", "text/html", 302, vec![]), ("text/html".into(), "YYZ".into()));
@@ -16082,7 +16082,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("{method} {target} HTTP/1.0\n\n"));
             let (resp, level, _) = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None));
             let utf8 = destination(level, &r, resp.ctype.as_deref().unwrap_or_default());
-            (resp.status, resp.ctype.unwrap_or_default().into_owned(), String::from_utf8_lossy(&resp.body).into_owned(), utf8)
+            (resp.status, resp.ctype.map_or_else(String::new, |t| t.to_string()), String::from_utf8_lossy(&resp.body).into_owned(), utf8)
         };
         let (status, ctype, body, utf8) = answer("/u/", "GET");
         assert_eq!((status, ctype.as_str(), utf8.as_deref()), (200, "text/html", Some("utf-8")));
