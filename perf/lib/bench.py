@@ -15,7 +15,8 @@ With --base, a second twinx, of another version or the same, is measured in turn
 Every measurement records latency percentiles, errors, CPU time and its kernel
 share, memory, threads, socket queues and TCP counters.
 With --profile, twinx runs one more round of each scenario under perf record, not
-measured, and the symbols it spent its CPU in are written to profile/ beside --out.
+measured, and the symbols it spent its CPU in are written to profile/ beside --out. Then
+twinx and nginx run one more round each, whose kernel stacks kernel_groups.py puts in groups.
 """
 
 import argparse
@@ -35,6 +36,7 @@ import threading
 import time
 
 import certs
+import kernel_groups
 import udp
 import websocket
 from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, DNS, ECHO, MTIME, POST_SIZE, SCENARIOS, SLOW,
@@ -816,7 +818,8 @@ def main():
     parser.add_argument("--scenario", action="append", help="only the scenario of this exact name; can be given more than once")
     parser.add_argument("--quick", action="store_true", help="one short round, to try things out")
     parser.add_argument("--profile", action="store_true", help="a round of twinx alone in each scenario under perf record, "
-                        "not measured, its symbols written to profile/ beside --out")
+                        "not measured, its symbols written to profile/ beside --out, and one each of twinx and nginx for the "
+                        "groups of the kernel's work")
     args = parser.parse_args()
     unknown = sorted(set(args.scenario or []) - {q["name"] for q in SCENARIOS})
     if unknown:
@@ -975,31 +978,58 @@ def main():
             r["died"] = True
         return r
 
-    def profile(q, reference, run):
-        """Writes where twinx spends its CPU in a round of q, by symbol."""
-        os.makedirs(profiles, exist_ok=True)
-        path = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}.txt"
-        if "not_measured" in prepare(q, ["twinx"], reference)["twinx"]:
-            open(path, "w").write(f"# {q['name']}\nnot profiled: twinx did not answer as it should\n")
-            return
-        s = servers["twinx"]
+    def recorded(name, q, reference, run, options):
+        """A round of q on one server under perf record: perf's data, what it said and what the load did, or None
+        if the server did not answer as it should."""
+        if "not_measured" in prepare(q, [name], reference)[name]:
+            return None
+        s = servers[name]
         if q["kind"] in ("load", "slow", "beside"):
             load(s.port, q, warmup, load_cpu)
         data = f"{WORK}/perf.data"
-        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-o", data,
+        record = subprocess.Popen(["perf", "record", "-N", *options, "-o", data,
                                    "-p", ",".join(str(p) for p in s.pids())],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(0.5)
-        run(s)
+        result = run(s)
         record.send_signal(signal.SIGINT)
-        recorded = record.communicate()[1]
-        stop("twinx")
+        said = record.communicate()[1]
+        stop(name)
+        return data, said, result
+
+    def profile_path(q, prefix="", suffix=""):
+        os.makedirs(profiles, exist_ok=True)
+        return f"{profiles}/{prefix}{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}{suffix}.txt"
+
+    def profile(q, reference, run):
+        """Writes where twinx spends its CPU in a round of q, by symbol."""
+        path = profile_path(q)
+        got = recorded("twinx", q, reference, run, ["-F", "999"])
+        if not got:
+            open(path, "w").write(f"# {q['name']}\nnot profiled: twinx did not answer as it should\n")
+            return
+        data, said, _ = got
         report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "sym",
                                  "--percent-limit", "1"], capture_output=True, text=True)
         # Debian's perf leaves Rust's v0 symbols mangled.
         report.stdout = subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
-                                                     else f"perf record: {recorded}\nperf report: {report.stderr}"))
+                                                     else f"perf record: {said}\nperf report: {report.stderr}"))
+
+    def profile_kernel(name, q, reference, run):
+        """Writes what the kernel's part of a round of q on one server is made of."""
+        path = profile_path(q, "kernel-", f"-{name}")
+        title = f"{q['name']}: the kernel's work for {name}"
+        counted = subprocess.run(["perf", "stat", "-x,", "-e", "cycles:ku", "true"], capture_output=True, text=True)
+        event = "cycles:ku" if counted.returncode == 0 and "<not" not in counted.stderr else "cpu-clock:ku"
+        got = recorded(name, q, reference, run, ["-e", event, "-F", "4999", "--kernel-callchains", "-g"])
+        if not got:
+            open(path, "w").write(f"# {title}\nnot profiled: {name} did not answer as it should\n")
+            return
+        data, said, result = got
+        script = subprocess.run(["perf", "script", "-i", data, "-F", "event,period,ip,sym"], capture_output=True, text=True)
+        text = kernel_groups.table(title, script.stdout.splitlines(), result.get("requests"))
+        open(path, "w").write(text + f"\nperf record: {said.strip()}\nperf script: {script.stderr.strip()}\n")
 
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
@@ -1066,6 +1096,8 @@ def main():
                 break
         if args.profile and "not_measured" not in state["twinx"]:
             profile(q, state["nginx"]["answer"], run)
+            for name in ("twinx", "nginx"):
+                profile_kernel(name, q, state["nginx"]["answer"], run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)
