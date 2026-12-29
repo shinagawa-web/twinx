@@ -52,8 +52,7 @@ pub(crate) const PIPE: usize = 16384;
 const FRAME: usize = 16384;
 
 pub(crate) fn trial(what: char) -> bool {
-    static ON: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| std::fs::read_to_string("/work/trial").unwrap_or_default());
-    ON.contains(what)
+    matches!(what, 'p' | 'k')
 }
 
 thread_local! { static LARGE: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) }; }
