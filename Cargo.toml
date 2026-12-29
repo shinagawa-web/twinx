@@ -41,6 +41,7 @@ twinx-engine = { path = "crates/engine" }
 disallowed_methods = "deny"
 
 [patch.crates-io]
+quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 
 [profile.release]
