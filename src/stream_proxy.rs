@@ -888,7 +888,7 @@ fn unverified(session: &Session<'_>, owner: &Server) -> bool {
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn close(stream: &mut crate::stream::Stream) {
-    if !stream.buffered() { let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await; }
+    if !matches!(stream, crate::stream::Stream::Tcp(_)) && !stream.buffered() { let _ = tokio::time::timeout(CLOSE_TIMEOUT, stream.shutdown()).await; }
 }
 
 enum End {
@@ -906,7 +906,7 @@ enum Up {
 
 impl Up {
     async fn close(&mut self) {
-        match self { Up::Tcp(s) => { let _ = s.shutdown().await; } Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Udp(..) => {} }
+        match self { Up::Unix(s) => { let _ = s.shutdown().await; } Up::Tls(s) => close(s).await, Up::Tcp(_) | Up::Udp(..) => {} }
     }
 }
 
