@@ -75,7 +75,6 @@ pub mod dav;
 pub mod mirror;
 mod module;
 #[macro_use]
-pub mod media;
 pub mod analysis;
 pub mod hash;
 pub mod json;
@@ -146,7 +145,7 @@ macro_rules! level {
 }
 
 level! {
-    [gzip_level http2_level quic_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
+    [gzip_level http2_level quic_level filter_level charset_level dav_level mirror_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
     pub skipped: Vec<Skipped>,
     pub skipped_own: usize,
     pub script: Vec<OpOf<K>>,
@@ -306,7 +305,6 @@ pub const DIRECTIVES: &[&[Spec]] = &[
     http2::HTTP2_DIRECTIVES,
     location::LOCATION_DIRECTIVES,
     log::LOG_DIRECTIVES,
-    media::MEDIA_DIRECTIVES,
     mirror::MIRROR_DIRECTIVES,
     proxy::PROXY_DIRECTIVES,
     quic::QUIC_DIRECTIVES,
@@ -562,7 +560,7 @@ pub const REPEATED: &[&str] = &[
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
-    "dav_methods", "empty_gif", "fastcgi_split_path_info", "flv", "grpc_set_header", "gzip_disable", "gzip_proxied", "mp4", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
+    "dav_methods", "empty_gif", "fastcgi_split_path_info", "grpc_set_header", "gzip_disable", "gzip_proxied", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
 
 const JOINED: &[&str] = &[
@@ -1459,7 +1457,7 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 
 const NONZERO_SIZES: &[&str] = &[
     "client_body_buffer_size", "client_header_buffer_size", "fastcgi_buffer_size", "grpc_buffer_size", "http3_stream_buffer_size",
-    "memcached_buffer_size", "mp4_buffer_size", "mp4_max_buffer_size", "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
+    "memcached_buffer_size", "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
     "scgi_buffer_size", "ssl_buffer_size", "subrequest_output_buffer_size", "tunnel_buffer_size", "uwsgi_buffer_size",
 ];
 

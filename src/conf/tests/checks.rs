@@ -493,7 +493,7 @@ fn repeated_directives_keep_every_line() {
     assert!(l.userid.secure && l.userid.httponly);
     let l = read("valid_referers none; valid_referers blocked; valid_referers a.com;");
     assert!(l.referers.is_some_and(|r| r.none && r.blocked));
-    read("grpc_set_header A a; grpc_set_header B b; stub_status; stub_status; empty_gif; empty_gif; flv; flv; mp4; mp4;");
+    read("grpc_set_header A a; grpc_set_header B b; stub_status; stub_status; empty_gif; empty_gif;");
     assert!(build_text("http { upstream u { server 127.0.0.1:1; random two; random; zone a 1m; zone b 1m; } }").is_ok());
 }
 
