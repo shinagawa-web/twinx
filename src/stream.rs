@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -143,7 +144,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, whole: Bytes, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -151,7 +152,7 @@ struct Held(Arc<Mutex<Hold>>);
 #[derive(Debug)]
 pub struct Reads(Held);
 
-pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
+pub enum Came { Head(crate::h2::Answered), Bytes(usize), Whole(Bytes) }
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
@@ -171,6 +172,14 @@ impl Reads {
     fn poll_next(&mut self, cx: &mut Context, buf: &mut Vec<u8>, room: usize) -> Poll<Came> {
         let mut hold = self.0.0.lock().unwrap();
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
+        if hold.bytes.is_empty() && !hold.whole.is_empty() && room > 0 {
+            let n = hold.whole.len().min(room);
+            let piece = hold.whole.split_to(n);
+            let writer = hold.writer.take();
+            drop(hold);
+            if let Some(writer) = writer { writer.wake(); }
+            return Poll::Ready(Came::Whole(piece));
+        }
         let n = hold.bytes.len().min(room);
         if n == 0 {
             if hold.ended && room > 0 {
@@ -222,7 +231,7 @@ impl Answer {
         let given = self.handing.as_mut().and_then(|h| h.head.as_mut());
         let whole: usize = bufs.iter().map(|b| b.len()).sum();
         let taken = given.as_ref().map_or(0, |(_, left)| whole.min(*left));
-        let room = hold.most - hold.bytes.len();
+        let room = if hold.whole.is_empty() { hold.most - hold.bytes.len() } else { 0 };
         if room == 0 && taken == 0 {
             listen(&mut hold.writer, cx);
             return Poll::Pending;
@@ -246,6 +255,21 @@ impl Answer {
         drop(hold);
         if let Some(reader) = reader { reader.wake(); }
         Poll::Ready(Ok(taken + wrote))
+    }
+
+    fn poll_give(&mut self, cx: &mut Context, piece: &mut Bytes) -> Poll<std::io::Result<usize>> {
+        let mut hold = self.to.0.lock().unwrap();
+        if hold.gone || hold.ended { return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())) }
+        if !hold.bytes.is_empty() || !hold.whole.is_empty() {
+            listen(&mut hold.writer, cx);
+            return Poll::Pending;
+        }
+        let n = piece.len().min(hold.most);
+        hold.whole = piece.split_to(n);
+        let reader = hold.reader.take();
+        drop(hold);
+        if let Some(reader) = reader { reader.wake(); }
+        Poll::Ready(Ok(n))
     }
 }
 
@@ -348,6 +372,17 @@ impl Stream {
 
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
+    }
+
+    pub fn takes_whole(&self) -> bool {
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+    }
+
+    pub fn give<'a>(&'a mut self, piece: &'a mut Bytes) -> impl Future<Output = std::io::Result<usize>> + 'a {
+        std::future::poll_fn(move |cx| match self {
+            Stream::Pipe(Pipe::Answer(a)) => a.poll_give(cx, piece),
+            _ => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())),
+        })
     }
 
     pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {

@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use bytes::Bytes;
 use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
@@ -1223,7 +1224,7 @@ impl Parts {
     }
 
     fn len(&self) -> usize {
-        self.first.iter().chain(&self.rest).map(|p| p.data.len()).sum()
+        self.first.iter().chain(&self.rest).map(|p| p.data.len() + p.whole.len()).sum()
     }
 }
 
@@ -1242,6 +1243,8 @@ struct Turns {
     reading: crate::stream::Bell,
     sending: Arc<std::sync::OnceLock<crate::http::Answering>>,
 }
+
+const MOVED: usize = 4096;
 
 enum Next { Part(Part), Reset(u32), Over }
 
@@ -1273,8 +1276,10 @@ impl Turns {
                 Next::Over => return,
             };
             self.started.set(true);
-            let len = part.data.len();
-            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum();
+            let len = part.data.len() + part.whole.len();
+            let moved = part.data.len() >= MOVED && part.data.len() >= part.data.capacity() / 2;
+            let copied = if moved { 0 } else { part.data.len() };
+            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).map(framed).sum::<usize>() + if len > 0 { framed(len) - len + copied } else { 0 };
             let mut out = Vec::with_capacity(room);
             let mut payload = len + part.hints.iter().map(Vec::len).sum::<usize>();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
@@ -1283,20 +1288,26 @@ impl Turns {
                 payload += block.len();
                 recycle_small(block);
             }
-            if len > 0 { frame(&mut out, DATA, &part.data); }
+            if len > 0 {
+                varint(&mut out, DATA);
+                varint(&mut out, len as u64);
+            }
+            let data = if moved { part.data.into() } else { out.extend_from_slice(&part.data); Bytes::new() };
+            let mut last = Vec::new();
             if let Some(Ended::Whole(trailers)) = part.ended.as_ref().filter(|e| matches!(e, Ended::Whole(t) if !t.is_empty())) {
                 let mut block = vec![0, 0];
                 trailers.iter().for_each(|(n, v)| literal(&mut block, n, v));
-                frame(&mut out, HEADERS, &block);
+                frame(&mut last, HEADERS, &block);
                 payload += block.len();
             }
-            count.add(out.len(), payload);
             let ended = part.ended;
-            drop(part.data);
-            let (mut left, mut untold, mut out) = (out.len(), len, [out.into()]);
+            let mut out = [out.into(), data, part.whole, last.into()];
+            let mut left = out.iter().map(Bytes::len).sum();
+            count.add(left, payload);
+            let (mut untold, mut done) = (len, 0);
             while left > 0 {
-                let wrote = match self.within(send.write_chunks(&mut out), left, buffer).await {
-                    Some(Ok(wrote)) => wrote.bytes,
+                let wrote = match self.within(send.write_chunks(&mut out[done..]), left, buffer).await {
+                    Some(Ok(wrote)) => { done += wrote.chunks; wrote.bytes }
                     Some(Err(_)) => return,
                     None => {
                         let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());

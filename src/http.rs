@@ -2034,7 +2034,8 @@ pub trait Through {
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), (mut through, ending): (Option<&mut dyn Through>, E)) -> (bool, (usize, usize), Vec<(String, String)>) {
     let direct = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0 && sends_files(stream);
-    let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
+    let whole = stream.takes_whole() && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && resp.parts.is_empty() && pace.rate == 0;
+    let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct || whole { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
     let (mut parts, none) = (resp.parts.iter(), &[][..]);
     let (mut lead, mut raw) = if resp.parts.is_empty() { (&resp.lead[..], none) } else { (none, &resp.lead[..]) };
@@ -2050,6 +2051,17 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
             if raw.is_empty() && file.len == 0 && let Some((head, start, len)) = parts.next() { (raw, file.start, file.len) = (head, *start, *len); }
             let align = file.directio as u64;
             let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
+            if whole && n > 0 && lead.is_empty() {
+                let mut piece = Vec::with_capacity(n as usize);
+                if !file.read_spare(0, &mut piece, n as usize, asked) { return false }
+                (file.start, file.len) = (file.start + n, file.len - n);
+                if !head.is_empty() && !send_watched(stream, &[std::mem::take(&mut head)], &mut pace, time).await { return false }
+                let before = pace.sent;
+                let sent = send_whole(stream, piece.into(), &mut pace, time).await;
+                passed += pace.sent - before;
+                if !sent || file.len == 0 { return sent }
+                continue;
+            }
             let piece = if lead.is_empty() {
                 let piece = &mut buf[..n as usize];
                 if !file.read(0, piece, asked) { return false }
@@ -6073,6 +6085,14 @@ async fn send_watched<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], p
     let client = RefCell::new(stream);
     let (mut to, watched) = (Writing(&client), Writing(&client));
     tokio::select! { biased; sent = send_from(&mut to, parts, pace.sent - start, pace, time) => sent, () = watched.gone() => false }
+}
+
+async fn send_whole(stream: &mut Stream, mut piece: bytes::Bytes, pace: &mut Pace, time: Option<Duration>) -> bool {
+    while !piece.is_empty() {
+        let Some(Ok(n)) = within(time, stream.give(&mut piece)).await else { return false };
+        pace.wrote(n);
+    }
+    true
 }
 
 fn poll_parts<const N: usize>(stream: &mut Stream, cx: &mut std::task::Context, parts: &[&[u8]; N]) -> Poll<std::io::Result<usize>> {

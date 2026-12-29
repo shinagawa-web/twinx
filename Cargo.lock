@@ -1771,6 +1771,7 @@ name = "twinx"
 version = "0.17.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "chrono",
  "crc32fast",
  "crypto-bigint",

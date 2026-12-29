@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -58,7 +59,7 @@ pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::t
 #[derive(Debug, PartialEq)]
 pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended>, pub more: bool }
+pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub whole: Bytes, pub ended: Option<Ended>, pub more: bool }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
 enum Told { Reading(Reading, Duration, usize, bool), Widen, Answer(Part), Taken }
 
@@ -1993,6 +1994,17 @@ impl Reply {
         self.comes = begun(part, (answered.status, headers, chunked), self.bodiless, self.encode);
     }
 
+    fn give(&mut self, part: &mut Part, piece: Bytes) {
+        match &mut self.comes {
+            Some(Comes::Body(Body::Length(left))) if self.buf.is_empty() && *left >= piece.len() as u64 => {
+                *left -= piece.len() as u64;
+                part.whole = piece;
+            }
+            _ => self.buf.extend_from_slice(&piece),
+        }
+        self.take(part, false);
+    }
+
     fn take(&mut self, part: &mut Part, closed: bool) {
         while self.comes.is_none() {
             let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
@@ -2089,11 +2101,11 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
     let reads = async move {
         while part.ended.is_none() {
             let seen = sent.get();
-            let (room, some) = ((seen + WAITING).saturating_sub(told + part.data.len()), part != Part::default());
+            let (room, some) = ((seen + WAITING).saturating_sub(told + part.data.len() + part.whole.len()), part != Part::default());
             let room = if gathers && room < PIPE { 0 } else { room };
             tokio::select! {
                 biased;
-                came = ours.next(&mut reply.buf, room) => match came {
+                came = ours.next(&mut reply.buf, room), if part.whole.is_empty() => match came {
                     Came::Head(answered) => {
                         reply.hand(&mut part, &answered);
                         reply.take(&mut part, false);
@@ -2102,9 +2114,13 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
                         got += n;
                         reply.take(&mut part, n == 0);
                     }
+                    Came::Whole(piece) => {
+                        got += piece.len();
+                        reply.give(&mut part, piece);
+                    }
                 },
                 () = std::future::ready(()), if some => {
-                    told += part.data.len();
+                    told += part.data.len() + part.whole.len();
                     promised = std::mem::take(&mut got) >= PIPE && told < sent.get() + WAITING;
                     part.more = promised;
                     tell.tell(std::mem::take(&mut part));
@@ -3507,13 +3523,13 @@ mod tests {
         c.streams.insert(1, Open { send: 100, ended: true, chunk: 16384, ..Open::default() });
         c.answer(1, Part { hints: vec![header_block(103, &[], false)], ..Part::default() });
         assert_eq!((kinds(&std::mem::take(&mut c.out)), c.streams.len()), (vec![(HEADERS, END_HEADERS)], 1));
-        c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), more: false });
+        c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), whole: Bytes::new(), more: false });
         assert_eq!(kinds(&c.out), [(HEADERS, END_HEADERS), (HEADERS, END_HEADERS | END_STREAM)]);
     }
 
     #[test]
     fn a_cut_answer_is_reset_before_a_later_head() {
-        let part = |head: bool, data: &[u8], ended| Part { hints: Vec::new(), head: head.then(|| (header_block(200, &[], false), true)), data: data.to_vec(), ended, more: false };
+        let part = |head: bool, data: &[u8], ended| Part { hints: Vec::new(), head: head.then(|| (header_block(200, &[], false), true)), data: data.to_vec(), ended, whole: Bytes::new(), more: false };
         let sent = |c: &mut Connection| { c.send_data(); frames_in(&std::mem::take(&mut c.out)).iter().map(|f| (f.0, f.2)).collect::<Vec<_>>() };
         let start = || {
             let mut c = connection();
@@ -3534,13 +3550,13 @@ mod tests {
 
     #[test]
     fn parts_are_sent_as_the_windows_let() {
-        let part = |data: &[u8], ended| Part { hints: Vec::new(), head: None, data: data.to_vec(), ended, more: false };
+        let part = |data: &[u8], ended| Part { hints: Vec::new(), head: None, data: data.to_vec(), ended, whole: Bytes::new(), more: false };
         let whole = || Some(Ended::Whole(Vec::new()));
         let kinds = |out: &mut Vec<u8>| frames_in(&std::mem::take(out)).iter().map(|f| (f.0, f.1, f.3.len())).collect::<Vec<_>>();
         let start = |send: i64| {
             let (mut c, (taken, sent)) = (connection(), sending(0));
             c.streams.insert(1, Open { send, ended: true, chunk: 16384, taken: Some(taken), ..Open::default() });
-            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None, more: false });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None, whole: Bytes::new(), more: false });
             c.send_data();
             (c, sent)
         };
@@ -3799,7 +3815,7 @@ mod tests {
         let mut c = connection();
         let opened = |exchange| Open { send: 100, ended: true, exchange, chunk: 8192, ..Open::default() };
         c.streams.extend([(1, opened(0)), (3, opened(1)), (5, opened(0))]);
-        let part = |data: &[u8], ended| Told::Answer(Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended, more: false });
+        let part = |data: &[u8], ended| Told::Answer(Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended, whole: Bytes::new(), more: false });
         let whole = || Some(Ended::Whole(Vec::new()));
         c.told((5, 0, part(b"e", whole())));
         c.told((3, 0, part(b"old", whole())));
@@ -4216,7 +4232,7 @@ mod tests {
             let mut c = connection();
             c.streams.insert(1, Open { send: 65535, ended: true, chunk: 8192, ..Open::default() });
             let (chunked, trailers) = (trailers.is_some(), trailers.unwrap_or_default());
-            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)), more: false });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)), whole: Bytes::new(), more: false });
             c.send_data();
             assert_eq!((sent(&c.out), c.streams.is_empty()), (want, true), "{body:?}");
         }
@@ -4595,7 +4611,7 @@ mod tests {
         c.reading(1, Reading::Discarded, true);
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
         assert!(c.out.is_empty());
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), more: false });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), whole: Bytes::new(), more: false });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
     }
@@ -4649,7 +4665,7 @@ mod tests {
         frame(&mut buf, DATA, 0, 1, &vec![0; PREREAD as usize + 10]);
         frame(&mut buf, HEADERS, END_HEADERS | END_STREAM, 3, &[0x82, 0x86, 0x84, 0x41, 0x01, b'h']);
         assert_eq!((c.read(&mut buf), c.paused, c.ready.clone()), (Ok(()), true, vec![1]));
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(413, &[], false), false)), data: Vec::new(), ended: None, more: false });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(413, &[], false), false)), data: Vec::new(), ended: None, whole: Bytes::new(), more: false });
         c.out.clear();
         assert_eq!((c.read(&mut buf), c.paused, c.ready.clone()), (Ok(()), false, vec![1, 3]));
         assert!(!c.streams.contains_key(&1) && c.out.starts_with(&[&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1][..], &FLOW_CONTROL_ERROR.to_be_bytes()].concat()));
@@ -4674,7 +4690,7 @@ mod tests {
         let mut taker = s.taker.take().unwrap();
         let parts: Vec<_> = std::iter::from_fn(|| taker.try_recv().ok()).collect();
         assert_eq!((parts.concat(), s.body.is_none(), s.chunked, s.send), (b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n".to_vec(), true, true, 65535 - 65525 + 5));
-        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())), more: false });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())), whole: Bytes::new(), more: false });
         c.send_data();
         assert_eq!(c.streams[&1].sent, 15);
         assert!(c.window_update(1, 10).is_ok());
