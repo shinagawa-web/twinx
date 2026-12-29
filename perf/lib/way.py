@@ -4,7 +4,7 @@ import re
 import socket
 import sys
 
-way = os.path.basename(sys.argv[0])
+way, _, short = os.path.basename(sys.argv[0]).partition(".")
 args = sys.argv[1:]
 if way == "zerocopy":
     conf = open(args[args.index("-p") + 1] + "/conf/nginx.conf").read()
@@ -15,4 +15,4 @@ if way == "zerocopy":
     listener.listen(511)
     listener.setblocking(False)
     os.dup2(listener.fileno(), 0)
-os.execve("/twinx/ways", ["twinx"] + args, {**os.environ, "WAY": way})
+os.execve("/twinx/ways", ["twinx"] + args, {**os.environ, "WAY": way, **({"SHORT_STOPS": "1"} if short else {})})

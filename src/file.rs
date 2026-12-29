@@ -54,6 +54,7 @@ pub struct FileAnswer {
     body: Body,
     at: usize,
     size: usize,
+    stops_when_short: bool,
 }
 
 struct Kept {
@@ -64,6 +65,7 @@ struct Kept {
 
 pub struct Files {
     way: Way,
+    stops_when_short: bool,
     root: Vec<u8>,
     path: Vec<u8>,
     second: i64,
@@ -137,7 +139,9 @@ impl FileAnswer {
 
     pub fn send(&mut self, socket: &OwnedFd, scratch: &mut Vec<u8>) -> Result<(), Errno> {
         while self.head_at < self.head.len() || self.at < self.size {
+            let before = self.at;
             match self.step(socket, scratch) {
+                Ok(()) if self.stops_when_short && self.at > before && self.at < self.size => return Err(Errno::AGAIN),
                 Ok(()) | Err(Errno::INTR) => {}
                 Err(e) => return Err(e),
             }
@@ -157,6 +161,7 @@ impl Files {
     pub fn new(way: Way, root: Vec<u8>, second: i64) -> Self {
         Files {
             way,
+            stops_when_short: std::env::var_os("SHORT_STOPS").is_some(),
             root,
             path: Vec::new(),
             second,
@@ -198,7 +203,7 @@ impl Files {
             let (file, stat) = open(&self.path)?;
             let file = Rc::new(file);
             let body = if self.way == Way::ReadOpened { Body::Read(file) } else { Body::Sendfile(file) };
-            FileAnswer { head: self.head(&stat, close), head_at: 0, body, at: 0, size: usize::try_from(stat.st_size).ok()? }
+            FileAnswer { head: self.head(&stat, close), head_at: 0, body, at: 0, size: usize::try_from(stat.st_size).ok()?, stops_when_short: self.stops_when_short }
         } else {
             self.get_kept(path, close)?
         };
@@ -243,7 +248,7 @@ impl Files {
         };
         let size = usize::try_from(stat.st_size).ok()?;
         let answers =
-            [false, true].map(|close| FileAnswer { head: self.head(&stat, close), head_at: 0, body: body.clone(), at: 0, size });
+            [false, true].map(|close| FileAnswer { head: self.head(&stat, close), head_at: 0, body: body.clone(), at: 0, size, stops_when_short: self.stops_when_short });
         Some(Kept { stat, second: self.second, answers })
     }
 }
