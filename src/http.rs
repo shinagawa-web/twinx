@@ -1929,7 +1929,7 @@ impl Response {
     }
 }
 
-const PIECE: u64 = 32768;
+pub const PIECE: u64 = 32768;
 
 #[derive(Debug)]
 struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
@@ -1964,20 +1964,12 @@ impl FileBody {
             if read { buf.extend_from_slice(&part); }
             return read
         }
-        let spare = buf.spare_capacity_mut()[..len].as_mut_ptr().cast();
-        let got = usize::try_from(unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(&self.file), spare, len, (self.start + at) as libc::off_t) });
-        let got = got.map_err(|_| std::io::Error::last_os_error());
-        if let Ok(n) = got { unsafe { buf.set_len(buf.len() + n) } }
-        self.got(got, len, asked)
+        self.got(read_behind(&self.file, buf, len, self.start + at), len, asked)
     }
 
-    fn got(&self, got: std::io::Result<usize>, len: usize, (r, level): (&Request, &Level)) -> bool {
-        let path = path_text(&self.path);
-        match got {
-            Ok(n) if n == len => return true,
-            Ok(n) => log_at(level, r, "alert", &format!("pread() read only {n} of {len} from \"{path}\" while sending response to client"), ""),
-            Err(e) => log_at(level, r, "crit", &format!("pread() \"{path}\" failed {} while sending response to client", os_error(&e)), ""),
-        }
+    fn got(&self, got: std::io::Result<usize>, len: usize, asked: (&Request, &Level)) -> bool {
+        if matches!(got, Ok(n) if n == len) { return true }
+        could_not_read(&self.path, got, len, asked);
         false
     }
 }
@@ -2032,7 +2024,47 @@ pub trait Through {
     fn next(&mut self) -> Next<'_>;
 }
 
+pub(crate) fn read_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usize, from: u64) -> std::io::Result<usize> {
+    let spare = buf.spare_capacity_mut()[..len].as_mut_ptr().cast();
+    let got = usize::try_from(unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(file), spare, len, from as libc::off_t) });
+    let got = got.map_err(|_| std::io::Error::last_os_error());
+    if let Ok(n) = got { unsafe { buf.set_len(buf.len() + n) } }
+    got
+}
+
+async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut pace: Pace, (r, level): (&Request, &Level)) -> (bool, (usize, usize), Vec<(String, String)>) {
+    let FileBody { file, path, start, len, .. } = *file;
+    let (plain, mut following) = crate::stream::Plain::new(file, start, len);
+    let written = async {
+        if !send_watched(stream, &[head], &mut pace, send_timeout(level)).await { return false }
+        stream.give(plain);
+        match following.end().await {
+            Some(Ok(())) => true,
+            Some(Err((got, asked))) => {
+                could_not_read(&path, got, asked, (r, level));
+                if following.sent() == 0 { pace.sent = 0; }
+                false
+            }
+            None => false,
+        }
+    };
+    let written = tokio::select! { biased; written = written => written, () = halted() => false };
+    let passed = following.sent();
+    (written, (pace.sent + passed, passed), Vec::new())
+}
+
+fn could_not_read(path: &std::path::Path, got: std::io::Result<usize>, len: usize, (r, level): (&Request, &Level)) {
+    let path = path_text(path);
+    match got {
+        Ok(n) => log_at(level, r, "alert", &format!("pread() read only {n} of {len} from \"{path}\" while sending response to client"), ""),
+        Err(e) => log_at(level, r, "crit", &format!("pread() \"{path}\" failed {} while sending response to client", os_error(&e)), ""),
+    }
+}
+
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), (mut through, ending): (Option<&mut dyn Through>, E)) -> (bool, (usize, usize), Vec<(String, String)>) {
+    if stream.takes_plain() && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && file.len > 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 {
+        return send_plain(stream, file, head, pace, asked).await
+    }
     let direct = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0 && sends_files(stream);
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
