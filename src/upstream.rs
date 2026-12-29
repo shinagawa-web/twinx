@@ -93,8 +93,11 @@ pub struct Conn {
     pub seat: Option<crate::http::Seat>,
     pub timer: crate::stream::Timer,
     pub nodelay: bool,
-    pub ahead: Option<Box<(Vec<u8>, usize, Instant, Instant)>>,
+    pub ahead: Option<Box<Sent>>,
 }
+
+#[derive(Debug)]
+pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub start: Instant, pub at: Instant, pub failed: Option<std::io::Error> }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
@@ -521,8 +524,16 @@ impl Upstream {
     }
 
     fn lone(&self) -> bool {
+        self.peers.len() == 1 && self.in_turn()
+    }
+
+    fn in_turn(&self) -> bool {
         let sticky = !self.sticky_route.is_empty() || self.sticky_cookie.is_some() || self.sticky_learn.is_some();
-        self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin)
+        !sticky && matches!(self.balance, Balance::RoundRobin)
+    }
+
+    pub fn plain_turns(&self) -> bool {
+        self.in_turn() && self.resolving.is_empty() && self.peers.iter().all(|p| p.max_conns == 0 && matches!(p.addr, Addr::Inet(_)))
     }
 
     pub fn uncounted(&self) -> bool {

@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use super::*;
 
 const MOST_HEADERS: usize = 32;
+const MOST_PEERS: usize = 16;
 
 const NAMES: &[&str] = &[
     "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
@@ -25,7 +26,7 @@ pub enum Short { Text(Text), Files(Files), Proxy(Direct) }
 pub struct Direct { up: Arc<Upstream>, host: Vec<u8>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
-pub struct Ahead { pub up: Arc<Upstream>, pub tag: usize, pub conn: Conn, pub held: crate::upstream::Held }
+pub struct Ahead { pub up: Arc<Upstream>, pub tag: usize, pub at: usize, pub conn: Option<Conn>, pub held: crate::upstream::Held }
 
 #[derive(Debug)]
 pub struct Text {
@@ -165,7 +166,7 @@ impl Direct {
             && level.proxy_set_header.iter().all(|h| h.0.eq_ignore_ascii_case("connection") && h.1.fixed() == Some("")) && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && level.proxy_hide_header.is_empty() && level.proxy_pass_header.is_empty() && level.proxy_cache.is_none() && level.proxy_store.is_none()
             && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
-        let to = !p.ssl && !p.unix && !p.grpc && p.uri.is_none() && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
+        let to = !p.ssl && !p.unix && !p.grpc && p.uri.is_none() && p.url.is_none() && up.keepalive.is_some() && up.plain_turns() && (1..=MOST_PEERS).contains(&up.peers.len());
         if !ours || !to { return None }
         let host = format!("Host: {}\r\n", ProxyHost::new(p.host.clone(), false, false).host);
         Some(Direct { up: up.clone(), host: crate::vars::bytes(&host), server: (if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" }).as_bytes(), after: kept_alive(level).into() })
@@ -224,27 +225,33 @@ impl Direct {
 
     pub(super) async fn pass(&self, level: &Level, buf: &[u8], stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
         let up = &self.up;
-        if !matches!(stream, Stream::Tcp(_)) || !up.uncounted() { return None }
+        if !matches!(stream, Stream::Tcp(_)) { return None }
         let mut text = crate::stream::buffer();
         self.asking(buf, &mut text)?;
-        let (addr, tag) = (&up.peers[0].addr, level as *const Level as usize);
-        let mut conn = up.take_for(addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_)))?;
-        let held = up.held(0);
+        let i = up.pick(&mut [false; MOST_PEERS][..up.peers.len()])?;
+        let (held, addr, tag) = (up.held(i), &up.peers[i].addr, level as *const Level as usize);
+        let ahead = |conn, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, conn, held })), Size { head: 0, body: 0 }));
+        let Some(mut conn) = up.take_for(addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_))) else {
+            recycle(text);
+            return if up.uncounted() { None } else { ahead(None, held) }
+        };
         begin();
         let start = crate::clock::tick_instant();
-        let went = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
+        let mut failed = None;
+        let went = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) { Poll::Ready(Ok(n)) => n, Poll::Ready(Err(e)) => { failed = Some(e); 0 } Poll::Pending => 0 })).await;
         let (whole, at, mut answer) = (went == text.len(), Instant::now(), Vec::new());
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         if whole {
             let read = crate::stream::reset_until(timer, || wait.and_then(|t| at.checked_add(t)), crate::stream::lend(&mut conn.stream, &mut answer, level.proxy_buffer_size.min(4096)));
-            tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, _ = read => {} }
+            tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, read = read => failed = read.and_then(Result::err) }
         }
         text.clear();
         let Some(end) = self.answered(&answer, &mut text).filter(|_| stays()) else {
             recycle(text);
-            conn.ahead = Some(Box::new((answer, went, start, at)));
-            return Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, held })), Size { head: 0, body: 0 }))
+            conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
+            return ahead(Some(conn), held)
         };
+        up.done(i, false);
         up.put(conn, addr.clone(), tag);
         drop(held);
         let parts = [&text[..], &answer[end..]];
