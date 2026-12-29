@@ -523,6 +523,7 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
     if !contexts.contains(&ctx) || (nginx_has(&d.name) && nginx_command(&d.name, ctx).is_none()) { return refuse(Refusal::NotAllowed); }
     if d.block.is_some() != block { return refuse(if block { Refusal::NoOpening } else { Refusal::NotTerminated }); }
     if n < min || n > max || !nginx_takes(&d.name, Some(ctx), n) { return refuse(Refusal::Arguments); }
+    if d.name.ends_with("ssl_certificate_key") && crate::tls::on_token(&d.args[0]) { return Err(format!("\"{}\" value \"{}\" is not supported by twinx: it needs a key in a PKCS#11 token in {at}", d.name, d.args[0])); }
     Ok(())
 }
 

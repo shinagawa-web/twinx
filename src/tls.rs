@@ -171,14 +171,15 @@ pub fn ticket_keys(files: &[PathBuf]) -> Result<(), String> {
 }
 
 fn private_key(key: &Path, passwords: Option<&Passwords>, kept: bool) -> Result<(Key, bool), String> {
+    if let Some(spec) = key.to_str().filter(|k| twinx_engine::tls::on_token(k)) {
+        return Err(format!("cannot load certificate key \"{spec}\": a key in a PKCS#11 token is not supported by twinx"));
+    }
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
-        return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, &e));
+        return Err(engine_error(spec, crate::pkcs11::engine_refusal(spec)));
     }
     let passwords = passwords.map(|p| p.0.as_slice());
     if let Some(spec) = key.to_str().filter(|k| k.strip_prefix("store:").and_then(crate::pkcs11::store_scheme).is_some()) {
-        let password = passwords.map(|p| p.first().map(|p| String::from_utf8_lossy(p)).unwrap_or_default());
-        let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password.as_deref())?;
-        return Ok((Key::Signing(Arc::new(signing)), asked));
+        return Err(format!("cannot load certificate key \"{spec}\": {}", crate::pkcs11::store_open_failed(&spec["store:".len()..])));
     }
     let given = passwords.is_some();
     let passwords = passwords.unwrap_or_default();
@@ -3935,6 +3936,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let file = format!("/usr/lib/{}-linux-gnu/engines-3/foo.so", std::env::consts::ARCH);
         let by_id = format!("cannot load certificate key \"engine:foo:01\": ENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename({file}): {file}: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=foo)");
         if std::env::var("OPENSSL_ENGINES").is_err() { assert_eq!(err("engine:foo:01"), Some(by_id)) }
-        assert_eq!(err("engine:pkcs11:slot_x").as_deref(), Some("cannot load certificate key \"engine:pkcs11:slot_x\": ENGINE_load_private_key() failed (SSL: error:40000064:pkcs11 engine::invalid id error:13000080:engine routines::failed loading private key)"));
+        let on_token = |k: &str| Some(format!("cannot load certificate key \"{k}\": a key in a PKCS#11 token is not supported by twinx"));
+        for key in ["engine:pkcs11:slot_x", "engine:pkcs11:pkcs11:token=t;object=k", "store:pkcs11:token=t;object=k", "store:PKCS11:object=k"] { assert_eq!(err(key), on_token(key)) }
+        assert!(err("store:nosuch:x").unwrap().starts_with("cannot load certificate key \"store:nosuch:x\": OSSL_STORE_open() failed (SSL: "));
     }
 }

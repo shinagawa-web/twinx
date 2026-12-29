@@ -7,7 +7,7 @@ use ring::rand::SecureRandom;
 use rustls::pki_types::{PrivateKeyDer, SubjectPublicKeyInfoDer};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
-use crate::pkcs11::{choose_scheme, digest_info, hash_of, spki, KeyKind, PublicParts};
+use crate::pkcs11::{choose_scheme, digest_info, hash_of, spki};
 
 const PRECISION: u32 = 2048;
 const RSA_ENCRYPTION: pkcs8::ObjectIdentifier = pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -55,8 +55,7 @@ impl RsaKey {
         if numbers.power(numbers.power(two.clone(), &numbers.private), &number(exponent)?) != two {
             return None;
         }
-        let public = PublicParts::Rsa { modulus: modulus.as_bytes().to_vec(), exponent: exponent.as_bytes().to_vec() };
-        Some(RsaKey { numbers: Arc::new(numbers), spki: spki(&public).ok()? })
+        Some(RsaKey { numbers: Arc::new(numbers), spki: spki(modulus.as_bytes(), exponent.as_bytes()) })
     }
 }
 
@@ -68,7 +67,7 @@ impl std::fmt::Debug for RsaKey {
 
 impl rustls::sign::SigningKey for RsaKey {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
-        let scheme = choose_scheme(KeyKind::Rsa, offered)?;
+        let scheme = choose_scheme(offered)?;
         Some(Box::new(RsaSigner { numbers: self.numbers.clone(), scheme }))
     }
 
@@ -121,7 +120,7 @@ fn pss_padded(alg: &'static ring::digest::Algorithm, digest: &[u8], salt: &[u8],
 impl rustls::sign::Signer for RsaSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let failed = |what: &str| rustls::Error::General(what.to_string());
-        let (alg, _, _, oid) = hash_of(self.scheme).ok_or_else(|| failed("unsupported signature scheme"))?;
+        let (alg, oid) = hash_of(self.scheme).ok_or_else(|| failed("unsupported signature scheme"))?;
         let digest = ring::digest::digest(alg, message);
         let len = self.numbers.bits.div_ceil(8);
         let padded = match self.scheme {

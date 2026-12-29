@@ -52,6 +52,11 @@ pub fn certificate_path(prefix: &Path, certificate: &str) -> PathBuf {
     if data(&path).is_some() { path } else { prefix.join(path) }
 }
 
+pub fn on_token(key: &str) -> bool {
+    let store = key.strip_prefix("store:").filter(|_| crate::nginx_version::since("1.29"));
+    key.starts_with("engine:pkcs11:") || store.and_then(|uri| uri.get(..7)).is_some_and(|s| s.eq_ignore_ascii_case("pkcs11:"))
+}
+
 pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
     if key.starts_with("engine:") || key.starts_with("store:") && crate::nginx_version::since("1.29") { PathBuf::from(key) } else { certificate_path(prefix, key) }
 }
