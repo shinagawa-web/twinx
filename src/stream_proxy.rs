@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
@@ -1696,30 +1696,34 @@ enum Reading {
 
 struct Way {
     buffer: Vec<u8>,
+    size: usize,
     pos: usize,
-    last: usize,
     flush: bool,
     end: Reading,
     pace: Pace,
 }
 
 impl Way {
-    fn new(rate: u64, buffer: usize) -> Way {
-        Way { buffer: vec![0; buffer], pos: 0, last: 0, flush: false, end: Reading::Open, pace: Pace::new(rate) }
+    fn new(rate: u64, size: usize) -> Way {
+        Way { buffer: Vec::new(), size, pos: 0, flush: false, end: Reading::Open, pace: Pace::new(rate) }
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>, from: &mut (impl AsyncRead + Unpin)) -> Option<usize> {
-        if !matches!(self.end, Reading::Open) || self.last == self.buffer.len() { return None }
-        let allowed = self.pace.left()?;
-        let to = self.buffer.len().min(self.last.saturating_add(allowed));
-        let mut room = ReadBuf::new(&mut self.buffer[self.last..to]);
-        let got = match Pin::new(from).poll_read(cx, &mut room) {
-            Poll::Pending => return None,
-            Poll::Ready(got) => got.map(|()| room.filled().len()),
-        };
+        let read = self.poll_fill(cx, from);
+        if self.buffer.is_empty() { crate::stream::recycle(std::mem::take(&mut self.buffer)); }
+        read
+    }
+
+    fn poll_fill(&mut self, cx: &mut Context<'_>, from: &mut (impl AsyncRead + Unpin)) -> Option<usize> {
+        if !matches!(self.end, Reading::Open) || self.buffer.len() == self.size { return None }
+        let room = self.pace.left()?.min(self.size - self.buffer.len());
+        if self.buffer.capacity() == 0 {
+            self.buffer = crate::stream::buffer();
+            self.buffer.reserve_exact(self.size);
+        }
+        let Poll::Ready(got) = std::pin::pin!(crate::stream::lend(from, &mut self.buffer, room)).poll(cx) else { return None };
         let n = got.as_ref().map_or(0, |n| *n);
         if n > 0 {
-            self.last += n;
             self.pace.read(n);
         } else {
             self.end = if got.is_ok() { Reading::Eof } else { Reading::Failed };
@@ -1730,8 +1734,8 @@ impl Way {
 
     fn poll_write(&mut self, cx: &mut Context<'_>, to: &mut (impl AsyncWrite + Unpin), sent: &Cell<u64>) -> std::io::Result<bool> {
         let mut moved = false;
-        while self.pos < self.last {
-            match Pin::new(&mut *to).poll_write(cx, &self.buffer[self.pos..self.last]) {
+        while self.pos < self.buffer.len() {
+            match Pin::new(&mut *to).poll_write(cx, &self.buffer[self.pos..]) {
                 Poll::Pending => return Ok(moved),
                 Poll::Ready(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(n)) => {
@@ -1748,7 +1752,8 @@ impl Way {
             Poll::Ready(Err(e)) if matches!(self.end, Reading::Open) => return Err(e),
             Poll::Ready(_) => {}
         }
-        (self.pos, self.last, self.flush) = (0, 0, false);
+        self.buffer.clear();
+        (self.pos, self.flush) = (0, false);
         Ok(true)
     }
 
@@ -2764,6 +2769,29 @@ mod tests {
             assert_eq!(String::from_utf8(got).unwrap(), head);
             assert_eq!(crate::proxy_protocol::header(crate::unix::PEER, local), b"PROXY UNKNOWN\r\n");
             std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_way_holds_a_buffer_only_while_it_has_bytes_to_read_or_write() {
+        crate::stream::block_on(async {
+            let ((mut from, mut from_end), (mut to, mut to_end)) = (tokio::io::duplex(64), tokio::io::duplex(4));
+            let (mut way, sent) = (Way::new(0, 8), Cell::new(0));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert_eq!((way.poll_read(&mut cx, &mut from), way.buffer.capacity()), (None, 0));
+            from_end.write_all(b"abcdefghij").await.unwrap();
+            assert_eq!(way.poll_read(&mut cx, &mut from), Some(8));
+            assert!(way.poll_write(&mut cx, &mut to, &sent).unwrap());
+            assert_eq!((way.poll_read(&mut cx, &mut from), &way.buffer[way.pos..], sent.get()), (None, &b"efgh"[..], 4));
+            let mut got = [0; 4];
+            to_end.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"abcd");
+            assert!(way.poll_write(&mut cx, &mut to, &sent).unwrap());
+            to_end.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"efgh");
+            assert_eq!(way.poll_read(&mut cx, &mut from), Some(2));
+            assert!(way.poll_write(&mut cx, &mut to, &sent).unwrap());
+            assert_eq!((way.poll_read(&mut cx, &mut from), way.buffer.capacity(), sent.get()), (None, 0, 10));
         });
     }
 
