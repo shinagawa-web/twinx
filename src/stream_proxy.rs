@@ -1783,11 +1783,12 @@ fn after(from: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant 
 pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
     let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
+    let paced = upload != 0 || download != 0;
     let mut deadline = after(tokio::time::Instant::now(), timeout);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
     loop {
         let ended = std::future::poll_fn(|cx| {
-            let polled = tokio::time::Instant::now();
+            let polled = paced.then(tokio::time::Instant::now);
             let mut moved = false;
             if let Some(n) = upward.poll_read(cx, client) {
                 add(&traffic.received, n);
@@ -1817,22 +1818,20 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                 None => {}
             }
             if moved {
-                deadline = after(tokio::time::Instant::now(), timeout);
+                deadline = after(polled.unwrap_or_else(tokio::time::Instant::now), timeout);
                 return Poll::Ready(None);
             }
             let pauses = [upward.pace.ready, downward.pace.ready];
             deadline = pauses.into_iter().flatten().fold(deadline, |a, b| a.max(after(b, timeout)));
-            let pause = pauses.into_iter().flatten().filter(|at| *at > polled).min();
+            let pause = pauses.into_iter().flatten().filter(|at| polled.is_some_and(|now| *at > now)).min();
             let next = pause.unwrap_or(deadline);
-            if timer.deadline() != next { timer.as_mut().reset(next) }
-            match timer.as_mut().poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(()) if pause.is_none() => Poll::Ready(Some(Piped::TimedOut)),
-                Poll::Ready(()) => {
-                    timer.as_mut().reset(deadline);
-                    Poll::Ready(None)
-                }
+            if timer.deadline() > next { timer.as_mut().reset(next) }
+            loop {
+                if timer.as_mut().poll(cx).is_pending() { return Poll::Pending }
+                if timer.deadline() >= next { break }
+                timer.as_mut().reset(next);
             }
+            Poll::Ready(pause.is_none().then_some(Piped::TimedOut))
         }).await;
         if let Some(ended) = ended { return ended }
     }
