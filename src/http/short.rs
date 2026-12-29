@@ -26,7 +26,7 @@ pub enum Short { Text(Text), Files(Files), Proxy(Direct) }
 pub struct Direct { up: Arc<Upstream>, host: Vec<u8>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
-pub struct Ahead { pub up: Arc<Upstream>, pub tag: usize, pub at: usize, pub conn: Option<Conn>, pub held: crate::upstream::Held }
+pub struct Ahead { pub up: Arc<Upstream>, pub tag: usize, pub at: usize, pub conn: Option<Conn>, pub held: Option<crate::upstream::Held> }
 
 #[derive(Debug)]
 pub struct Text {
@@ -240,7 +240,7 @@ impl Direct {
         self.asking(buf, &mut text)?;
         let i = up.pick(&mut [false; MOST_PEERS][..up.peers.len()])?;
         let (held, addr, tag) = (up.held(i), &up.peers[i].addr, level as *const Level as usize);
-        let ahead = |conn, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, conn, held })), Size { head: 0, body: 0 }));
+        let ahead = |conn, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, conn, held: Some(held) })), Size { head: 0, body: 0 }));
         let Some(mut conn) = up.take_for(addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_))) else {
             recycle(text);
             return if up.uncounted() { None } else { ahead(None, held) }
