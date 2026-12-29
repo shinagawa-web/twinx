@@ -144,9 +144,20 @@ impl Idle {
     }
 }
 
+#[derive(Debug)]
+struct Waiter {
+    id: u64,
+    addr: Addr,
+    tag: usize,
+    waker: Waker,
+    conn: Option<Conn>,
+}
+
 #[derive(Debug, Default)]
 struct Cache {
     idle: VecDeque<Idle>,
+    waiters: VecDeque<Waiter>,
+    last_waiter: u64,
     waker: Option<Waker>,
     crowded: Option<Instant>,
 }
@@ -740,16 +751,22 @@ impl Upstream {
         if let Some(conn) = self.take_for(addr, tag, h2) { return Some(conn) }
         if h2 || *waited || !self.crowded() { return None }
         *waited = true;
-        let waiting = Waiting::new(&self.out);
-        tokio::task::yield_now().await;
-        drop(waiting);
-        self.take_for(addr, tag, h2)
+        let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+        let waiting = Waiting::new(self, addr.clone(), tag, waker);
+        let mut turn = std::pin::pin!(tokio::task::yield_now());
+        let mut conn = std::future::poll_fn(|cx| match waiting.handed() {
+            Some(conn) => Poll::Ready(Some(conn)),
+            None => turn.as_mut().poll(cx).map(|()| None),
+        }).await?;
+        if !conn.quiet() { return None }
+        conn.requests = conn.requests.saturating_add(1);
+        Some(conn)
     }
 
     fn crowded(&self) -> bool {
         let Some(keepalive) = &self.keepalive else { return false };
         let others = (self.out.load(Ordering::Relaxed) as u64).saturating_sub(1);
-        others > keepalive.max.saturating_mul(2)
+        others >= keepalive.max
             && self.cache.lock().unwrap().crowded.is_some_and(|at| crate::clock::since(at) < CROWDED)
     }
 
@@ -759,6 +776,13 @@ impl Upstream {
         if u64::from(conn.requests) >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
         if CLOSING.get() || !conn.stream.drained() { return }
         let mut cache = self.cache.lock().unwrap();
+        let fits = |w: &&mut Waiter| w.conn.is_none() && w.addr == addr && (!keepalive.local || w.tag == tag);
+        if let Some(waiter) = cache.waiters.iter_mut().filter(|_| conn.h2.is_none()).find(fits) {
+            let waker = waiter.waker.clone();
+            waiter.conn = Some(conn);
+            drop(cache);
+            return waker.wake();
+        }
         if cache.waker.as_ref().is_some_and(|w| !conn.register(w)) { return }
         if cache.idle.len() as u64 >= keepalive.max {
             cache.idle.pop_back();
@@ -775,18 +799,35 @@ impl Upstream {
 
 const CROWDED: Duration = Duration::from_secs(1);
 
-struct Waiting<'a>(&'a AtomicUsize);
+struct Waiting<'a>(&'a Upstream, u64);
 
 impl Waiting<'_> {
-    fn new(out: &AtomicUsize) -> Waiting<'_> {
-        out.fetch_sub(1, Ordering::Relaxed);
-        Waiting(out)
+    fn new(up: &Upstream, addr: Addr, tag: usize, waker: Waker) -> Waiting<'_> {
+        up.out.fetch_sub(1, Ordering::Relaxed);
+        let mut cache = up.cache.lock().unwrap();
+        cache.last_waiter += 1;
+        let id = cache.last_waiter;
+        cache.waiters.push_back(Waiter { id, addr, tag, waker, conn: None });
+        Waiting(up, id)
+    }
+
+    fn handed(&self) -> Option<Conn> {
+        let mut cache = self.0.cache.lock().unwrap();
+        let at = cache.waiters.iter().position(|w| w.id == self.1 && w.conn.is_some())?;
+        cache.waiters.remove(at)?.conn
+    }
+
+    fn leave(&self) -> Option<Waiter> {
+        let mut cache = self.0.cache.lock().unwrap();
+        let at = cache.waiters.iter().position(|w| w.id == self.1)?;
+        cache.waiters.remove(at)
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.out.fetch_add(1, Ordering::Relaxed);
+        if let Some(Waiter { addr, tag, conn: Some(conn), .. }) = self.leave() { self.0.put(conn, addr, tag) }
     }
 }
 
@@ -1385,25 +1426,149 @@ mod tests {
         std::pin::pin!(u.take_in_turn(&addr.into(), 0, false, waited)).poll(&mut Context::from_waker(Waker::noop())).is_pending()
     }
 
+    async fn overflowed(l: &TcpListener, addr: SocketAddr, local: bool) -> Arc<Upstream> {
+        let u = keeping(Keepalive { max: 1, local, ..Keepalive::default() });
+        let ((one, _a, _), (two, _b, _)) = (open(l).await, open(l).await);
+        u.put(one, addr.into(), 0);
+        u.put(two, addr.into(), 0);
+        assert!(u.take(&addr, 0).is_some());
+        u
+    }
+
+    fn waiters(u: &Upstream) -> usize {
+        u.cache.lock().unwrap().waiters.len()
+    }
+
     #[test]
-    fn a_request_waits_a_turn_after_a_full_pool_closed_one_with_more_than_twice_its_size_out() {
+    fn a_request_waits_a_turn_after_a_full_pool_closed_one_with_its_size_out() {
         block_on(async {
             let (l, addr) = server();
-            let u = keeping(Keepalive { max: 1, ..Keepalive::default() });
-            let ((one, _a, _), (two, _b, _), (three, _c, three_port)) = (open(&l).await, open(&l).await, open(&l).await);
-            u.put(one, addr.into(), 0);
-            u.put(two, addr.into(), 0);
-            assert!(u.take(&addr, 0).is_some());
-            let (_held, one_more) = ([u.held(0), u.held(0), u.held(0)], u.held(0));
-            let (other, mut three, mut waited) = (u.clone(), Some(three), false);
-            crate::clock::spawn_local(async move { other.put(three.take().unwrap(), addr.into(), 0) });
-            assert_eq!(port(&u.take_in_turn(&addr.into(), 0, false, &mut waited).await), Some(three_port));
+            let u = overflowed(&l, addr, false).await;
+            let (_held, one_more, mut waited) = (u.held(0), u.held(0), false);
+            assert!(u.take_in_turn(&addr.into(), 0, false, &mut waited).await.is_none());
             assert!(waited && !waits(&u, addr, &mut waited));
             assert!(waits(&u, addr, &mut false));
-            assert_eq!(u.out.load(Ordering::Relaxed), 4);
+            assert_eq!((u.out.load(Ordering::Relaxed), waiters(&u)), (2, 0));
             drop(one_more);
             assert!(!waits(&u, addr, &mut false));
         });
+    }
+
+    #[test]
+    fn a_waiter_gets_the_connection_given_back_later_in_the_same_turn() {
+        block_on(async {
+            let (l, addr) = server();
+            let u = overflowed(&l, addr, false).await;
+            let (three, _c, three_port) = open(&l).await;
+            let (turned, seen) = (std::rc::Rc::new(Cell::new(false)), std::rc::Rc::new(Cell::new(false)));
+            let (up, after) = (u.clone(), turned.clone());
+            let waiter = crate::clock::spawn_local(async move {
+                let _held = [up.held(0), up.held(0)];
+                let conn = up.take_in_turn(&addr.into(), 0, false, &mut false).await;
+                (port(&conn), conn.map(|c| c.requests), after.get())
+            });
+            crate::clock::spawn_local(async move {
+                tokio::task::yield_now().await;
+                turned.set(true);
+            });
+            let (up, found) = (u.clone(), seen.clone());
+            crate::clock::spawn_local(async move {
+                found.set(waiters(&up) == 1);
+                up.put(three, addr.into(), 0);
+            });
+            assert_eq!(waiter.await.unwrap(), (Some(three_port), Some(2), false));
+            assert!(seen.get());
+            assert_eq!((idle(&u), waiters(&u), u.out.load(Ordering::Relaxed)), (0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn the_first_waiter_that_a_connection_fits_gets_it() {
+        block_on(async {
+            for local in [true, false] {
+                let ((l, addr), (l2, addr2)) = (server(), server());
+                let u = overflowed(&l, addr, local).await;
+                let _held = [u.held(0), u.held(0), u.held(0), u.held(0)];
+                let ((mut a, _a, _), (b, _b, _), (c, _c, c_port), (d, _d, d_port)) = (open(&l).await, open(&l2).await, open(&l).await, open(&l).await);
+                let (here, mut cx) = (Addr::from(addr), Context::from_waker(Waker::noop()));
+                let (mut w1, mut w2) = (false, false);
+                let mut first = Box::pin(u.take_in_turn(&here, 1, false, &mut w1));
+                let mut second = Box::pin(u.take_in_turn(&here, 2, false, &mut w2));
+                assert!(first.as_mut().poll(&mut cx).is_pending() && second.as_mut().poll(&mut cx).is_pending());
+                a.h2 = Some(Box::new(crate::h2::Session::default()));
+                u.put(a, addr.into(), 1);
+                assert_eq!(idle(&u), 1);
+                u.put(b, addr2.into(), 1);
+                assert_eq!(idle(&u), 1);
+                u.put(c, addr.into(), 2);
+                u.put(d, addr.into(), 1);
+                let ports = if local { (Some(d_port), Some(c_port)) } else { (Some(c_port), Some(d_port)) };
+                assert_eq!((port(&first.await), port(&second.await)), ports);
+                assert_eq!(waiters(&u), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn a_waiter_dropped_leaves_and_gives_its_connection_back() {
+        block_on(async {
+            let (l, addr) = server();
+            let u = overflowed(&l, addr, false).await;
+            let _held = [u.held(0), u.held(0), u.held(0)];
+            let (three, _c, three_port) = open(&l).await;
+            let (here, mut cx) = (Addr::from(addr), Context::from_waker(Waker::noop()));
+            let (mut w1, mut w2) = (false, false);
+            let mut first = Box::pin(u.take_in_turn(&here, 0, false, &mut w1));
+            let mut second = Box::pin(u.take_in_turn(&here, 0, false, &mut w2));
+            assert!(first.as_mut().poll(&mut cx).is_pending() && second.as_mut().poll(&mut cx).is_pending());
+            u.put(three, addr.into(), 0);
+            assert_eq!((idle(&u), waiters(&u)), (0, 2));
+            drop(first);
+            assert_eq!((idle(&u), waiters(&u)), (0, 1));
+            drop(second);
+            assert_eq!((idle(&u), waiters(&u), u.out.load(Ordering::Relaxed)), (1, 0, 3));
+            let conn = u.take(&addr, 0);
+            assert_eq!((port(&conn), conn.map(|c| c.requests)), (Some(three_port), Some(2)));
+        });
+    }
+
+    #[test]
+    fn a_waiter_does_not_get_a_connection_the_server_closed() {
+        block_on(async {
+            let (l, addr) = server();
+            let u = overflowed(&l, addr, false).await;
+            let _held = [u.held(0), u.held(0)];
+            let (three, other, _) = open(&l).await;
+            let (here, mut waited) = (Addr::from(addr), false);
+            let mut waiting = Box::pin(u.take_in_turn(&here, 0, false, &mut waited));
+            assert!(waiting.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            u.put(three, addr.into(), 0);
+            drop(other);
+            assert!(waiting.await.is_none());
+            assert_eq!((idle(&u), waiters(&u)), (0, 0));
+        });
+    }
+
+    #[test]
+    fn a_waiter_ends_when_the_worker_shuts_down() {
+        std::thread::spawn(|| block_on(async {
+            let (l, addr) = server();
+            let u = overflowed(&l, addr, false).await;
+            let (three, other, _) = open(&l).await;
+            let up = u.clone();
+            let waiter = crate::clock::spawn_local(async move {
+                let _held = [up.held(0), up.held(0)];
+                up.take_in_turn(&addr.into(), 0, false, &mut false).await.is_none()
+            });
+            let up = u.clone();
+            crate::clock::spawn_local(async move {
+                assert_eq!(waiters(&up), 1);
+                close_idle();
+                up.put(three, addr.into(), 0);
+            }).await.unwrap();
+            assert!(waiter.await.unwrap() && closed(&other));
+            assert_eq!(waiters(&u), 0);
+        })).join().unwrap();
     }
 
     #[test]
