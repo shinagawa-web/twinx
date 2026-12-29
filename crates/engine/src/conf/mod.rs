@@ -1443,7 +1443,7 @@ pub fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 
 const NONZERO_SIZES: &[&str] = &[
     "client_body_buffer_size", "client_header_buffer_size", "fastcgi_buffer_size", "grpc_buffer_size", "http3_stream_buffer_size",
-    , "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
+    "preread_buffer_size", "proxy_buffer", "proxy_buffer_size",
     "scgi_buffer_size", "ssl_buffer_size", "subrequest_output_buffer_size", "tunnel_buffer_size", "uwsgi_buffer_size",
 ];
 

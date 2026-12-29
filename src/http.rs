@@ -3208,7 +3208,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Str
             return (Box::new(resp), found);
         }
         None if in_slices(level) => Box::pin(sliced(level, r, prefix, false)).await,
-        None => handled(level, r, prefix, client, || unwrap_or_else(|| file(level, r, prefix))).await,
+        None => handled(level, r, prefix, client, || file(level, r, prefix)).await,
     };
     (Box::new(resp), None)
 }
