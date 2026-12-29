@@ -531,7 +531,8 @@ impl Session<'_> {
         let mut line = format!("{} [{}] {}#0: *{} {text}", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
         if context {
             line += &format!(", {}client: {}, server: {}", if self.udp { "udp " } else { "" }, crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
-            if let Some(name) = &*self.upstream_name.borrow() {
+            let addr = self.upstream.borrow().addr;
+            if let Some(name) = addr.map(|a| crate::unix::show(&a)).or_else(|| self.upstream_name.borrow().clone()) {
                 let t = &self.traffic;
                 line += &format!(", upstream: \"{name}\", bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
             }
@@ -1346,7 +1347,6 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
             up.addr = Some(addr);
         }
-        *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
         let started = Instant::now();
         begun = started;
         let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
