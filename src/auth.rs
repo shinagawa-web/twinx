@@ -1,6 +1,11 @@
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
 use base64ct::{Base64ShaCrypt, Encoding};
 use md5::{Digest, Md5};
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use ring::hmac;
 
 use crate::tls::base64;
 use crate::vars::decode_base64;
@@ -11,6 +16,71 @@ pub fn password<'a>(file: &'a [u8], user: &[u8]) -> Option<&'a [u8]> {
     let mut lines = file.split(|&c| c == b'\n').filter(|l| !l.starts_with(b"#") && !l.starts_with(b"\r"));
     let rest = lines.find_map(|l| l.strip_prefix(user)?.strip_prefix(b":"))?;
     rest.split(|c| b"\r:".contains(c)).next()
+}
+
+const KEPT_FOR: Duration = Duration::from_secs(5);
+const MOST_KEPT: usize = 1024;
+
+thread_local! { static CHECKED: RefCell<Option<Checked>> = const { RefCell::new(None) } }
+
+struct Checked {
+    key: hmac::Key,
+    known: HashSet<[u8; 32]>,
+    order: VecDeque<(Instant, [u8; 32])>,
+}
+
+pub fn start_worker() {
+    CHECKED.set(Checked::new());
+}
+
+pub fn check(user: &[u8], key: &[u8], stored: &[u8]) -> bool {
+    CHECKED.with_borrow_mut(|checked| match checked {
+        Some(checked) => checked.check(user, key, stored, Instant::now()),
+        None => verify(key, stored),
+    })
+}
+
+impl Checked {
+    fn new() -> Option<Checked> {
+        let key = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new()).ok()?;
+        Some(Checked { key, known: HashSet::new(), order: VecDeque::new() })
+    }
+
+    fn check(&mut self, user: &[u8], key: &[u8], stored: &[u8], now: Instant) -> bool {
+        while self.order.front().is_some_and(|(at, _)| now.duration_since(*at) >= KEPT_FOR) {
+            self.drop_oldest();
+        }
+        let name = self.name(user, key, stored);
+        if self.known.contains(&name) {
+            return true;
+        }
+        if !verify(key, stored) {
+            return false;
+        }
+        if self.order.len() >= MOST_KEPT {
+            self.drop_oldest();
+        }
+        self.known.insert(name);
+        self.order.push_back((now, name));
+        true
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some((_, name)) = self.order.pop_front() {
+            self.known.remove(&name);
+        }
+    }
+
+    fn name(&self, user: &[u8], key: &[u8], stored: &[u8]) -> [u8; 32] {
+        let mut ctx = hmac::Context::with_key(&self.key);
+        for part in [user, key, stored] {
+            ctx.update(&(part.len() as u64).to_le_bytes());
+            ctx.update(part);
+        }
+        let mut name = [0; 32];
+        name.copy_from_slice(ctx.sign().as_ref());
+        name
+    }
 }
 
 pub fn verify(key: &[u8], stored: &[u8]) -> bool {
@@ -152,6 +222,32 @@ mod tests {
         assert_eq!(password(file, b"c"), Some(&b"three"[..]));
         assert_eq!(password(file, b"d"), None);
         assert_eq!(password(b"#a:x", b"#a"), None);
+    }
+
+    #[test]
+    fn remembers_only_a_right_password_for_five_seconds() {
+        let stored = b"$apr1$salt$Xxd1irWT9ycqoYxGFn4cb.";
+        let (mut checked, start) = (Checked::new().unwrap(), Instant::now());
+        assert!(!checked.check(b"a", b"123", stored, start));
+        assert!(checked.order.is_empty());
+        assert!(checked.check(b"a", b"password", stored, start));
+        assert!(checked.check(b"a", b"password", stored, start + Duration::from_secs(4)));
+        assert!(!checked.check(b"a", b"123", stored, start));
+        assert!(!checked.check(b"a", b"password", b"{PLAIN}other", start));
+        assert_eq!((checked.order.len(), checked.known.len()), (1, 1));
+        assert!(!checked.check(b"a", b"123", stored, start + KEPT_FOR));
+        assert_eq!((checked.order.len(), checked.known.len()), (0, 0));
+    }
+
+    #[test]
+    fn drops_the_oldest_check() {
+        let (mut checked, now) = (Checked::new().unwrap(), Instant::now());
+        for i in 0..=MOST_KEPT {
+            assert!(checked.check(i.to_string().as_bytes(), b"x", b"{PLAIN}x", now));
+        }
+        assert_eq!((checked.order.len(), checked.known.len()), (MOST_KEPT, MOST_KEPT));
+        assert!(!checked.known.contains(&checked.name(b"0", b"x", b"{PLAIN}x")));
+        assert!(checked.known.contains(&checked.name(b"1", b"x", b"{PLAIN}x")));
     }
 
     #[test]
