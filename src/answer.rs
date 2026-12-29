@@ -1,10 +1,10 @@
-use crate::request::Reply;
+use quiche::h3::Header;
 
 const SERVER: &str = "nginx/1.30.6";
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-pub fn http_date(seconds: i64) -> String {
+fn http_date(seconds: i64) -> String {
     let (days, rest) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -25,45 +25,42 @@ pub fn http_date(seconds: i64) -> String {
     )
 }
 
-struct Answer {
-    bytes: Vec<u8>,
-    head: usize,
+pub struct Answer {
+    pub head: Vec<Header>,
+    pub body: Vec<u8>,
 }
 
 impl Answer {
-    fn new(date: &str, reply: Reply, close: bool) -> Self {
-        let (status, kind) = match reply {
-            Reply::Ok => ("200 OK", "text/plain"),
-            Reply::NotFound => ("404 Not Found", "text/html"),
-            Reply::BadRequest => ("400 Bad Request", "text/html"),
+    fn new(date: &str, status: &str, reason: &str) -> Self {
+        let (kind, body) = if status == "200" {
+            ("text/plain", "ok\n".to_owned())
+        } else {
+            (
+                "text/html",
+                format!(
+                    "<html>\r\n<head><title>{status} {reason}</title></head>\r\n<body>\r\n<center><h1>{status} {reason}</h1></center>\r\n\
+                     <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
+                ),
+            )
         };
-        let body = match reply {
-            Reply::Ok => "ok\n".to_owned(),
-            _ => format!(
-                "<html>\r\n<head><title>{status}</title></head>\r\n<body>\r\n<center><h1>{status}</h1></center>\r\n\
-                 <hr><center>{SERVER}</center>\r\n</body>\r\n</html>\r\n"
-            ),
-        };
-        let connection = if close { "close" } else { "keep-alive" };
-        let head = format!(
-            "HTTP/1.1 {status}\r\nServer: {SERVER}\r\nDate: {date}\r\nContent-Type: {kind}\r\n\
-             Content-Length: {}\r\nConnection: {connection}\r\n\r\n",
-            body.len()
-        );
-        Answer { head: head.len(), bytes: (head + &body).into_bytes() }
+        let length = body.len().to_string();
+        let head = [(":status", status), ("server", SERVER), ("date", date), ("content-type", kind), ("content-length", &length)]
+            .map(|(name, value)| Header::new(name.as_bytes(), value.as_bytes()))
+            .to_vec();
+        Answer { head, body: body.into_bytes() }
     }
 }
 
 pub struct Answers {
     second: i64,
-    all: [[Answer; 2]; 3],
+    ok: Answer,
+    not_found: Answer,
 }
 
 impl Answers {
     pub fn new(second: i64) -> Self {
         let date = http_date(second);
-        let both = |reply| [false, true].map(|close| Answer::new(&date, reply, close));
-        Answers { second, all: [Reply::Ok, Reply::NotFound, Reply::BadRequest].map(both) }
+        Answers { second, ok: Answer::new(&date, "200", "OK"), not_found: Answer::new(&date, "404", "Not Found") }
     }
 
     pub fn renew(&mut self, second: i64) {
@@ -72,8 +69,7 @@ impl Answers {
         }
     }
 
-    pub fn get(&self, reply: Reply, close: bool, head_only: bool) -> &[u8] {
-        let answer = &self.all[reply as usize][usize::from(close)];
-        if head_only { &answer.bytes[..answer.head] } else { &answer.bytes }
+    pub fn get(&self, found: bool) -> &Answer {
+        if found { &self.ok } else { &self.not_found }
     }
 }

@@ -6,7 +6,8 @@ publish = false
 autotests = false
 
 [dependencies]
-rustix = { version = "1.1", default-features = false, features = ["event", "net", "std", "time"] }
+quiche = "=0.24.9"
+libc = "0.2"
 
 [profile.release]
 codegen-units = 1

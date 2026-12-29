@@ -1,277 +1,301 @@
-use std::io;
-use std::net::SocketAddrV4;
-use std::os::fd::OwnedFd;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::io::{self, Read};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use rustix::buffer::spare_capacity;
-use rustix::event::{Timespec, epoll};
-use rustix::io::Errno;
-use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, sockopt};
-use rustix::time::{ClockId, clock_gettime};
+use quiche::h3::{self, NameValue};
+use quiche::{ConnectionId, RecvInfo};
 
 use crate::answer::Answers;
-use crate::request::parse;
+use crate::udp::{self, Receiver, Sender};
 
-const LISTENER: u64 = u64::MAX;
-const BACKLOG: i32 = 511;
-const EVENTS: usize = 512;
-const READ_SIZE: usize = 16 << 10;
-const MAX_HEAD: usize = 32 << 10;
-const REQUESTS_PER_CONNECTION: u32 = 1000;
-const ACCEPT_PAUSE: Timespec = Timespec { tv_sec: 0, tv_nsec: 500_000_000 };
+const ID: usize = 8;
+const DATAGRAM: usize = 1452;
+const STREAM_WINDOW: u64 = 64 << 10;
+const NO_LIMIT: u64 = (1 << 62) - 1;
+const BIDI_STREAMS: u64 = 128;
+const UNI_STREAMS: u64 = 3;
+const IDLE_MS: u64 = 75_000;
+
+struct Pending {
+    stream: u64,
+    found: bool,
+    head_only: bool,
+    head_sent: bool,
+    body_sent: usize,
+}
 
 struct Conn {
-    fd: OwnedFd,
-    input: Vec<u8>,
-    output: Vec<u8>,
-    requests: u32,
-    nodelay: bool,
-    peer_done: bool,
-    closing: bool,
-    waits_to_write: bool,
-}
-
-enum Next {
-    Read,
-    Write,
-    Close,
-}
-
-enum Sent {
-    All,
-    Part,
-    Failed,
+    quic: quiche::Connection,
+    h3: Option<h3::Connection>,
+    pending: Vec<Pending>,
+    first_id: Vec<u8>,
+    id: [u8; ID],
+    dirty: bool,
+    armed: Option<Instant>,
 }
 
 impl Conn {
-    fn new(fd: OwnedFd) -> Self {
-        Conn {
-            fd,
-            input: Vec::new(),
-            output: Vec::new(),
-            requests: 0,
-            nodelay: false,
-            peer_done: false,
-            closing: false,
-            waits_to_write: false,
+    fn answer(&mut self, mut p: Pending, answers: &Answers) -> Option<Pending> {
+        let h3 = self.h3.as_mut()?;
+        let answer = answers.get(p.found);
+        if !p.head_sent {
+            match h3.send_response(&mut self.quic, p.stream, &answer.head, p.head_only) {
+                Ok(()) => p.head_sent = true,
+                Err(h3::Error::StreamBlocked | h3::Error::Done) => return Some(p),
+                Err(_) => return None,
+            }
         }
+        if p.head_only {
+            return None;
+        }
+        match h3.send_body(&mut self.quic, p.stream, &answer.body[p.body_sent..], true) {
+            Ok(n) => p.body_sent += n,
+            Err(h3::Error::Done) => {}
+            Err(_) => return None,
+        }
+        (p.body_sent < answer.body.len()).then_some(p)
     }
 
-    fn send(&mut self, mut bytes: &[u8]) -> Sent {
-        while !bytes.is_empty() {
-            match net::send(&self.fd, bytes, SendFlags::NOSIGNAL) {
-                Ok(n) => bytes = &bytes[n..],
-                Err(Errno::INTR) => {}
-                Err(Errno::AGAIN) => {
-                    self.output = bytes.to_vec();
-                    return Sent::Part;
+    fn drive(&mut self, h3_config: &h3::Config, answers: &Answers, buf: &mut [u8]) {
+        if self.h3.is_none() {
+            if !self.quic.is_established() {
+                return;
+            }
+            self.h3 = h3::Connection::with_transport(&mut self.quic, h3_config).ok();
+        }
+        if !self.pending.is_empty() {
+            for p in std::mem::take(&mut self.pending) {
+                let left = self.answer(p, answers);
+                self.pending.extend(left);
+            }
+        }
+        while let Some(h3) = &mut self.h3 {
+            match h3.poll(&mut self.quic) {
+                Ok((stream, h3::Event::Headers { list, .. })) => {
+                    let (mut found, mut head_only) = (false, false);
+                    for h in &list {
+                        match h.name() {
+                            b":path" => found = h.value().split(|&b| b == b'?').next() == Some(b"/return"),
+                            b":method" => head_only = h.value() == b"HEAD",
+                            _ => {}
+                        }
+                    }
+                    let p = Pending { stream, found, head_only, head_sent: false, body_sent: 0 };
+                    let left = self.answer(p, answers);
+                    self.pending.extend(left);
                 }
-                Err(_) => return Sent::Failed,
-            }
-        }
-        Sent::All
-    }
-
-    fn answer(&mut self, data: &[u8], answers: &Answers) -> Option<Next> {
-        let mut at = 0;
-        while let Some((request, used)) = parse(&data[at..]) {
-            at += used;
-            self.requests += 1;
-            let close = request.close || self.requests >= REQUESTS_PER_CONNECTION;
-            let sent = self.send(answers.get(request.reply, close, request.head_only));
-            self.closing = close;
-            match sent {
-                Sent::All if close => return Some(Next::Close),
-                Sent::All => {}
-                Sent::Part => {
-                    self.input = data[at..].to_vec();
-                    return Some(Next::Write);
-                }
-                Sent::Failed => return Some(Next::Close),
-            }
-            if !self.nodelay {
-                self.nodelay = true;
-                if sockopt::set_tcp_nodelay(&self.fd, true).is_err() {
-                    return Some(Next::Close);
-                }
-            }
-        }
-        if data.len() - at > MAX_HEAD {
-            return Some(Next::Close);
-        }
-        self.input = data[at..].to_vec();
-        None
-    }
-
-    fn drive(&mut self, buf: &mut Vec<u8>, answers: &Answers) -> Next {
-        if !self.output.is_empty() {
-            let output = std::mem::take(&mut self.output);
-            match self.send(&output) {
-                Sent::All if self.closing => return Next::Close,
-                Sent::All => {}
-                Sent::Part => return Next::Write,
-                Sent::Failed => return Next::Close,
-            }
-            let input = std::mem::take(&mut self.input);
-            if let Some(next) = self.answer(&input, answers) {
-                return next;
-            }
-        }
-        loop {
-            buf.clear();
-            let read = match net::recv(&self.fd, spare_capacity(buf), RecvFlags::empty()) {
-                Ok((_, 0)) => return Next::Close,
-                Ok((_, n)) => n,
-                Err(Errno::INTR) => continue,
-                Err(Errno::AGAIN) => return Next::Read,
-                Err(_) => return Next::Close,
-            };
-            let next = if self.input.is_empty() {
-                self.answer(buf, answers)
-            } else {
-                let mut input = std::mem::take(&mut self.input);
-                input.extend_from_slice(buf);
-                self.answer(&input, answers)
-            };
-            if let Some(next) = next {
-                return next;
-            }
-            if read < buf.capacity() && !self.peer_done {
-                return Next::Read;
+                Ok((stream, h3::Event::Data)) => while h3.recv_body(&mut self.quic, stream, buf).is_ok() {},
+                Ok(_) => {}
+                Err(_) => return,
             }
         }
     }
 }
 
 struct Server {
-    epoll: OwnedFd,
-    listener: OwnedFd,
+    udp: UdpSocket,
+    local: SocketAddrV4,
+    config: quiche::Config,
+    h3_config: h3::Config,
     conns: Vec<Option<Conn>>,
     free: Vec<usize>,
-    buf: Vec<u8>,
+    by_id: HashMap<[u8; ID], usize>,
+    by_first_id: HashMap<Vec<u8>, usize>,
+    timers: BinaryHeap<Reverse<(Instant, usize)>>,
+    dirty: Vec<usize>,
     answers: Answers,
-    accept_paused: bool,
+    sender: Sender,
+    random: std::fs::File,
+    scratch: Vec<u8>,
 }
 
-fn now() -> i64 {
-    clock_gettime(ClockId::RealtimeCoarse).tv_sec
-}
-
-fn interest(write: bool) -> epoll::EventFlags {
-    let flags = epoll::EventFlags::IN | epoll::EventFlags::RDHUP | epoll::EventFlags::ET;
-    if write { flags | epoll::EventFlags::OUT } else { flags }
+fn second() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 impl Server {
-    fn listen(&self) -> io::Result<()> {
-        epoll::add(&self.epoll, &self.listener, epoll::EventData::new_u64(LISTENER), epoll::EventFlags::IN)?;
-        Ok(())
-    }
-
-    fn accept(&mut self) -> io::Result<()> {
-        for _ in 0..EVENTS {
-            match net::accept_with(&self.listener, SocketFlags::NONBLOCK | SocketFlags::CLOEXEC) {
-                Ok(fd) => self.open(Conn::new(fd)),
-                Err(Errno::AGAIN) => break,
-                Err(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM) => {
-                    epoll::delete(&self.epoll, &self.listener)?;
-                    self.accept_paused = true;
-                    break;
-                }
-                Err(_) => {}
-            }
+    fn slot(&mut self, packet: &mut [u8], from: SocketAddrV4) -> Option<usize> {
+        if packet.first()? & 0x80 == 0 {
+            return self.by_id.get(packet.get(1..=ID)?).copied();
         }
-        Ok(())
-    }
-
-    fn open(&mut self, mut conn: Conn) {
-        let write = match conn.drive(&mut self.buf, &self.answers) {
-            Next::Close => return,
-            Next::Read => false,
-            Next::Write => true,
-        };
-        conn.waits_to_write = write;
+        let header = quiche::Header::from_slice(packet, ID).ok()?;
+        if let Some(slot) = self.by_id.get(&header.dcid[..]).or_else(|| self.by_first_id.get(&header.dcid[..])) {
+            return Some(*slot);
+        }
+        if header.ty == quiche::Type::VersionNegotiation {
+            return None;
+        }
+        if !quiche::version_is_supported(header.version) {
+            let out = self.sender.space(&self.udp, DATAGRAM);
+            let len = quiche::negotiate_version(&header.scid, &header.dcid, out).ok()?;
+            self.sender.push(from, len);
+            return None;
+        }
+        if header.ty != quiche::Type::Initial || packet.len() < 1200 {
+            return None;
+        }
+        let mut id = [0; ID];
+        self.random.read_exact(&mut id).ok()?;
+        let quic = quiche::accept(&ConnectionId::from_ref(&id), None, self.local.into(), from.into(), &mut self.config).ok()?;
+        let first_id = header.dcid.to_vec();
         let slot = self.free.pop().unwrap_or_else(|| {
             self.conns.push(None);
             self.conns.len() - 1
         });
-        if epoll::add(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write)).is_ok() {
-            self.conns[slot] = Some(conn);
-        } else {
-            self.free.push(slot);
+        self.by_id.insert(id, slot);
+        self.by_first_id.insert(first_id.clone(), slot);
+        self.conns[slot] = Some(Conn { quic, h3: None, pending: Vec::new(), first_id, id, dirty: false, armed: None });
+        Some(slot)
+    }
+
+    fn packet(&mut self, packet: &mut [u8], from: SocketAddrV4) {
+        let Some(slot) = self.slot(packet, from) else { return };
+        let Some(conn) = &mut self.conns[slot] else { return };
+        let _ = conn.quic.recv(packet, RecvInfo { from: from.into(), to: self.local.into() });
+        if !conn.dirty {
+            conn.dirty = true;
+            self.dirty.push(slot);
         }
     }
 
-    fn ready(&mut self, slot: usize, flags: epoll::EventFlags) -> io::Result<()> {
-        let Some(conn) = &mut self.conns[slot] else { return Ok(()) };
-        conn.peer_done |= flags.intersects(epoll::EventFlags::RDHUP | epoll::EventFlags::HUP | epoll::EventFlags::ERR);
-        let write = match conn.drive(&mut self.buf, &self.answers) {
-            Next::Close => return self.close(slot),
-            Next::Read => false,
-            Next::Write => true,
-        };
-        if write != conn.waits_to_write {
-            conn.waits_to_write = write;
-            if epoll::modify(&self.epoll, &conn.fd, epoll::EventData::new_u64(slot as u64), interest(write)).is_err() {
-                self.close(slot)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn close(&mut self, slot: usize) -> io::Result<()> {
-        self.conns[slot] = None;
-        self.free.push(slot);
-        self.resume()
-    }
-
-    fn resume(&mut self) -> io::Result<()> {
-        if self.accept_paused {
-            self.accept_paused = false;
-            self.listen()?;
-        }
-        Ok(())
-    }
-
-    fn run(&mut self) -> io::Result<()> {
-        let mut events = Vec::with_capacity(EVENTS);
+    fn drive(&mut self, slot: usize) {
+        let Some(conn) = &mut self.conns[slot] else { return };
+        conn.dirty = false;
+        conn.drive(&self.h3_config, &self.answers, &mut self.scratch);
         loop {
-            events.clear();
-            let timeout = self.accept_paused.then_some(&ACCEPT_PAUSE);
-            match epoll::wait(&self.epoll, spare_capacity(&mut events), timeout) {
-                Ok(_) => {}
-                Err(Errno::INTR) => continue,
-                Err(e) => return Err(e.into()),
-            }
-            self.answers.renew(now());
-            for event in &events {
-                let event: &epoll::Event = event;
-                match event.data.u64() {
-                    LISTENER => self.accept()?,
-                    slot => self.ready(slot as usize, event.flags)?,
+            let out = self.sender.space(&self.udp, DATAGRAM);
+            match conn.quic.send(out) {
+                Ok((len, info)) => {
+                    if let SocketAddr::V4(to) = info.to {
+                        self.sender.push(to, len);
+                    }
+                }
+                Err(quiche::Error::Done) => break,
+                Err(_) => {
+                    let _ = conn.quic.close(false, 1, b"");
+                    break;
                 }
             }
-            if events.is_empty() {
-                self.resume()?;
+        }
+        if conn.quic.is_closed() {
+            self.by_id.remove(&conn.id);
+            self.by_first_id.remove(&conn.first_id);
+            self.conns[slot] = None;
+            self.free.push(slot);
+            return;
+        }
+        if let Some(at) = conn.quic.timeout_instant()
+            && conn.armed.is_none_or(|armed| at < armed)
+        {
+            conn.armed = Some(at);
+            self.timers.push(Reverse((at, slot)));
+        }
+    }
+
+    fn expire(&mut self) {
+        if self.timers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        while let Some(&Reverse((at, slot))) = self.timers.peek() {
+            if at > now {
+                break;
             }
+            self.timers.pop();
+            let Some(conn) = &mut self.conns[slot] else { continue };
+            if conn.armed != Some(at) {
+                continue;
+            }
+            conn.armed = None;
+            match conn.quic.timeout_instant() {
+                Some(due) if due > now => {
+                    conn.armed = Some(due);
+                    self.timers.push(Reverse((due, slot)));
+                }
+                Some(_) => {
+                    conn.quic.on_timeout();
+                    self.drive(slot);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn run(&mut self, tcp: &TcpListener) -> io::Result<()> {
+        let mut receiver = Receiver::new();
+        loop {
+            let timeout = self.timers.peek().map(|t| t.0.0.saturating_duration_since(Instant::now()));
+            let (readable, connected) = udp::wait(&self.udp, tcp, timeout)?;
+            self.answers.renew(second());
+            if connected {
+                while tcp.accept().is_ok() {}
+            }
+            while readable {
+                let n = receiver.receive(&self.udp).unwrap_or(0);
+                for i in 0..n {
+                    let (from, segment, data) = receiver.message(i);
+                    for packet in data.chunks_mut(segment) {
+                        self.packet(packet, from);
+                    }
+                }
+                let mut dirty = std::mem::take(&mut self.dirty);
+                for slot in dirty.drain(..) {
+                    self.drive(slot);
+                }
+                self.dirty = dirty;
+                self.sender.flush(&self.udp);
+                if !Receiver::full(n) {
+                    break;
+                }
+            }
+            self.expire();
+            self.sender.flush(&self.udp);
         }
     }
 }
 
-pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
-    let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
-    let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
-    sockopt::set_socket_reuseaddr(&listener, true)?;
-    net::bind(&listener, &addr)?;
-    net::listen(&listener, BACKLOG)?;
+fn config(cert: &str, key: &str) -> quiche::Result<quiche::Config> {
+    let mut c = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+    c.load_cert_chain_from_pem_file(cert)?;
+    c.load_priv_key_from_pem_file(key)?;
+    c.set_application_protos(h3::APPLICATION_PROTOCOL)?;
+    c.set_max_idle_timeout(IDLE_MS);
+    c.set_max_recv_udp_payload_size(65527);
+    c.set_max_send_udp_payload_size(DATAGRAM);
+    c.discover_pmtu(true);
+    c.set_initial_max_data(NO_LIMIT);
+    c.set_initial_max_stream_data_bidi_local(STREAM_WINDOW);
+    c.set_initial_max_stream_data_bidi_remote(STREAM_WINDOW);
+    c.set_initial_max_stream_data_uni(STREAM_WINDOW);
+    c.set_max_stream_window(STREAM_WINDOW);
+    c.set_initial_max_streams_bidi(BIDI_STREAMS);
+    c.set_initial_max_streams_uni(UNI_STREAMS);
+    c.enable_pacing(false);
+    Ok(c)
+}
+
+pub fn serve(addr: SocketAddrV4, cert: &str, key: &str) -> io::Result<()> {
+    let udp = UdpSocket::bind(addr)?;
+    udp::prepare(&udp)?;
+    let tcp = TcpListener::bind(addr)?;
+    tcp.set_nonblocking(true)?;
     let mut server = Server {
-        epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
-        listener,
+        udp,
+        local: addr,
+        config: config(cert, key).map_err(io::Error::other)?,
+        h3_config: h3::Config::new().map_err(io::Error::other)?,
         conns: Vec::new(),
         free: Vec::new(),
-        buf: Vec::with_capacity(READ_SIZE),
-        answers: Answers::new(now()),
-        accept_paused: false,
+        by_id: HashMap::new(),
+        by_first_id: HashMap::new(),
+        timers: BinaryHeap::new(),
+        dirty: Vec::new(),
+        answers: Answers::new(second()),
+        sender: Sender::new(),
+        random: std::fs::File::open("/dev/urandom")?,
+        scratch: vec![0; STREAM_WINDOW as usize],
     };
-    server.listen()?;
-    server.run()
+    server.run(&tcp)
 }
