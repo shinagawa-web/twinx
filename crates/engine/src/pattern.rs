@@ -286,6 +286,7 @@ fn new_bytes(p: &str) -> Result<BytesRegex, regex::Error> {
 }
 
 impl BytesRegex {
+    #[cfg(test)]
     pub fn as_written(p: &str) -> Result<BytesRegex, String> {
         choose(classes(p, "$").and_then(|p| new_bytes(&format!("(?-u){}", properties(&p, false)))), p, false, BytesRegex::Back)
     }
