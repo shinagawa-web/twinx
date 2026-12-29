@@ -1,3 +1,6 @@
+mod short;
+pub use short::Short;
+
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1060,6 +1063,16 @@ async fn turns(steps: Handover) {
     }
 }
 
+async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
+    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+    if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
+    let left = short.send(stream).await?;
+    if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
+    let (mut phase, _busy) = (Phase::default(), Busy::new());
+    phase.writing();
+    Some((level, write_all(stream, &left, send_timeout(level)).await))
+}
+
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
     let (mut stream, mut ssl) = (stream, ssl);
     let mut fresh = Some(fresh);
@@ -1075,7 +1088,8 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     }
     let at = default_at(&owned, listen, crate::tls::over_quic(ssl.as_deref()));
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
-    loop {
+    let shortens = ssl.is_none() && !to_https && origin.is_none() && matches!(stream, Stream::Tcp(_)) && short::listens(&owned, listen);
+    'requests: loop {
         let config = &owned;
         let pipelined = !buf.is_empty() && requests > 0;
         let mut started = crate::clock::Stamp::now();
@@ -1095,12 +1109,23 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
             found
         };
-        let (mut came, mut read_on, mut ends) = (false, false, Ends::default());
+        let (mut came, mut read_on, mut in_pieces, mut ends) = (false, false, false, Ends::default());
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
+            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await {
+                recycle(std::mem::take(&mut buf));
+                fresh = None;
+                if !sent || shutting() {
+                    let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
+                    return close(&mut stream, lingers.then(|| lingering(level))).await;
+                }
+                if level.tcp_nodelay && !nodelay { nodelay = stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
+                (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
+                continue 'requests;
+            }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             if empty > 0 { scan = Scan::default() }
@@ -1115,6 +1140,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             };
             if begun { phase.reading() }
             let first = buf.is_empty();
+            in_pieces |= !first;
             if !first && fresh.is_none() { fresh = Some(Busy::new()) }
             let wait = idle.filter(|_| first);
             let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));

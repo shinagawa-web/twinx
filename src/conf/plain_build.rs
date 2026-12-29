@@ -88,5 +88,6 @@ fn set_clients(level: &mut Level, clients: &[ssl_build::ClientSlot], cert_caches
         to.certificate_cache = to.certificate_cache_id.and_then(|id| cert_caches.get(&id).cloned().flatten());
     }
     level.unguarded = crate::http::unguarded(level);
+    level.short = crate::http::Short::of(level).map(Arc::new);
     level.passed = level.proxy.as_ref().and_then(|_| crate::http::passed_level(level)).map(|passed| Arc::new(super::building::Passed(passed)));
 }
