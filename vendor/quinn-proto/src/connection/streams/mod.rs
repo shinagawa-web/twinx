@@ -436,6 +436,14 @@ impl PendingStreamsQueue {
         });
     }
 
+    /// Queue the stream that was interrupted after the others of its priority
+    // twinx patch
+    fn rotate(&mut self) {
+        if let Some(stream) = self.next.take() {
+            self.push_pending(stream.id, stream.priority);
+        }
+    }
+
     fn pop(&mut self) -> Option<PendingStream> {
         self.next.take().or_else(|| self.streams.pop())
     }

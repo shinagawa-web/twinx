@@ -603,6 +603,12 @@ impl StreamsState {
         }
     }
 
+    /// Let the next stream have its turn
+    // twinx patch
+    pub(crate) fn next_turn(&mut self) {
+        self.pending.rotate();
+    }
+
     pub(crate) fn write_stream_frames(
         &mut self,
         buf: &mut Vec<u8>,

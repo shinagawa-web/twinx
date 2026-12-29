@@ -470,6 +470,10 @@ impl Connection {
         max_datagrams: usize,
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
+        // twinx patch: streams take turns by transmit, not by packet
+        if self.config.send_fairness {
+            self.streams.next_turn();
+        }
         // twinx patch: the timer is set once for all packets of a transmit
         let transmit = self.next_transmit(now, max_datagrams, buf);
         if mem::take(&mut self.loss_timer_due) {
@@ -3504,8 +3508,7 @@ impl Connection {
         // STREAM
         if space_id == SpaceId::Data {
             sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+                self.streams.write_stream_frames(buf, max_size, false);
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 

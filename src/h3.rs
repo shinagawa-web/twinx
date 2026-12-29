@@ -545,7 +545,6 @@ fn transport(stream_buffer_size: u64, idle: std::time::Duration) -> quinn::Trans
     transport.max_idle_timeout(Some(idle.try_into().unwrap_or(quinn::VarInt::MAX.into())));
     transport.stream_receive_window(quinn::VarInt::from_u64(stream_buffer_size).unwrap_or(quinn::VarInt::MAX));
     transport.stream_send_window(stream_buffer_size);
-    transport.send_fairness(false);
     transport.max_concurrent_uni_streams(MAX_UNI_STREAMS.into());
     transport
 }
