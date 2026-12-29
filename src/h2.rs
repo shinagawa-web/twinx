@@ -649,7 +649,7 @@ fn own_to_a_connection(name: &[u8]) -> bool {
     ["connection", "keep-alive", "transfer-encoding"].iter().any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
 }
 
-fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
+pub(crate) fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let status = std::str::from_utf8(lines.next()?.split(|&c| c == b' ').nth(1)?).ok()?.parse().ok()?;
     let mut headers = Vec::new();
@@ -760,12 +760,16 @@ impl FileFields {
         let size = out.len() - from - 9;
         if size > FRAME { out.truncate(from); return None }
         out[from..from + 3].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
-        let dated = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".len();
-        Some(self.head + dated + "Content-Type: \r\nContent-Length: \r\nLast-Modified: \r\n".len() + ctype.len() + digits.len() + modified.len() + etag.map_or(0, |e| "ETag: \r\n".len() + e.len()))
+        Some(self.head + counted_file(ctype, &digits, modified, etag))
     }
 }
 
-fn counted(head: &[u8]) -> usize {
+pub(crate) fn counted_file(ctype: &[u8], digits: &str, modified: &[u8], etag: Option<&str>) -> usize {
+    let dated = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".len();
+    dated + "Content-Type: \r\nContent-Length: \r\nLast-Modified: \r\n".len() + ctype.len() + digits.len() + modified.len() + etag.map_or(0, |e| "ETag: \r\n".len() + e.len())
+}
+
+pub(crate) fn counted(head: &[u8]) -> usize {
     let lines = head.split(|&c| c == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
     lines.filter(|line| !line.split(|&c| c == b':').next().is_some_and(own_to_a_connection)).map(|line| line.len() + 2).sum::<usize>() + "Connection: close\r\n\r\n".len()
 }
@@ -1134,7 +1138,7 @@ impl Connection {
         self.send -= size.body as i64;
         shorts.answered.push(sid);
         crate::shm::count(crate::shm::Stat::Requests);
-        asked.log_h2((&shorts.config, level, short), shorts.addrs, (self.requests, started, length), &size);
+        asked.log_framed((&shorts.config, level, short), shorts.addrs, (self.requests, started, length), &size);
         true
     }
 
