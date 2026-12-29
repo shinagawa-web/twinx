@@ -1771,7 +1771,7 @@
       "seconds": 19.2
     },
     "twinx_h2_unknown_frames.t": {
-      "seconds": 26.8
+      "seconds": 1.2
     },
     "twinx_h2_unread_bytes.t": {
       "seconds": 2.8
@@ -1981,7 +1981,7 @@
       "seconds": 1.5
     },
     "twinx_mail_auth_wait.t": {
-      "seconds": 26.3
+      "seconds": 4.4
     },
     "twinx_mail_backend_errors.t": {
       "seconds": 1.9
