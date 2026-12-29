@@ -743,6 +743,7 @@ impl Upstream {
             let mut idle = cache.idle.remove(from)?;
             if !idle.fresh(now) || !idle.conn.quiet() { continue }
             idle.conn.requests = idle.conn.requests.saturating_add(1);
+            if let Some(seat) = &idle.conn.seat { seat.keep(false) }
             return Some(idle.conn);
         }
     }
@@ -788,6 +789,7 @@ impl Upstream {
             cache.idle.pop_back();
             cache.crowded = Some(now);
         }
+        if let Some(seat) = &conn.seat { seat.keep(true) }
         cache.idle.push_front(Idle { conn, addr, tag, until: now.checked_add(keepalive.timeout.saturating_add(Duration::from_millis(1))) });
         if cache.waker.is_some() { return }
         cache.waker = Some(Waker::noop().clone());

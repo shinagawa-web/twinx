@@ -320,6 +320,7 @@ struct Places {
     total: usize,
     all: usize,
     free: usize,
+    kept: usize,
     crowd: crate::trim::Crowd,
     waiting: Waiting,
     warned: i64,
@@ -329,13 +330,14 @@ struct Places {
 
 impl Places {
     fn open(&self) -> usize {
-        self.all.saturating_sub(self.free)
+        self.all.saturating_sub(self.free + self.kept)
     }
 }
 
 #[derive(Default)]
 struct Place {
     freed: std::cell::Cell<bool>,
+    kept: std::cell::Cell<bool>,
     waker: std::cell::OnceCell<RefCell<std::task::Waker>>,
     at: usize,
     halt: RefCell<Option<Halting>>,
@@ -449,7 +451,7 @@ impl std::fmt::Debug for Seat {
 }
 
 thread_local! {
-    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, all: usize::MAX, free: usize::MAX, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
+    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, all: usize::MAX, free: usize::MAX, kept: 0, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
 }
 
 tokio::task_local! {
@@ -485,6 +487,19 @@ impl Seat {
         Seat::waiting(&self.0, idle)
     }
 
+    pub(crate) fn keep(&self, kept: bool) {
+        if self.0.kept.replace(kept) == kept { return }
+        PLACES.with_borrow_mut(|p| {
+            if kept {
+                p.kept += 1;
+                p.crowd.closed(p.open());
+            } else {
+                p.kept -= 1;
+                p.crowd.opened(p.open());
+            }
+        })
+    }
+
     pub(crate) fn reused(&self) -> impl Future<Output = ()> {
         std::future::poll_fn(|cx| {
             if self.0.freed.get() { return Poll::Ready(()) }
@@ -513,6 +528,7 @@ impl Drop for Seat {
         PLACES.with_borrow_mut(|p| {
             p.waiting.leave(&self.0);
             if !self.0.freed.replace(true) { p.free += 1 }
+            if self.0.kept.get() { p.kept -= 1 }
             p.crowd.closed(p.open());
         })
     }
@@ -16697,7 +16713,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     fn places(total: usize, free: usize) {
-        PLACES.with_borrow_mut(|p| *p = Places { total, all: free, free, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
+        PLACES.with_borrow_mut(|p| *p = Places { total, all: free, free, kept: 0, crowd: Default::default(), waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
     }
 
     fn listed() -> Vec<*const Place> {
@@ -16713,6 +16729,26 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(p.waiting.len, found.len());
             found
         })
+    }
+
+    #[test]
+    fn kept_upstream_connections_do_not_hold_off_a_trim() {
+        places(512, 512);
+        let due = || PLACES.with_borrow_mut(|p| p.crowd.due(p.open(), Instant::now()));
+        let (clients, mut upstream): (Vec<Seat>, Vec<Seat>) = ((0..50).map(|_| seat().unwrap()).collect(), (0..50).map(|_| seat().unwrap()).collect());
+        upstream.truncate(32);
+        for s in &upstream { s.keep(true) }
+        assert_eq!(PLACES.with_borrow(|p| p.open()), 50);
+        assert!(!due());
+        drop(clients);
+        assert_eq!(PLACES.with_borrow(|p| (p.open(), p.free)), (0, 480));
+        assert!(due());
+        for s in &upstream { s.keep(false) }
+        assert_eq!(PLACES.with_borrow(|p| p.open()), 32);
+        for s in &upstream { s.keep(true) }
+        assert!(due());
+        drop(upstream);
+        assert_eq!(PLACES.with_borrow(|p| (p.open(), p.free, p.kept)), (0, 512, 0));
     }
 
     #[test]
