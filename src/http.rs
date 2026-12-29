@@ -1929,7 +1929,7 @@ impl Response {
     }
 }
 
-const PIECE: u64 = 32768;
+const PIECE: u64 = 65536;
 
 #[derive(Debug)]
 struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
