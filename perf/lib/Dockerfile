@@ -12,7 +12,7 @@ RUN mkdir /src && cd /src \
  && install -s src/h2load /usr/local/bin/h2load
 
 FROM nginx@sha256:42c68eab6f7e22611786a9fe1d1c019e275c50185bd54b8f75dc2b9184322703
-RUN apt-get update && apt-get install -y --no-install-recommends python3 wrk libev4t64 openssl curl iproute2 linux-perf binutils && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 wrk libev4t64 openssl curl iproute2 linux-perf binutils libc6-dbg && rm -rf /var/lib/apt/lists/*
 COPY --from=h2load /usr/local/bin/h2load /usr/local/bin/
 RUN h2load --help | grep -q -- --h3 && curl -V | grep -q HTTP3 && nginx -V 2>&1 | grep -q http_v3_module
 ENV PYTHONDONTWRITEBYTECODE=1

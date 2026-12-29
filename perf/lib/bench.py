@@ -16,7 +16,7 @@ Every measurement records latency percentiles, errors, CPU time and its kernel
 share, memory, threads, socket queues and TCP counters.
 With --profile, twinx runs one more round of each scenario under perf record, not
 measured, and the symbols it spent its CPU in are written to profile/ beside --out. Then
-twinx and nginx run one more round each, whose kernel stacks kernel_groups.py puts in groups.
+twinx and nginx run one more round each, whose samples kernel_groups.py puts in groups.
 """
 
 import argparse
@@ -819,7 +819,7 @@ def main():
     parser.add_argument("--quick", action="store_true", help="one short round, to try things out")
     parser.add_argument("--profile", action="store_true", help="a round of twinx alone in each scenario under perf record, "
                         "not measured, its symbols written to profile/ beside --out, and one each of twinx and nginx for the "
-                        "groups of the kernel's work")
+                        "groups of their work")
     args = parser.parse_args()
     unknown = sorted(set(args.scenario or []) - {q["name"] for q in SCENARIOS})
     if unknown:
@@ -1016,10 +1016,10 @@ def main():
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {said}\nperf report: {report.stderr}"))
 
-    def profile_kernel(name, q, reference, run):
-        """Writes what the kernel's part of a round of q on one server is made of."""
-        path = profile_path(q, "kernel-", f"-{name}")
-        title = f"{q['name']}: the kernel's work for {name}"
+    def profile_groups(name, q, reference, run):
+        """Writes what a round of q on one server is made of, as text and as JSON."""
+        path = profile_path(q, "groups-", f"-{name}")
+        title = f"{q['name']}: the work of {name}"
         counted = subprocess.run(["perf", "stat", "-x,", "-e", "cycles:ku", "true"], capture_output=True, text=True)
         event = "cycles:ku" if counted.returncode == 0 and "<not" not in counted.stderr else "cpu-clock:ku"
         got = recorded(name, q, reference, run, ["-e", event, "-F", "4999", "--kernel-callchains", "-g"])
@@ -1027,9 +1027,16 @@ def main():
             open(path, "w").write(f"# {title}\nnot profiled: {name} did not answer as it should\n")
             return
         data, said, result = got
-        script = subprocess.run(["perf", "script", "-i", data, "-F", "event,period,ip,sym"], capture_output=True, text=True)
-        text = kernel_groups.table(title, script.stdout.splitlines(), result.get("requests"))
-        open(path, "w").write(text + f"\nperf record: {said.strip()}\nperf script: {script.stderr.strip()}\n")
+        fields, scripts, errors = ["-F", "event,period,ip,sym,dso"], [], []
+        for options in ([], ["-G"]):
+            script = subprocess.run(["perf", "script", "-i", data, *options, *fields], capture_output=True, text=True)
+            errors.append(script.stderr.strip())
+            scripts.append((subprocess.run(["c++filt"], input=script.stdout, capture_output=True, text=True).stdout
+                            or script.stdout).splitlines())
+        found = kernel_groups.measure(title, scripts[0], result.get("requests"), name == "twinx", scripts[1])
+        open(path, "w").write(kernel_groups.table(found) + f"\nperf record: {said.strip()}\nperf script: {errors[0]}\n")
+        with open(path.removesuffix(".txt") + ".json", "w") as f:
+            json.dump({"scenario": q["name"], "server": name, **found}, f, indent=1)
 
     profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
@@ -1097,7 +1104,7 @@ def main():
         if args.profile and "not_measured" not in state["twinx"]:
             profile(q, state["nginx"]["answer"], run)
             for name in ("twinx", "nginx"):
-                profile_kernel(name, q, state["nginx"]["answer"], run)
+                profile_groups(name, q, state["nginx"]["answer"], run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "error_sums": error_sums(runs[n]), "runs": runs[n]} for n in names}
         scenarios.append(sc)

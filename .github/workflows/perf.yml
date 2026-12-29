@@ -16,7 +16,7 @@ on:
         description: A second twinx, a tag, commit or branch, to measure in the same rounds; nothing is recorded then
         required: false
       scenarios:
-        description: Names of scenarios of perf/lib/scenarios/, separated by commas, or all (a tag, or with a base; the default for a tag)
+        description: Names of scenarios of perf/lib/scenarios/, or of groups of them, separated by commas, or all (a tag, or with a base or profile; the default for a tag)
         required: false
       profile:
         description: Profile twinx's CPU in each scenario named, in a round of its own after the measurements
@@ -81,10 +81,14 @@ jobs:
             echo 'groups=["http"]' >> "$GITHUB_OUTPUT"
             echo 'only=^return, 64 connections$' >> "$GITHUB_OUTPUT"
           elif [ "$SCENARIOS" = all ] || [ -z "$SCENARIOS$PR$REF" ]; then
-            [ -z "$PR$REF" ] || [ -n "$BASE" ] || { echo "all is taken only with a tag or a base; name the scenarios"; exit 2; }
+            [ -z "$PR$REF" ] || [ -n "$BASE" ] || [ "$PROFILE" = true ] || { echo "all is taken only with a tag, a base or profile; name the scenarios"; exit 2; }
             groups=$(PYTHONPATH=perf/lib python3 -c 'import json, scenarios; print(json.dumps(scenarios.GROUPS))')
             echo "groups=$groups" >> "$GITHUB_OUTPUT"
             echo 'all=true' >> "$GITHUB_OUTPUT"
+          elif groups=$(PYTHONPATH=perf/lib python3 -c 'import json, os, sys, scenarios
+          names = [p.strip() for p in os.environ["SCENARIOS"].split(",") if p.strip()]
+          print(json.dumps(names)); sys.exit(not names or not set(names) <= set(scenarios.GROUPS))'); then
+            echo "groups=$groups" >> "$GITHUB_OUTPUT"
           elif [ -z "$SCENARIOS" ]; then
             echo "name the scenarios to measure"; exit 2
           else
@@ -113,7 +117,6 @@ jobs:
             echo 'groups=["scenarios"]' >> "$GITHUB_OUTPUT"
           fi
           if [ "$PROFILE" = true ]; then
-            grep -qx 'groups=\["scenarios"\]' "$GITHUB_OUTPUT" || { echo "profile is taken only with the scenarios named, not all"; exit 2; }
             echo 'profile=true' >> "$GITHUB_OUTPUT"
           fi
 
@@ -163,7 +166,13 @@ jobs:
           python3 perf/lib/compare.py "merged/aarch64/$name.json" >> "$GITHUB_STEP_SUMMARY"
           if [ -d parts/profile ]; then
             cp -r parts/profile merged/aarch64/
+            for f in parts/profile/groups-*.txt; do
+              printf '\n### %s\n\n```\n' "$(head -1 "$f" | cut -c3-)"
+              sed -n '2,/^$/p' "$f"
+              printf '```\n'
+            done >> "$GITHUB_STEP_SUMMARY"
             for f in parts/profile/*.txt; do
+              case $f in */groups-*) continue ;; esac
               printf '\n### Where twinx spent its CPU: %s\n\nThe first 10 symbols; all of them over 1%% are in the artifact.\n\n```\n' "$(head -1 "$f" | cut -c3-)"
               grep -v -e '^#' -e '^[[:space:]]*$' "$f" | head -10
               printf '```\n'
@@ -177,7 +186,7 @@ jobs:
 
   record:
     needs: [what, merge]
-    if: github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.base == '' && needs.what.outputs.all == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.base == '' && !inputs.profile && needs.what.outputs.all == 'true'
     runs-on: ubuntu-24.04
     concurrency: perf-record
     permissions:
