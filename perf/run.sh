@@ -136,7 +136,11 @@ build() {
   rm -rf "$src" && mkdir -p "$src" "$cache/cargo" "$cache/target"
   # Dated now (-m): cargo takes a source older than the last build in target/ as built.
   tar -xzmf "$1" -C "$src" --strip-components 1
-  "$src/packaging/pgo/build.sh" "$rust_image" "$src" "$2"
+  docker build -q -t twinx-rust-cmake - >/dev/null <<EOF
+FROM $rust_image
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends cmake make
+EOF
+  "$src/packaging/pgo/build.sh" twinx-rust-cmake "$src" "$2"
   echo "$settings:$3" > "$2.built"
 }
 binary=$work/twinx
