@@ -1530,9 +1530,16 @@ impl Connection {
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
+            // twinx patch: packets in a row go in as one range
+            let mut run = 0..0;
             for (pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
+                if pn != run.end {
+                    newly_acked.insert(run);
+                    run = pn..pn;
+                }
+                run.end = pn + 1;
             }
+            newly_acked.insert(run);
         }
 
         if newly_acked.is_empty() {
@@ -1540,6 +1547,7 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut batch = AckBatch::default();
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1563,9 +1571,10 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.on_packet_acked(now, info);
+                self.on_packet_of_batch_acked(now, info, &mut batch);
             }
         }
+        self.finish_ack_batch(now, batch);
 
         self.path.congestion.on_end_acks(
             now,
@@ -1650,17 +1659,27 @@ impl Connection {
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+        let mut batch = AckBatch::default();
+        self.on_packet_of_batch_acked(now, info, &mut batch);
+        self.finish_ack_batch(now, batch);
+    }
+
+    // twinx patch: packets of one send and stream data in a row are taken as one
+    fn on_packet_of_batch_acked(&mut self, now: Instant, info: SentPacket, batch: &mut AckBatch) {
         self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
-            self.path.congestion.on_ack(
-                now,
-                info.time_sent,
-                info.size.into(),
-                self.app_limited,
-                &self.path.rtt,
-            );
+            match &mut batch.sent {
+                Some((time_sent, bytes)) if *time_sent == info.time_sent => {
+                    *bytes += u64::from(info.size)
+                }
+                sent => {
+                    if let Some(done) = sent.replace((info.time_sent, info.size.into())) {
+                        self.congestion_on_ack(now, done);
+                    }
+                }
+            }
         }
 
         // Update state for confirmed delivery of frames
@@ -1671,8 +1690,33 @@ impl Connection {
         }
 
         for frame in info.stream_frames {
+            match &mut batch.stream {
+                Some(last) if last.id == frame.id && last.offsets.end == frame.offsets.start => {
+                    last.offsets.end = frame.offsets.end;
+                    last.fin |= frame.fin;
+                }
+                last => {
+                    if let Some(done) = last.replace(frame) {
+                        self.streams.received_ack_of(done);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_ack_batch(&mut self, now: Instant, batch: AckBatch) {
+        if let Some(sent) = batch.sent {
+            self.congestion_on_ack(now, sent);
+        }
+        if let Some(frame) = batch.stream {
             self.streams.received_ack_of(frame);
         }
+    }
+
+    fn congestion_on_ack(&mut self, now: Instant, (time_sent, bytes): (Instant, u64)) {
+        self.path
+            .congestion
+            .on_ack(now, time_sent, bytes, self.app_limited, &self.path.rtt);
     }
 
     fn set_key_discard_timer(&mut self, now: Instant, space: SpaceId) {
@@ -4097,6 +4141,13 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+}
+
+/// Acknowledged packets of one send, and acknowledged data in a row of one stream
+#[derive(Default)]
+struct AckBatch {
+    sent: Option<(Instant, u64)>,
+    stream: Option<frame::StreamMeta>,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {

@@ -152,13 +152,19 @@ impl Controller for Cubic {
             }
 
             // Update the increment and increase cwnd by MSS.
-            self.cubic_state.cwnd_inc += cubic_cwnd - self.window;
+            // twinx patch: `bytes` can be those of many packets
+            let packets = bytes.div_ceil(self.current_mtu).max(1);
+            self.cubic_state.cwnd_inc = self
+                .cubic_state
+                .cwnd_inc
+                .saturating_add((cubic_cwnd - self.window).saturating_mul(packets));
 
             // cwnd_inc can be more than 1 MSS in the late stage of max probing.
             // however RFC9002 §7.3.3 (Congestion Avoidance) limits
             // the increase of cwnd to 1 max_datagram_size per cwnd acknowledged.
             if self.cubic_state.cwnd_inc >= self.current_mtu {
-                self.window += self.current_mtu;
+                self.window +=
+                    self.current_mtu * packets.min(self.cubic_state.cwnd_inc / self.current_mtu);
                 self.cubic_state.cwnd_inc = 0;
             }
         }
