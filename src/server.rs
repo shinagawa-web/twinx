@@ -9,7 +9,8 @@ use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, Socket
 use rustix::time::{ClockId, clock_gettime};
 
 use crate::answer::Answers;
-use crate::request::parse;
+use crate::file::Files;
+use crate::request::{Reply, Request, parse};
 
 const LISTENER: u64 = u64::MAX;
 const BACKLOG: i32 = 511;
@@ -71,13 +72,13 @@ impl Conn {
         Sent::All
     }
 
-    fn answer(&mut self, data: &[u8], answers: &Answers) -> Option<Next> {
+    fn answer(&mut self, data: &[u8], site: &mut Site) -> Option<Next> {
         let mut at = 0;
         while let Some((request, used)) = parse(&data[at..]) {
             at += used;
             self.requests += 1;
             let close = request.close || self.requests >= REQUESTS_PER_CONNECTION;
-            let sent = self.send(answers.get(request.reply, close, request.head_only));
+            let sent = self.send(site.get(&request, close));
             self.closing = close;
             match sent {
                 Sent::All if close => return Some(Next::Close),
@@ -102,7 +103,7 @@ impl Conn {
         None
     }
 
-    fn drive(&mut self, buf: &mut Vec<u8>, answers: &Answers) -> Next {
+    fn drive(&mut self, buf: &mut Vec<u8>, site: &mut Site) -> Next {
         if !self.output.is_empty() {
             let output = std::mem::take(&mut self.output);
             match self.send(&output) {
@@ -112,7 +113,7 @@ impl Conn {
                 Sent::Failed => return Next::Close,
             }
             let input = std::mem::take(&mut self.input);
-            if let Some(next) = self.answer(&input, answers) {
+            if let Some(next) = self.answer(&input, site) {
                 return next;
             }
         }
@@ -126,11 +127,11 @@ impl Conn {
                 Err(_) => return Next::Close,
             };
             let next = if self.input.is_empty() {
-                self.answer(buf, answers)
+                self.answer(buf, site)
             } else {
                 let mut input = std::mem::take(&mut self.input);
                 input.extend_from_slice(buf);
-                self.answer(&input, answers)
+                self.answer(&input, site)
             };
             if let Some(next) = next {
                 return next;
@@ -142,13 +143,34 @@ impl Conn {
     }
 }
 
+struct Site {
+    answers: Answers,
+    files: Files,
+}
+
+impl Site {
+    fn renew(&mut self, second: i64) {
+        self.answers.renew(second);
+        self.files.renew(second);
+    }
+
+    fn get(&mut self, request: &Request, close: bool) -> &[u8] {
+        if request.reply == Reply::File
+            && let Some(answer) = self.files.get(request.path, close, request.head_only)
+        {
+            return answer;
+        }
+        self.answers.get(request.reply, close, request.head_only)
+    }
+}
+
 struct Server {
     epoll: OwnedFd,
     listener: OwnedFd,
     conns: Vec<Option<Conn>>,
     free: Vec<usize>,
     buf: Vec<u8>,
-    answers: Answers,
+    site: Site,
     accept_paused: bool,
 }
 
@@ -184,7 +206,7 @@ impl Server {
     }
 
     fn open(&mut self, mut conn: Conn) {
-        let write = match conn.drive(&mut self.buf, &self.answers) {
+        let write = match conn.drive(&mut self.buf, &mut self.site) {
             Next::Close => return,
             Next::Read => false,
             Next::Write => true,
@@ -204,7 +226,7 @@ impl Server {
     fn ready(&mut self, slot: usize, flags: epoll::EventFlags) -> io::Result<()> {
         let Some(conn) = &mut self.conns[slot] else { return Ok(()) };
         conn.peer_done |= flags.intersects(epoll::EventFlags::RDHUP | epoll::EventFlags::HUP | epoll::EventFlags::ERR);
-        let write = match conn.drive(&mut self.buf, &self.answers) {
+        let write = match conn.drive(&mut self.buf, &mut self.site) {
             Next::Close => return self.close(slot),
             Next::Read => false,
             Next::Write => true,
@@ -242,7 +264,7 @@ impl Server {
                 Err(Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
             }
-            self.answers.renew(now());
+            self.site.renew(now());
             for event in &events {
                 let event: &epoll::Event = event;
                 match event.data.u64() {
@@ -257,7 +279,7 @@ impl Server {
     }
 }
 
-pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
+pub fn serve(addr: SocketAddrV4, root: Vec<u8>) -> io::Result<()> {
     let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
     let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&listener, true)?;
@@ -269,7 +291,7 @@ pub fn serve(addr: SocketAddrV4) -> io::Result<()> {
         conns: Vec::new(),
         free: Vec::new(),
         buf: Vec::with_capacity(READ_SIZE),
-        answers: Answers::new(now()),
+        site: Site { answers: Answers::new(now()), files: Files::new(root, now()) },
         accept_paused: false,
     };
     server.listen()?;

@@ -3,21 +3,30 @@ pub enum Reply {
     Ok,
     NotFound,
     BadRequest,
+    File,
 }
 
-pub struct Request {
+pub struct Request<'a> {
+    pub path: &'a [u8],
     pub reply: Reply,
     pub head_only: bool,
     pub close: bool,
 }
 
-const BAD: Request = Request { reply: Reply::BadRequest, head_only: false, close: true };
+const BAD: Request<'static> = Request { path: b"", reply: Reply::BadRequest, head_only: false, close: true };
 
 fn contains(value: &[u8], word: &[u8]) -> bool {
     value.windows(word.len()).any(|w| w.eq_ignore_ascii_case(word))
 }
 
-fn request_line(line: &[u8]) -> Option<Request> {
+fn plain_file(method: &[u8], path: &[u8]) -> bool {
+    matches!(method, b"GET" | b"HEAD")
+        && path.starts_with(b"/static/")
+        && !path.iter().any(|b| matches!(b, b'%' | 0))
+        && !path.split(|&b| b == b'/').any(|part| part == b"..")
+}
+
+fn request_line(line: &[u8]) -> Option<Request<'_>> {
     let mut parts = line.split(|&b| b == b' ');
     let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || method.is_empty() || !method.iter().all(|b| b.is_ascii_uppercase() || *b == b'_') {
@@ -29,11 +38,17 @@ fn request_line(line: &[u8]) -> Option<Request> {
         _ => return None,
     };
     let path = target.split(|&b| b == b'?').next()?;
-    let reply = if path == b"/return" { Reply::Ok } else { Reply::NotFound };
-    Some(Request { reply, head_only: method == b"HEAD", close })
+    let reply = if path == b"/return" {
+        Reply::Ok
+    } else if plain_file(method, path) {
+        Reply::File
+    } else {
+        Reply::NotFound
+    };
+    Some(Request { path, reply, head_only: method == b"HEAD", close })
 }
 
-pub fn parse(data: &[u8]) -> Option<(Request, usize)> {
+pub fn parse(data: &[u8]) -> Option<(Request<'_>, usize)> {
     let mut request: Option<Request> = None;
     let mut has_body = false;
     let mut at = 0;
@@ -53,8 +68,8 @@ pub fn parse(data: &[u8]) -> Option<(Request, usize)> {
         };
         if line.is_empty() {
             request.close |= has_body;
-            let Request { reply, head_only, close } = *request;
-            return Some((Request { reply, head_only, close }, at));
+            let Request { path, reply, head_only, close } = *request;
+            return Some((Request { path, reply, head_only, close }, at));
         }
         if !matches!(line[0] | 0x20, b'c' | b't') {
             continue;

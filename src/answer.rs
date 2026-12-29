@@ -1,6 +1,6 @@
 use crate::request::Reply;
 
-const SERVER: &str = "nginx/1.30.6";
+pub const SERVER: &str = "nginx/1.30.6";
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -34,7 +34,7 @@ impl Answer {
     fn new(date: &str, reply: Reply, close: bool) -> Self {
         let (status, kind) = match reply {
             Reply::Ok => ("200 OK", "text/plain"),
-            Reply::NotFound => ("404 Not Found", "text/html"),
+            Reply::NotFound | Reply::File => ("404 Not Found", "text/html"),
             Reply::BadRequest => ("400 Bad Request", "text/html"),
         };
         let body = match reply {
@@ -56,14 +56,14 @@ impl Answer {
 
 pub struct Answers {
     second: i64,
-    all: [[Answer; 2]; 3],
+    all: [[Answer; 2]; 4],
 }
 
 impl Answers {
     pub fn new(second: i64) -> Self {
         let date = http_date(second);
         let both = |reply| [false, true].map(|close| Answer::new(&date, reply, close));
-        Answers { second, all: [Reply::Ok, Reply::NotFound, Reply::BadRequest].map(both) }
+        Answers { second, all: [Reply::Ok, Reply::NotFound, Reply::BadRequest, Reply::File].map(both) }
     }
 
     pub fn renew(&mut self, second: i64) {

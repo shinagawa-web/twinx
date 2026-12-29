@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod file;
 mod request;
 mod server;
 
@@ -13,6 +14,11 @@ fn listen_port(conf: &str) -> Option<u16> {
     rest[..end].parse().ok()
 }
 
+fn root(conf: &str, prefix: &str) -> String {
+    let named = conf.split_once(" root ").and_then(|(_, rest)| rest.split_once(';')).map_or("html", |(root, _)| root.trim());
+    if named.starts_with('/') { named.to_owned() } else { format!("{prefix}/{named}") }
+}
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut prefix = None;
@@ -21,10 +27,11 @@ fn run() -> Result<(), String> {
             prefix = args.next();
         }
     }
-    let path = format!("{}/conf/nginx.conf", prefix.ok_or("-p PREFIX is missing")?);
+    let prefix = prefix.ok_or("-p PREFIX is missing")?;
+    let path = format!("{prefix}/conf/nginx.conf");
     let conf = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let port = listen_port(&conf).ok_or_else(|| format!("{path}: no listen 127.0.0.1:PORT"))?;
-    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))
+    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), root(&conf, &prefix).into_bytes()).map_err(|e| format!("port {port}: {e}"))
 }
 
 fn main() -> ExitCode {
