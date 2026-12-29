@@ -22,7 +22,6 @@ mod params;
 mod secure_link;
 mod explain;
 mod geo;
-mod geoip;
 mod map;
 mod memcached;
 mod split;

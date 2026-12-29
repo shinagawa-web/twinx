@@ -171,7 +171,6 @@ impl crate::config::Files for FakeFiles {
         let bytes = match path.to_str() {
             Some("/fake/m.so") => [b"\x7fELF".as_slice(), &[0; 96]].concat(),
             Some("/fake/host.key") => b"key".to_vec(),
-            Some("/fake/country.dat") => vec![0; 12],
             Some("/fake/directory") => return Err(crate::config::Unread::Read(21, "Is a directory".into())),
             _ => return Err(crate::config::Unread::Open(2, "No such file or directory".into())),
         };
@@ -284,7 +283,7 @@ fn host_lookups() {
 
 #[test]
 fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
-    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { geoip_country /fake/country.dat; quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { geoip_country /fake/country.dat; upstream s { server backend:9001; } server { listen backend:9000; pass 10.0.0.1:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
+    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { upstream s { server backend:9001; } server { listen backend:9000; pass 10.0.0.1:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, Path::new("/p"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
@@ -305,8 +304,6 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     assert_eq!(analyzed.error, Ok(()));
     assert_eq!((analyzed.mail[0].server.name.as_str(), &analyzed.stream[0].level.pass_to), ("fake", &pass()));
     for (text, error) in [
-        ("http { geoip_country /fake/none; }", "GeoIP_open(\"/fake/none\") failed in t.conf:1"),
-        ("stream { geoip_org /fake/directory; }", "GeoIP_open(\"/fake/directory\") failed in t.conf:1"),
         ("http { quic_host_key /fake/none; }", "open() \"/fake/none\" failed (2: No such file or directory) in t.conf:1"),
         ("http { quic_host_key /fake/directory; }", "pread() \"/fake/directory\" failed (21: Is a directory) in t.conf:1"),
     ] { assert_eq!(build_fake(text).unwrap_err(), error, "{text}") }

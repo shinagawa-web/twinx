@@ -33,7 +33,7 @@ fn built_logs(plain: StreamLogs, logs: &super::log_build::BuiltLogs) -> Vec<Arc<
     }).collect()
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log_build::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain_build::BuiltCertCaches, &super::plain_build::BuiltSessionZones, &[ssl_build::ClientSlot], &super::plain_build::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log_build::BuiltLogs), maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain_build::BuiltCertCaches, &super::plain_build::BuiltSessionZones, &[ssl_build::ClientSlot], &super::plain_build::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = built_logs(logs, files);
     let maps = Arc::new(maps);
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();

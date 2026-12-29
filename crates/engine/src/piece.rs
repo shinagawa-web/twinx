@@ -28,7 +28,7 @@ pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String>
         };
         let lower = name.to_ascii_lowercase();
         let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
-        if !capture && !VARIABLES.contains(&lower.as_str()) && !crate::vars::GEOIP.iter().any(|v| *v == lower) && !maps.contains(&lower) && !(lower.starts_with("proxy_protocol_tlv_") && crate::nginx_version::since("1.23")) { return Err(lower) }
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) && !(lower.starts_with("proxy_protocol_tlv_") && crate::nginx_version::since("1.23")) { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
