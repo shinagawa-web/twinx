@@ -1223,6 +1223,11 @@ impl Parts {
         self.first.take().or_else(|| self.rest.pop_front())
     }
 
+    fn pop_body(&mut self) -> Option<Part> {
+        let next = self.first.as_ref().or_else(|| self.rest.front())?;
+        if next.hints.is_empty() && next.head.is_none() { self.pop() } else { None }
+    }
+
     fn len(&self) -> usize {
         self.first.iter().chain(&self.rest).map(|p| p.data.len() + p.whole.len()).sum()
     }
@@ -1270,13 +1275,18 @@ impl Turns {
                 if stopped.is_none() { stopped.set(Some(send.stopped())); }
                 stopped.as_mut().as_pin_mut().map_or(Poll::Pending, |s| s.poll(cx)).map(|_| Next::Over)
             }).await;
-            let part = match next {
+            let mut part = match next {
                 Next::Part(part) => part,
                 Next::Reset(code) => { let _ = send.reset(code.into()); return }
                 Next::Over => return,
             };
             self.started.set(true);
-            let len = part.data.len() + part.whole.len();
+            let (mut len, mut rest) = (part.data.len() + part.whole.len(), Vec::new());
+            while len > 0 && part.ended.is_none() && let Some(next) = self.parts.borrow_mut().pop_body() {
+                len += next.data.len() + next.whole.len();
+                rest.extend([next.data.into(), next.whole].into_iter().filter(|b: &Bytes| !b.is_empty()));
+                part.ended = next.ended;
+            }
             let moved = part.data.len() >= MOVED && part.data.len() >= part.data.capacity() / 2;
             let copied = if moved { 0 } else { part.data.len() };
             let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).map(framed).sum::<usize>() + if len > 0 { framed(len) - len + copied } else { 0 };
@@ -1301,7 +1311,14 @@ impl Turns {
                 payload += block.len();
             }
             let ended = part.ended;
-            let mut out = [out.into(), data, part.whole, last.into()];
+            let (mut few, mut many);
+            let out = if rest.is_empty() {
+                few = [out.into(), data, part.whole, last.into()];
+                &mut few[..]
+            } else {
+                many = [vec![out.into(), data, part.whole], rest, vec![last.into()]].concat();
+                &mut many[..]
+            };
             let mut left = out.iter().map(Bytes::len).sum();
             count.add(left, payload);
             let (mut untold, mut done) = (len, 0);
