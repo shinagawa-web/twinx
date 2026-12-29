@@ -908,6 +908,7 @@ struct Client {
     to_https: bool,
     idle: Option<Duration>,
     between: Option<Box<Between>>,
+    texts: crate::vars::Lent<crate::vars::Texts>,
 }
 
 struct Between {
@@ -1010,6 +1011,14 @@ impl Spare {
             self.shared = Some(shared);
         }
     }
+
+    fn set_texts(&mut self, texts: crate::vars::Lent<crate::vars::Texts>) {
+        if let Some(s) = Rc::get_mut(self.shared.get_or_insert_default()) { s.texts = texts; }
+    }
+
+    fn texts(&mut self) -> crate::vars::Lent<crate::vars::Texts> {
+        self.shared.as_mut().and_then(Rc::get_mut).map(|s| std::mem::take(&mut s.texts)).unwrap_or_default()
+    }
 }
 
 enum Step { Asked(Client, Asked), Answered(Option<Client>) }
@@ -1066,6 +1075,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut between = None::<Box<Between>>;
+    let mut texts = crate::vars::Lent::default();
     let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some(), crate::tls::over_quic(ssl.as_deref())));
     let mut owned = config;
     let (mut timer, mut scan) = (crate::stream::Timer::default(), Scan::default());
@@ -1173,13 +1183,13 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         }
         drop(known);
         if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
-        let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between };
+        let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between, texts };
         let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase };
         lend_timer(&mut timer);
         let Some(client) = Turns::begin(client, asked).answer().await else { return };
         borrow_timer(&mut timer);
         (owned, stream, buf, ssl, fresh, origin) = (client.config, client.stream, client.buf, client.addrs.3, client.fresh, client.origin);
-        (nodelay, idle, between) = (client.nodelay, client.idle, client.between);
+        (nodelay, idle, between, texts) = (client.nodelay, client.idle, client.between, client.texts);
     }
 }
 
@@ -1194,7 +1204,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
     let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase };
     let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some(), crate::tls::over_quic(addrs.3.as_deref())));
-    Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, between: None }, asked))
+    Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, between: None, texts: Default::default() }, asked))
 }
 
 pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) {
@@ -1209,7 +1219,10 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, nodelay: undelayed, to_https, .. },
         Asked { default, end, ends, overflowed, mut room, gone, started, pipelined, mut phase },
     ) = std::future::poll_fn(|_| match steps.take() {
-        Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
+        Some(Step::Asked(mut client, asked)) => {
+            spare.set_texts(std::mem::take(&mut client.texts));
+            Poll::Ready((client, asked))
+        }
         other => { steps.set(other); Poll::Pending }
     }).await;
     let _busy = fresh.take().unwrap_or_else(Busy::new);
@@ -1433,7 +1446,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         spare.give_back(r.shared);
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
     }
-    Some(Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between: after })
+    Some(Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between: after, texts: spare.texts() })
 }
 
 #[derive(Default)]
@@ -3077,7 +3090,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, counted: to.shared.counted.clone(), held: to.shared.held.clone(), id: to.shared.id.clone(), vars: to.shared.vars.clone(), client: to.shared.client.clone(), realip: to.shared.realip.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, counted: to.shared.counted.clone(), held: to.shared.held.clone(), id: to.shared.id.clone(), texts: to.shared.texts.clone(), vars: to.shared.vars.clone(), client: to.shared.client.clone(), realip: to.shared.realip.clone(), subrequest: true, depth: to.shared.depth.saturating_add(1), ..Default::default() };
     let sub = Request {
         line: lent(&to.line), method: lent("GET"), host: to.host.as_deref().map(lent), target: lent(target), uri: lent(uri), headers: to.headers.clone(),
         server_name: to.server_name.clone(), peer: to.peer.clone(), local: to.local, started: to.started, pipelined: to.pipelined, connected: to.connected, requests: to.requests,
@@ -4434,7 +4447,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 };
                 loop {
                     while !over {
-                        let opened = if owed != (0, 0) || said != (0, 0) || crate::fastcgi::next(&buf).is_err() || matches!(crate::fastcgi::head(&out), Ok(Some(_))) { None } else { crate::fastcgi::sizes(&buf, crate::fastcgi::STDERR) };
+                        let mut opened = if owed != (0, 0) || said != (0, 0) { None } else { crate::fastcgi::sizes(&buf, crate::fastcgi::STDERR).filter(|_| crate::fastcgi::next(&buf).is_ok()) };
+                        if opened.is_some() {
+                            if parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
+                            if parsed.is_some() { opened = None; }
+                        }
                         if let Some(sizes) = opened {
                             said = sizes;
                             drained += 8;
@@ -4492,8 +4509,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                         buf.drain(..total);
                         over = kind == crate::fastcgi::END_REQUEST;
                     }
-                    let waits = |out: &[u8]| !level.fastcgi_keep_conn && matches!(crate::fastcgi::head(out), Ok(Some(h)) if !unbuffered(&h.0));
-                    if over && !(sending && waits(&out)) { headed = false; return Ok(true) }
+                    if over && sending && parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
+                    let waits = sending && !level.fastcgi_keep_conn && parsed.as_ref().is_some_and(|h| !unbuffered(&h.0));
+                    if over && !waits { headed = false; return Ok(true) }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
                     if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuse(h, &seen)); }
@@ -4599,6 +4617,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if r.method != "HEAD" && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect") && !ignored("x-accel-redirect")) { seen.count([after, received as u64, wrote.get()]); }
         if level.fastcgi_keep_conn && whole && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
         broken = invalid.filter(|_| !stalled && (r.method != "HEAD" || stored.is_some() && refused != Some(true))).map(|why| (why, drained));
+        recycle(buf);
         break (out, headers, (at, status), i, None, None);
     };
     recycle_asked(req);
