@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_is_not_answered_when_another_handler_or_an_access_rule_may_answer() {
-        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "set $memcached_key $uri; memcached_pass 127.0.0.1:81;", "stub_status;", "empty_gif;", "flv;", "mp4;", "gzip_static on;", "deny all;", "auth_basic a; auth_basic_user_file f;", "root /$request_id;"] {
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "set $memcached_key $uri; memcached_pass 127.0.0.1:81;", "stub_status;", "empty_gif;", "gzip_static on;", "deny all;", "auth_basic a; auth_basic_user_file f;", "root /$request_id;"] {
             assert_eq!(followed_with(&format!("location = /no {{ {inner} }}"), "/no", Some(&[("/", true)])).0, "location /no", "{inner}");
         }
         assert_eq!(followed_with("location / { random_index on; }", "/no/", Some(&[("/", true)])).0, "location /");

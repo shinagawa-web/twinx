@@ -31,8 +31,7 @@ pub fn handled<K: Kind>(level: &LevelOf<K>, method: &str, uri: &str) -> bool {
 
 pub fn ends_static<K: Kind>(level: &LevelOf<K>, method: &str, uri: &str) -> bool {
     let guarded = !level.access.is_empty() || level.auth_basic.is_some() || level.auth_request.is_some();
-    let other = level.mp4 || level.flv || level.gzip_static.is_some();
-    read(level, method) && !guarded && !other && !(level.random_index && uri.ends_with('/'))
+    read(level, method) && !guarded && level.gzip_static.is_none() && !(level.random_index && uri.ends_with('/'))
 }
 
 #[cfg(test)]

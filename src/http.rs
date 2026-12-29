@@ -3699,7 +3699,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, client: Option<&mut Str
             return (Box::new(resp), found);
         }
         None if in_slices(level) => Box::pin(sliced(level, r, prefix, false)).await,
-        None => handled(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
+        None => handled(level, r, prefix, client, || dav(level, r, prefix).unwrap_or_else(|| file(level, r, prefix))).await,
     };
     (Box::new(resp), None)
 }
@@ -5486,10 +5486,7 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
         resp.headers.insert(given.unwrap_or(resp.headers.len()), ("Content-Range".into(), format!("bytes {start}-{}/{len}", end - 1).into()));
         match &mut resp.file {
             Some(file) => {
-                let lead = resp.lead.len() as u64;
-                (file.start, file.len) = (file.start + start.saturating_sub(lead), end.saturating_sub(lead) - start.saturating_sub(lead));
-                resp.lead.truncate(end.min(lead) as usize);
-                resp.lead.drain(..start.min(lead) as usize);
+                (file.start, file.len) = (file.start + start, end - start);
             }
             None if resp.told.is_some() => resp.told = Some(Some((end - start) as usize)),
             None if resp.rest.is_some() => if let Some(rest) = &mut resp.rest { rest.only(start as usize, end as usize); },
@@ -5501,9 +5498,8 @@ fn range(r: &Request, level: &Level, resp: &mut Response) {
     let ctype = resp.ctype.as_ref().map_or_else(String::new, |t| format!("Content-Type: {t}\r\n"));
     let head = |start: u64, end: u64| format!("\r\n--{boundary}\r\n{ctype}Content-Range: bytes {start}-{}/{len}\r\n\r\n", end - 1);
     if let Some(file) = &mut resp.file {
-        let (from, lead) = (file.start, std::mem::take(&mut resp.lead));
-        let past = |at: u64| at.saturating_sub(lead.len() as u64);
-        let mut parts = ranges.into_iter().map(|(start, end)| ([head(start, end).as_bytes(), &lead[(start - past(start)) as usize..(end - past(end)) as usize]].concat(), from + past(start), past(end) - past(start)));
+        let from = file.start;
+        let mut parts = ranges.into_iter().map(|(start, end)| (head(start, end).into_bytes(), from + start, end - start));
         if let Some(first) = parts.next() { (resp.lead, file.start, file.len) = first; }
         resp.parts = parts.chain([(format!("\r\n--{boundary}--\r\n").into_bytes(), 0, 0)]).collect();
         resp.ctype = Some(format!("multipart/byteranges; boundary={boundary}").into());
@@ -6570,83 +6566,6 @@ fn beneath(r: &Request, name: &str) -> Option<Box<(String, Goal)>> {
 
 fn with_args(r: &Request, uri: String) -> Option<Box<(String, Goal)>> {
     Some(Box::new((format!("{uri}{}", args(r)), Goal::Uri(uri))))
-}
-
-fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
-    if !level.mp4 { return None }
-    if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
-    if r.uri.ends_with('/') { return None }
-    let path = file_path(level, r, prefix);
-    let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
-    let arg = |name: &str| Template::requested(r, &format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
-    let mut start = if args(r).is_empty() { None } else { arg("start") };
-    let mut length = 0;
-    if let Some(end) = arg("end").filter(|e| *e > 0 && !args(r).is_empty()) {
-        let from = *start.get_or_insert(0);
-        if end > from { length = end - from }
-    }
-    start = start.filter(|s| *s >= 0);
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut lead, mut data) = (Vec::new(), (0, meta.len()));
-    if let Some(start) = start {
-        let asked = crate::mp4::Asked { start: start as u64, length: length as u64, buffer_size: level.mp4_buffer_size, max_buffer_size: level.mp4_max_buffer_size, start_key_frame: level.mp4_start_key_frame };
-        match crate::mp4::cut(&file, meta.len(), &path_text(&path), &asked) {
-            Ok(None) => {}
-            Ok(Some(cut)) => (lead, data) = (cut.head, cut.data),
-            Err(msg) => {
-                error_log(level, r, &msg);
-                return Some(special(500));
-            }
-        }
-    }
-    let (from, to) = data;
-    let len = lead.len() as u64 + to - from;
-    let ctype = content_type(level, exten(&r.uri));
-    let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
-    if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
-    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0 }));
-    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, single_range: start.is_some(), ..Response::default() })
-}
-
-fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(crate::ofc::Handle, std::fs::Metadata), Response>> {
-    match opened(level, r, path) {
-        Ok((file, meta)) => {
-            r.shared.root_tested.set(true);
-            meta.is_file().then_some(Ok((file, meta)))
-        }
-        Err(e) => {
-            let (code, severity) = match e.raw_os_error().unwrap_or(0) {
-                libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
-                libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
-                _ => (500, "crit"),
-            };
-            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path_text(&path), os_error(&e)), ""); }
-            Some(Err(special(code)))
-        }
-    }
-}
-
-const FLV_HEADER: &[u8] = b"FLV\x01\x05\0\0\0\x09\0\0\0\0";
-
-fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
-    if !level.flv { return None }
-    if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
-    if r.uri.ends_with('/') { return None }
-    let path = file_path(level, r, prefix);
-    let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
-    let size = meta.len();
-    let start = if args(r).is_empty() { None } else { Template::requested(r, "$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
-    let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
-    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (lead, from) = start.map_or((Vec::new(), 0), |start| (FLV_HEADER.to_vec(), start));
-    let len = lead.len() as u64 + size - from;
-    let ctype = content_type(level, exten(&r.uri));
-    let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
-    if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
-    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0 }));
-    Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
 pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
@@ -14259,24 +14178,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
-    fn ranges_count_the_bytes_before_the_file() {
-        let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
-        std::fs::write(&path, b"..0123456789").unwrap();
-        for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
-            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0 }));
-            let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
-            let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
-            range(&r, &Level::default(), &mut resp);
-            let length = resp.len();
-            load(&r, &Level::default(), &mut resp);
-            let body = String::from_utf8_lossy(&resp.body).into_owned();
-            let parts: Vec<_> = body.split("\r\n\r\n").skip(1).map(|p| p.split("\r\n").next().unwrap()).collect();
-            assert_eq!((resp.status, resp.body.len(), parts), (206, length, wanted.to_vec()), "{body}");
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
     fn etag_match_compares_the_whole_etag_at_each_position() {
         for (list, etag, weak, strong) in [
             ("\"a,b\"", "\"a,b\"", true, true),
@@ -16086,28 +15987,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(log.contains(&format!("open() \"{}/m/localhost\" failed (2: No such file or directory)", dir.display())));
         assert_eq!(log.lines().count(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("c.log")).unwrap(), "");
-    }
-
-    #[test]
-    fn flv_sends_from_start_after_a_header() {
-        let dir = std::env::temp_dir().join(format!("twinx-flv-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("d")).unwrap();
-        std::fs::write(dir.join("v.flv"), "0123456789").unwrap();
-        let text = format!("http {{ server {{ root {d}; location / {{ flv; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let s = &config.servers[0];
-        let answer = |line: &str| {
-            let (_, r) = request(&format!("{line} HTTP/1.0\n\n"));
-            block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0
-        };
-        let cut = answer("GET /v.flv?start=7");
-        assert_eq!((cut.status, &cut.lead[..], cut.file.as_ref().map(|f| (f.start, f.len))), (200, FLV_HEADER, Some((7, 3))));
-        for whole in ["GET /v.flv", "GET /v.flv?start=10", "GET /v.flv?start=x", "GET /v.flv?start=0"] {
-            let resp = answer(whole);
-            assert_eq!((resp.status, resp.file.as_ref().map(|f| f.len)), (200, Some(10)), "{whole}");
-        }
-        assert_eq!(answer("POST /v.flv").status, 405);
-        assert_eq!(answer("GET /none.flv").status, 404);
     }
 
     #[test]
