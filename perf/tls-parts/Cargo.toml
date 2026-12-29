@@ -1,0 +1,15 @@
+[package]
+name = "tls-parts"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "zlib"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
