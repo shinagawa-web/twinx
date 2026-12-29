@@ -5,7 +5,7 @@ use crate::backtrack::Steps;
 use crate::conf::OpOf;
 use crate::conf::kind::{Kind, Plain};
 use crate::conf::LevelOf;
-use crate::pattern::{Captures, Failed, Regex};
+use crate::pattern::{BytesCaptures, BytesRegex, Captures, Failed, Regex};
 use crate::rewrite::{Condition, Flag, Rewrite};
 use crate::vars::{Part, Template, Var, bytes, push_text, raw, text};
 use crate::written::Written;
@@ -27,6 +27,7 @@ pub trait Env: Values {
     fn set_var(&mut self, name: &str, value: Value);
     fn set_text(&mut self, name: &str, value: String) { self.set_var(name, Value::Known(bytes(&value))) }
     fn set_captures(&mut self, captures: Vec<(String, Vec<u8>)>);
+    fn located(&mut self, re: &BytesRegex, caps: &BytesCaptures) { self.set_captures(caps.named(re)) }
     fn matched(&mut self, re: &Regex, caps: &Captures) {
         let at = |i: usize| bytes(&caps.get(i));
         let mut captures: Vec<(String, Vec<u8>)> = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();

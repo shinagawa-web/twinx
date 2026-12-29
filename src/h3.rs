@@ -1374,7 +1374,7 @@ impl Parts {
     }
 
     fn len(&self) -> usize {
-        self.first.iter().chain(&self.rest).map(|p| p.data.len()).sum()
+        self.first.iter().chain(&self.rest).map(|p| p.data.len() + p.plain.as_ref().map_or(0, |f| f.left() as usize)).sum()
     }
 }
 
@@ -1393,6 +1393,8 @@ struct Turns {
     reading: crate::stream::Bell,
     sending: Arc<std::sync::OnceLock<crate::http::Answering>>,
 }
+
+const FILE_PIECE: usize = 65536;
 
 enum Next { Part(Part), Reset(u32), Over }
 
@@ -1425,8 +1427,9 @@ impl Turns {
             };
             self.started.set(true);
             let len = part.data.len();
-            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum();
-            let mut out = Vec::with_capacity(room);
+            let mut plain = part.plain;
+            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum::<usize>();
+            let mut out = Vec::with_capacity(room + plain.as_ref().map_or(0, |f| framed(f.left() as usize).min(FILE_PIECE)));
             let mut payload = len + part.hints.iter().map(Vec::len).sum::<usize>();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = part.head {
@@ -1444,22 +1447,45 @@ impl Turns {
             count.add(out.len(), payload);
             let ended = part.ended;
             drop(part.data);
-            let (mut left, mut untold, mut out) = (out.len(), len, [out.into()]);
-            while left > 0 {
-                let wrote = match self.within(send.write_chunks(&mut out), left, buffer).await {
-                    Some(Ok(wrote)) => wrote.bytes,
-                    Some(Err(_)) => return,
-                    None => {
-                        let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
-                        if let Some(sending) = self.sending.get() { sending.timed_out(named); }
-                        return
-                    }
-                };
-                left -= wrote;
-                let told = wrote.min(untold);
-                untold -= told;
-                if told > 0 { taken.add(told); }
+            if let Some(plain) = &plain {
+                let before = out.len();
+                varint(&mut out, DATA);
+                varint(&mut out, plain.left());
+                count.add(out.len() - before, 0);
             }
+            let (mut untold, mut ahead) = (len, out.len());
+            loop {
+                if let Some(plain) = &mut plain {
+                    if let Some(code) = self.reset.take() { let _ = send.reset(code.into()); return }
+                    let room = out.capacity() - out.len();
+                    let read = if plain.gone() { None } else { plain.read(&mut out, room) };
+                    let Some(n) = read else { let _ = send.reset(INTERNAL_ERROR.into()); return };
+                    count.add(n, n);
+                }
+                let unread = plain.as_ref().map_or(0, |f| f.left() as usize);
+                let (mut left, mut chunks) = (out.len(), [out.into()]);
+                while left > 0 {
+                    let wrote = match self.within(send.write_chunks(&mut chunks), left + unread, buffer).await {
+                        Some(Ok(wrote)) => wrote.bytes,
+                        Some(Err(_)) => return,
+                        None => {
+                            let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
+                            if let Some(sending) = self.sending.get() { sending.timed_out(named); }
+                            return
+                        }
+                    };
+                    left -= wrote;
+                    let told = wrote.min(untold);
+                    untold -= told;
+                    if told > 0 { taken.add(told); }
+                    let head = wrote.min(ahead);
+                    ahead -= head;
+                    if let Some(plain) = &plain { plain.sent(wrote - head); }
+                }
+                if unread == 0 { break }
+                out = Vec::with_capacity(unread.min(FILE_PIECE));
+            }
+            if let Some(plain) = plain { plain.finish(); }
             match ended {
                 Some(Ended::Whole(_)) => return,
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
