@@ -15,6 +15,8 @@ const NAMES: &[&str] = &[
 pub struct Short {
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
+    body: usize,
+    streamed: Mutex<(i64, crate::h3::Ready)>,
 }
 
 impl Short {
@@ -41,7 +43,22 @@ impl Short {
         head += "\r\n";
         let mut answer = crate::vars::bytes(&head);
         answer.extend(crate::vars::bytes(text));
-        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)) })
+        Some(Short { date_at, body: crate::vars::bytes(text).len(), answer: Mutex::new((i64::MIN, answer)), streamed: Mutex::default() })
+    }
+
+    #[cfg(test)]
+    pub fn used_over_h3(&self) -> bool { std::mem::take(&mut self.streamed.lock().unwrap().0) != 0 }
+
+    pub fn streamed(&self) -> crate::h3::Ready {
+        let now = crate::clock::seconds();
+        let mut kept = self.streamed.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0 != now || kept.1.is_empty() {
+            let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
+            let (head, body) = answer.1.split_at(answer.1.len() - self.body);
+            *kept = (now, crate::h3::Ready::of(&head[..head.len() - 4], body));
+        }
+        kept.1.clone()
     }
 
     fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(usize, Vec<u8>)> {
@@ -72,12 +89,44 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
 pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
     if buf.len() > header_buffer { return None }
     let (path, host) = asked(buf)?;
+    placed(config, (listen, false), path, host).map(|(_, level, short)| (level, short))
+}
+
+pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
+    route::on_address(config, &listen, true).is_some() && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+}
+
+pub fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Short> {
+    let (mut own, mut seen, mut count) = ([None; 4], 0u32, 0);
+    for (name, value) in fields {
+        count += 1;
+        if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
+        if let Some(name) = name.strip_prefix(b":") {
+            let at = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)?;
+            if count > 4 || own[at].replace(value).is_some() { return None }
+            continue;
+        }
+        if own.contains(&None) { return None }
+        if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { continue }
+        let known = NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1)?;
+        if seen & 1 << known != 0 && name != b"cookie" { return None }
+        seen |= 1 << known;
+    }
+    let [Some(b"GET"), Some(b"http" | b"https"), Some(path), Some(host)] = own else { return None };
+    let (path, rest) = target(path)?;
+    if !rest.is_empty() { return None }
+    let size = size + 4 * count + 32;
+    let (server, _, short) = placed(config, (listen, true), path, plain_host(host)?)?;
+    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0).then_some(short)
+}
+
+fn placed<'a>(config: &'a Config, (listen, quic): (SocketAddr, bool), path: &str, host: &str) -> Option<(&'a Server, &'a Level, &'a Short)> {
     let steps = Steps::default();
-    let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
+    let (server, captures, failed) = server(config, listen, quic, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
-    Some((level, level.short.as_deref()?))
+    Some((server, level, level.short.as_deref()?))
 }
 
 fn asked(buf: &[u8]) -> Option<(&str, &str)> {
@@ -126,7 +175,7 @@ fn target(rest: &[u8]) -> Option<(&str, &[u8])> {
     let (path, after) = rest.split_at(end);
     if dot || path.first() != Some(&b'/') { return None }
     let args = match after.strip_prefix(b"?") {
-        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c)))?..],
+        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c))).unwrap_or(args.len())..],
         None => after,
     };
     Some((std::str::from_utf8(path).ok()?, args))

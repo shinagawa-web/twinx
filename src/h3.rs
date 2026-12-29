@@ -865,6 +865,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     });
     let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), since: Cell::new(crate::clock::tick_instant()), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
     let (mut number, mut next) = (0, 0);
+    let shorts = Shorts::of(&config, listen);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     let mut unused = std::pin::pin!(active.unused(level.keepalive_timeout));
     loop {
@@ -876,17 +877,43 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
             () = std::future::ready(()), if crate::http::shutting() => break,
             () = &mut unused => return conn.close(NO_ERROR.into(), b"keepalive timeout"),
         };
-        let Ok((send, recv)) = accepted else { return };
+        let Ok((mut send, mut recv)) = accepted else { return };
         number += 1;
         let index = u64::from(recv.id()) >> 2;
         next = next.max(index + 1);
         let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
         seat.idle(false);
+        let mut early = Early::default();
+        if let Some(shorts) = shorts.as_ref().filter(|_| !last) {
+            match shorts.answer(&mut send, &mut recv, &session).await {
+                Ok(left) if left.is_empty() => {
+                    active.unheard.borrow_mut().add(send.stopped());
+                    active.count.set(active.count.get() - 1);
+                    if active.count.get() == 0 { seat.idle(true); }
+                    active.since.set(crate::clock::tick_instant());
+                    continue;
+                }
+                Ok(left) => {
+                    let (active, seat, stopped) = (active.clone(), seat.clone(), send.stopped());
+                    crate::clock::spawn_local(async move {
+                        let _ = send.write_chunk(left).await;
+                        drop(send);
+                        active.unheard.borrow_mut().add(stopped);
+                        active.count.set(active.count.get() - 1);
+                        if active.count.get() == 0 { seat.idle(true); }
+                        active.since.set(crate::clock::tick_instant());
+                        active.done.ring();
+                    });
+                    continue;
+                }
+                Err(read) => early = read,
+            }
+        }
         let (from, session, active, seat) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone(), seat.clone());
         let stopped = send.stopped();
         crate::clock::begin(Box::pin(async move {
-            request((send, recv), from, &session, (connected, number)).await;
+            request((send, recv), from, &session, (connected, number), early).await;
             active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
             if active.count.get() == 0 { seat.idle(true); }
@@ -990,13 +1017,15 @@ fn recycle_small(mut buf: Vec<u8>) {
     HEADS.with_borrow_mut(|spare| if (256..=2048).contains(&buf.capacity()) && spare.len() < 64 { spare.push(buf) });
 }
 
-async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64)) {
+async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64), early: Early) {
     let conn = &session.conn;
     let sid = u64::from(recv.id());
-    let mut frames = Frames { buf: small(), count: session.count.clone(), ..Frames::default() };
+    let mut frames = Frames { buf: if early.read.capacity() == 0 { small() } else { early.read }, reset: early.reset, count: session.count.clone(), ..Frames::default() };
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session);
-    let mut wait = Wait::default();
+    let mut wait = Wait { heard: frames.buf.len(), ..Wait::default() };
+    session.count.add(wait.heard, 0);
+    if wait.heard > 0 && session.count.flooded() { return session.flooded(" while reading client request", None) }
     let (block, over, seen) = loop {
         let read = read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await;
         if matches!(&read, Err(broken) if !matches!(broken, Broken::Blocked(_) | Broken::Flood)) { session.count.add(0, spelled(&scan.seen(&frames.buf))); }
@@ -1174,6 +1203,81 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     tokio::join!(biased; exchanging, reading, writing);
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Ready { bytes: bytes::Bytes, payload: usize }
+
+impl Ready {
+    pub(crate) fn is_empty(&self) -> bool { self.bytes.is_empty() }
+
+    pub(crate) fn of(head: &[u8], body: &[u8]) -> Ready {
+        let Some((status, headers)) = crate::h2::answer_head(head) else { return Ready::default() };
+        let block = encode(status, &headers);
+        let mut bytes = Vec::with_capacity(framed(block.len()) + framed(body.len()));
+        frame(&mut bytes, HEADERS, &block);
+        frame(&mut bytes, DATA, body);
+        Ready { bytes: bytes.into(), payload: block.len() + body.len() }
+    }
+}
+
+#[derive(Default)]
+struct Early { read: Vec<u8>, reset: bool }
+
+struct Shorts { header_buffer: usize, stream_buffer: u64 }
+
+impl Shorts {
+    fn of(config: &Config, listen: SocketAddr) -> Option<Shorts> {
+        let level = &crate::http::default_of(config, listen, true).level;
+        crate::http::short::over_h3(config, listen).then(|| Shorts { header_buffer: level.header_buffer, stream_buffer: level.http3_stream_buffer_size })
+    }
+
+    async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, session: &Session) -> Result<bytes::Bytes, Early> {
+        let mut early = Early { read: small(), reset: false };
+        if !whole(recv, &mut early).await { return Err(early) }
+        let Some((ready, required, spelled)) = self.found(&early.read, session) else { return Err(early) };
+        let length = ready.bytes.len();
+        let mut out = [ready.bytes];
+        let wrote = std::future::poll_fn(|cx| Poll::Ready(matches!(std::pin::pin!(send.write_chunks(&mut out)).poll(cx), Poll::Ready(Ok(_))))).await;
+        if !wrote { return Err(early) }
+        session.count.add(early.read.len(), spelled);
+        session.count.add(length, ready.payload);
+        recycle_small(early.read);
+        session.decoded(required, recv.id().into());
+        crate::shm::count(crate::shm::Stat::Requests);
+        let [left] = out;
+        Ok(left)
+    }
+
+    fn found(&self, read: &[u8], session: &Session) -> Option<(Ready, u64, usize)> {
+        let mut at = 0;
+        let (_, length) = read_varint(read, &mut at).zip(read_varint(read, &mut at))?;
+        let block = &read[at..];
+        let (number, size) = session.limits;
+        if length != block.len() as u64 || block.len() > size || session.count.flooded_with(read.len()) { return None }
+        let table = session.table.borrow();
+        let (required, base, at) = table.prefix(block).ok()?;
+        if required > table.inserted() { return None }
+        let fields = table.fields(block, at, base, size, number * size).ok()?;
+        if fields.bytes.len() > number * size { return None }
+        let ready = crate::http::short::found_h3(&session.config, session.addrs.0, self.header_buffer, (fields.fields(), fields.bytes.len()))?.streamed();
+        (!ready.is_empty() && ready.bytes.len() as u64 <= self.stream_buffer).then(|| (ready, required, spelled(&fields)))
+    }
+}
+
+async fn whole(recv: &mut RecvStream, Early { read, reset }: &mut Early) -> bool {
+    std::future::poll_fn(|cx| loop {
+        let chunk = std::pin::pin!(recv.read_chunk(usize::MAX, true)).poll(cx);
+        match chunk {
+            Poll::Ready(Ok(Some(chunk))) => read.extend_from_slice(&chunk.bytes),
+            Poll::Ready(Ok(None)) => return Poll::Ready(read.first() == Some(&(HEADERS as u8))),
+            Poll::Ready(Err(quinn::ReadError::Reset(_))) => { *reset = true; return Poll::Ready(false) }
+            _ => return Poll::Ready(false),
+        }
+        let mut at = 0;
+        let ends = read_varint(read, &mut at).zip(read_varint(read, &mut at));
+        if !ends.is_some_and(|(kind, length)| kind == HEADERS && length == (read.len() - at) as u64) { return Poll::Ready(false) }
+    }).await
+}
+
 #[derive(Default)]
 struct Wait { until: Option<tokio::time::Instant>, heard: usize }
 
@@ -1345,6 +1449,7 @@ impl Turns {
 }
 
 async fn finished(recv: &mut RecvStream, frames: &mut Frames) -> bool {
+    if frames.reset { return false }
     tokio::select! {
         biased;
         chunk = recv.read_chunk(usize::MAX, true) => match chunk {
@@ -1525,7 +1630,11 @@ impl Count {
     }
 
     fn flooded(&self) -> bool {
-        self.total.get() / 8 > self.payload.get() + UNPAID_ALLOWANCE
+        self.flooded_with(0)
+    }
+
+    fn flooded_with(&self, more: usize) -> bool {
+        (self.total.get() + more as u64) / 8 > self.payload.get() + UNPAID_ALLOWANCE
     }
 }
 
@@ -1609,6 +1718,7 @@ async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Opti
 async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'_>, (session, wait): (&Session, &mut Wait)) -> Result<(u64, Vec<u8>), Broken> {
     loop {
         if let Some(next) = frames.next(&mut Some(&mut *scan), true) { return next }
+        if frames.reset { return Err(Broken::Reset) }
         let chunk = tokio::select! {
             biased;
             chunk = recv.read_chunk(usize::MAX, true) => chunk,
@@ -1803,14 +1913,17 @@ impl Session {
         let (required, base, at) = self.table.borrow().prefix(block).map_err(Broken::Field)?;
         if !self.wait(required, recv, wait).await? { return Ok(None) }
         let fields = self.table.borrow().fields(block, at, base, self.limits.1, self.limits.0 * self.limits.1).map_err(Broken::Field)?;
-        if required > 0 {
-            let mut out = Vec::new();
-            write_integer(&mut out, 0x80, 7, sid as usize);
-            self.instruct(&out);
-            let mut table = self.table.borrow_mut();
-            table.acked = table.acked.max(required);
-        }
+        self.decoded(required, sid);
         Ok(Some(fields))
+    }
+
+    fn decoded(&self, required: u64, sid: u64) {
+        if required == 0 { return }
+        let mut out = Vec::new();
+        write_integer(&mut out, 0x80, 7, sid as usize);
+        self.instruct(&out);
+        let mut table = self.table.borrow_mut();
+        table.acked = table.acked.max(required);
     }
 }
 
@@ -2881,6 +2994,111 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(*got.borrow(), Some((true, true)));
+    }
+
+    fn quiet(dir: &std::path::Path, http: &str, location: &str) -> Arc<Config> {
+        let text = format!("events {{ }} http {{ access_log off; ssl_reject_handshake on; {http} server {{ listen 127.0.0.1:1 quic; location / {{ {location} }} }} }}");
+        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
+    }
+
+    fn undated(mut answer: Vec<u8>) -> Vec<u8> {
+        for ago in 0..5 {
+            let mut date = Vec::new();
+            write_prefixed(&mut date, crate::expires::http_date(crate::clock::seconds() - ago).as_bytes(), false, (0, 0x80, 7));
+            if let Some(at) = answer.windows(date.len()).position(|w| w == date) { answer.splice(at..at + date.len(), *b"date"); }
+        }
+        answer
+    }
+
+    async fn answers(conn: &Connection, asked: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut streams = Vec::new();
+        for asked in asked {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(asked).await.unwrap();
+            send.finish().unwrap();
+            streams.push(recv);
+        }
+        let mut answers = Vec::new();
+        for mut recv in streams {
+            answers.push(undated(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap()));
+        }
+        answers
+    }
+
+    #[test]
+    fn a_text_is_answered_alike_on_the_short_and_the_usual_path() {
+        let long = "x".repeat(1200);
+        let data = |head: Vec<u8>| { let mut out = head; frame(&mut out, DATA, b"four"); out };
+        let of = |fields: &[(&str, &str)]| {
+            let mut block = vec![0, 0];
+            for (n, v) in fields { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            out
+        };
+        let cases = [
+            (head("/", &[]), true), (head("/a?b=c", &[("user-agent", "x"), ("cookie", "a=b"), ("cookie", "c=d"), ("priority", "u=1")]), true),
+            (head("/", &[("x-any", "1")]), false), (head("/", &[("host", "localhost")]), false), (head("/", &[("user-agent", &long)]), false),
+            (head("/", &[(":method", "GET")]), false), (head("/%41", &[]), false), (data(head("/", &[])), false),
+            (of(&[(":method", "HEAD"), (":scheme", "https"), (":path", "/"), (":authority", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":authority", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("accept", "x"), (":authority", "a")]), false),
+        ];
+        let dir = std::env::temp_dir();
+        for lines in ["return 200 ok;", "add_header X-A 1; add_header Connection close; server_tokens off; return 404 none;", "types { } default_type a/b; return 503 busy;"] {
+            let mut got = Vec::new();
+            for before in ["", "set $x 1;"] {
+                let config = quiet(&dir, "", &format!("{before} {lines}"));
+                let (kept, seen, cases) = (config.clone(), Rc::new(RefCell::new(Vec::new())), &cases);
+                let answered = seen.clone();
+                over_quic(config, |conn| async move {
+                    for (asked, takes) in cases {
+                        let answer = answers(&conn, std::slice::from_ref(asked)).await;
+                        let used = kept.servers[0].locations[0].level.short.as_ref().is_some_and(|s| s.used_over_h3());
+                        assert_eq!(used, *takes && before.is_empty(), "{lines} {asked:?}");
+                        answered.borrow_mut().extend(answer);
+                    }
+                });
+                got.push(seen.take());
+            }
+            assert!(got[0].iter().all(|a| !a.is_empty()));
+            assert_eq!(got[0], got[1], "{lines}");
+        }
+    }
+
+    #[test]
+    fn the_last_request_of_a_connection_takes_the_usual_path() {
+        let config = quiet(&std::env::temp_dir(), "keepalive_requests 2;", "return 200 ok;");
+        let kept = config.clone();
+        over_quic(config, |conn| async move {
+            for short in [true, false] {
+                assert!(!answers(&conn, &[head("/", &[])]).await[0].is_empty());
+                assert_eq!(kept.servers[0].locations[0].level.short.as_ref().unwrap().used_over_h3(), short);
+            }
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await.unwrap();
+            assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
+        });
+    }
+
+    #[test]
+    fn a_text_longer_than_the_window_of_the_client_arrives_whole() {
+        let text = "x".repeat(4000);
+        over_quic(quiet(&std::env::temp_dir(), "", &format!("return 200 {text};")), |conn| async move {
+            conn.set_receive_window(100u32.into());
+            for answer in answers(&conn, &vec![head("/", &[]); 20]).await { assert!(answer.ends_with(text.as_bytes())); }
+        });
+    }
+
+    #[test]
+    fn a_stream_reset_while_the_short_path_reads_it_is_reset_in_turn() {
+        over_quic(quiet(&std::env::temp_dir(), "", "return 200 ok;"), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/", &[])).await.unwrap();
+            send.reset(0x010c_u32.into()).unwrap();
+            let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_chunk(usize::MAX, true)).await;
+            assert!(matches!(reset, Ok(Err(quinn::ReadError::Reset(code))) if u64::from(code) == u64::from(NO_ERROR)), "{reset:?}");
+        });
     }
 
     #[test]

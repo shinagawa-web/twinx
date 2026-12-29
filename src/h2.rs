@@ -649,7 +649,7 @@ fn own_to_a_connection(name: &[u8]) -> bool {
     ["connection", "keep-alive", "transfer-encoding"].iter().any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
 }
 
-fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
+pub(crate) fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let status = std::str::from_utf8(lines.next()?.split(|&c| c == b' ').nth(1)?).ok()?.parse().ok()?;
     let mut headers = Vec::new();
