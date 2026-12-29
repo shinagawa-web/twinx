@@ -811,6 +811,7 @@ def main():
     parser.add_argument("--twinx-label", help="what --twinx is, for the summary (default: the tag)")
     parser.add_argument("--base", help="a second twinx, measured in the same rounds")
     parser.add_argument("--base-label", help="what --base is, for the summary (default: base)")
+    parser.add_argument("--way", action="append", default=[], help="NAME=BINARY of one more server, measured in the same rounds")
     parser.add_argument("--group", help="only the scenarios of this group")
     parser.add_argument("--only", help="only the scenarios whose name this regular expression is found in")
     parser.add_argument("--scenario", action="append", help="only the scenario of this exact name; can be given more than once")
@@ -822,7 +823,9 @@ def main():
     if unknown:
         raise SystemExit("no such scenario: " + "; ".join(unknown))
 
-    binaries = {"nginx": args.nginx, **({"base": args.base} if args.base else {}), "twinx": args.twinx}
+    binaries = {"nginx": args.nginx, **({"base": args.base} if args.base else {}), "twinx": args.twinx,
+                **dict(way.split("=", 1) for way in args.way)}
+    PORTS.update({way.split("=", 1)[0]: 8180 + i for i, way in enumerate(args.way)})
     names = list(binaries)
 
     rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)

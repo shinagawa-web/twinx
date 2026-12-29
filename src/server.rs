@@ -1,15 +1,16 @@
 use std::io;
 use std::net::SocketAddrV4;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
+use std::rc::Rc;
 
 use rustix::buffer::spare_capacity;
 use rustix::event::{Timespec, epoll};
 use rustix::io::Errno;
-use rustix::net::{self, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, sockopt};
+use rustix::net::{self, AddressFamily, RecvAncillaryBuffer, RecvFlags, SendFlags, SocketFlags, SocketType, sockopt};
 use rustix::time::{ClockId, clock_gettime};
 
 use crate::answer::Answers;
-use crate::file::Files;
+use crate::file::{FileAnswer, Files, Way};
 use crate::request::{Reply, Request, parse};
 
 const LISTENER: u64 = u64::MAX;
@@ -24,6 +25,8 @@ struct Conn {
     fd: OwnedFd,
     input: Vec<u8>,
     output: Vec<u8>,
+    file: Option<FileAnswer>,
+    pinned: Option<Rc<Vec<u8>>>,
     requests: u32,
     nodelay: bool,
     peer_done: bool,
@@ -49,6 +52,8 @@ impl Conn {
             fd,
             input: Vec::new(),
             output: Vec::new(),
+            file: None,
+            pinned: None,
             requests: 0,
             nodelay: false,
             peer_done: false,
@@ -72,13 +77,33 @@ impl Conn {
         Sent::All
     }
 
+    fn send_file(&mut self, mut file: FileAnswer, scratch: &mut Vec<u8>) -> Sent {
+        self.pinned = file.pinned();
+        match file.send(&self.fd, scratch) {
+            Ok(()) => Sent::All,
+            Err(Errno::AGAIN) => {
+                self.file = Some(file);
+                Sent::Part
+            }
+            Err(_) => Sent::Failed,
+        }
+    }
+
+    fn drain_notices(&mut self) {
+        let flags = RecvFlags::ERRQUEUE | RecvFlags::DONTWAIT;
+        while net::recvmsg(&self.fd, &mut [], &mut RecvAncillaryBuffer::default(), flags).is_ok() {}
+    }
+
     fn answer(&mut self, data: &[u8], site: &mut Site) -> Option<Next> {
         let mut at = 0;
         while let Some((request, used)) = parse(&data[at..]) {
             at += used;
             self.requests += 1;
             let close = request.close || self.requests >= REQUESTS_PER_CONNECTION;
-            let sent = self.send(site.get(&request, close));
+            let sent = match site.file(&request, close) {
+                Some(file) => self.send_file(file, &mut site.scratch),
+                None => self.send(site.answers.get(request.reply, close, request.head_only)),
+            };
             self.closing = close;
             match sent {
                 Sent::All if close => return Some(Next::Close),
@@ -104,9 +129,13 @@ impl Conn {
     }
 
     fn drive(&mut self, buf: &mut Vec<u8>, site: &mut Site) -> Next {
-        if !self.output.is_empty() {
+        if !self.output.is_empty() || self.file.is_some() {
             let output = std::mem::take(&mut self.output);
-            match self.send(&output) {
+            let sent = match self.file.take() {
+                Some(file) => self.send_file(file, &mut site.scratch),
+                None => self.send(&output),
+            };
+            match sent {
                 Sent::All if self.closing => return Next::Close,
                 Sent::All => {}
                 Sent::Part => return Next::Write,
@@ -146,6 +175,7 @@ impl Conn {
 struct Site {
     answers: Answers,
     files: Files,
+    scratch: Vec<u8>,
 }
 
 impl Site {
@@ -154,13 +184,11 @@ impl Site {
         self.files.renew(second);
     }
 
-    fn get(&mut self, request: &Request, close: bool) -> &[u8] {
-        if request.reply == Reply::File
-            && let Some(answer) = self.files.get(request.path, close, request.head_only)
-        {
-            return answer;
+    fn file(&mut self, request: &Request, close: bool) -> Option<FileAnswer> {
+        if request.reply != Reply::File {
+            return None;
         }
-        self.answers.get(request.reply, close, request.head_only)
+        self.files.get(request.path, close, request.head_only)
     }
 }
 
@@ -225,6 +253,11 @@ impl Server {
 
     fn ready(&mut self, slot: usize, flags: epoll::EventFlags) -> io::Result<()> {
         let Some(conn) = &mut self.conns[slot] else { return Ok(()) };
+        let mut flags = flags;
+        if conn.pinned.is_some() && flags.contains(epoll::EventFlags::ERR) {
+            conn.drain_notices();
+            flags -= epoll::EventFlags::ERR;
+        }
         conn.peer_done |= flags.intersects(epoll::EventFlags::RDHUP | epoll::EventFlags::HUP | epoll::EventFlags::ERR);
         let write = match conn.drive(&mut self.buf, &mut self.site) {
             Next::Close => return self.close(slot),
@@ -279,19 +312,27 @@ impl Server {
     }
 }
 
-pub fn serve(addr: SocketAddrV4, root: Vec<u8>) -> io::Result<()> {
+fn listener(addr: SocketAddrV4) -> io::Result<OwnedFd> {
     let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
     let listener = net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, None)?;
     sockopt::set_socket_reuseaddr(&listener, true)?;
     net::bind(&listener, &addr)?;
     net::listen(&listener, BACKLOG)?;
+    Ok(listener)
+}
+
+pub fn serve(addr: SocketAddrV4, root: Vec<u8>, way: Way) -> io::Result<()> {
+    let listener = match way {
+        Way::Zerocopy => io::stdin().as_fd().try_clone_to_owned()?,
+        _ => listener(addr)?,
+    };
     let mut server = Server {
         epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
         listener,
         conns: Vec::new(),
         free: Vec::new(),
         buf: Vec::with_capacity(READ_SIZE),
-        site: Site { answers: Answers::new(now()), files: Files::new(root, now()) },
+        site: Site { answers: Answers::new(now()), files: Files::new(way, root, now()), scratch: Vec::new() },
         accept_paused: false,
     };
     server.listen()?;

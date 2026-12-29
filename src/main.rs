@@ -31,7 +31,8 @@ fn run() -> Result<(), String> {
     let path = format!("{prefix}/conf/nginx.conf");
     let conf = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let port = listen_port(&conf).ok_or_else(|| format!("{path}: no listen 127.0.0.1:PORT"))?;
-    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), root(&conf, &prefix).into_bytes()).map_err(|e| format!("port {port}: {e}"))
+    let way = file::Way::named()?;
+    server::serve(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), root(&conf, &prefix).into_bytes(), way).map_err(|e| format!("port {port}: {e}"))
 }
 
 fn main() -> ExitCode {
