@@ -15,6 +15,9 @@ const NAMES: &[&str] = &[
 pub struct Short {
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
+    body: Vec<u8>,
+    chunk: usize,
+    frames: Mutex<(i64, crate::h2::Ready)>,
 }
 
 impl Short {
@@ -39,8 +42,27 @@ impl Short {
         }
         head += "\r\n";
         let mut answer = crate::vars::bytes(&head);
-        answer.extend(crate::vars::bytes(text));
-        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)) })
+        let body = crate::vars::bytes(text).to_vec();
+        answer.extend(&body);
+        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)), body, chunk: level.http2_chunk_size, frames: Mutex::new((i64::MIN, crate::h2::Ready::default())) })
+    }
+
+    pub fn length(&self) -> usize { self.body.len() }
+
+    pub fn in_one_frame(&self) -> bool { self.body.len() <= self.chunk }
+
+    pub fn frames(&self, out: &mut Vec<u8>, sid: u32) -> bool {
+        let now = crate::clock::seconds();
+        let mut kept = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, ready) = &mut *kept;
+        if *at != now {
+            let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
+            let head = answer.1.len() - self.body.len() - 4;
+            *ready = crate::h2::Ready::of(&answer.1[..head], &self.body);
+            *at = now;
+        }
+        ready.write(out, sid)
     }
 
     fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(usize, Vec<u8>)> {
@@ -71,12 +93,44 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
 pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
     if buf.len() > header_buffer { return None }
     let (path, host) = asked(buf)?;
+    placed(config, listen, path, host).map(|(_, level, short)| (level, short))
+}
+
+pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
+    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.proxy_protocol)
+        && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+}
+
+pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Short> {
+    let (mut own, mut seen, mut count) = ([None; 4], 0u32, 0);
+    for (name, value) in fields {
+        count += 1;
+        if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
+        if let Some(name) = name.strip_prefix(b":") {
+            let at = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)?;
+            if own[at].replace(value).is_some() { return None }
+            continue;
+        }
+        if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { continue }
+        let known = NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1)?;
+        if seen & 1 << known != 0 && name != b"cookie" { return None }
+        seen |= 1 << known;
+    }
+    let [Some(b"GET"), Some(b"http" | b"https"), Some(path), Some(host)] = own else { return None };
+    let (path, rest) = target(path)?;
+    if !rest.is_empty() { return None }
+    let size = size + 4 * count + 32;
+    let (server, _, short) = placed(config, listen, path, plain_host(host)?)?;
+    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0 && http2(config, listen, server) && short.in_one_frame()).then_some(short)
+}
+
+fn placed<'a>(config: &'a Config, listen: SocketAddr, path: &str, host: &str) -> Option<(&'a Server, &'a Level, &'a Short)> {
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
-    Some((level, level.short.as_deref()?))
+    Some((server, level, level.short.as_deref()?))
 }
 
 fn asked(buf: &[u8]) -> Option<(&str, &str)> {
