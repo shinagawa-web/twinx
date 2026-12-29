@@ -12,13 +12,27 @@ const NAMES: &[&str] = &[
 ];
 
 #[derive(Debug)]
-pub enum Short { Text(Fixed), Proxy(Direct) }
+pub enum Short { Text(Fixed), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
 pub struct Direct { up: Arc<Upstream>, host: Vec<u8>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
-pub struct Ahead { pub up: Arc<Upstream>, pub tag: usize, pub conn: Conn, pub held: crate::upstream::Held }
+pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8> }
+
+pub struct Ahead {
+    pub(super) up: Arc<Upstream>,
+    pub(super) tag: usize,
+    pub(super) conn: Result<Conn, NoAnswer>,
+    pub(super) kept: bool,
+    pub(super) start: Instant,
+    pub(super) lost: Option<std::io::Error>,
+    pub(super) held: crate::upstream::Held,
+}
+
+impl std::fmt::Debug for Ahead {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Ahead") }
+}
 
 pub enum Went { Left(Vec<u8>), Ahead(Box<Ahead>) }
 
@@ -32,7 +46,7 @@ pub struct Fixed {
 
 impl Short {
     pub fn of(level: &Level) -> Option<Short> {
-        Fixed::of(level).map(Short::Text).or_else(|| Direct::of(level).map(Short::Proxy))
+        Fixed::of(level).map(Short::Text).or_else(|| Direct::of(level).map(Short::Proxy)).or_else(|| Records::of(level).map(Short::Fastcgi))
     }
 }
 
@@ -41,7 +55,7 @@ fn plain(level: &Level) -> bool {
         && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
         && level.expires.is_none() && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
         && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.try_files.is_none() && level.slice == 0
-        && level.fastcgi.is_none() && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero()
+        && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero()
 }
 
 fn server_line(level: &Level) -> &'static str { if level.server_tokens { SERVER_LINE } else { "Server: twinx\r\n" } }
@@ -64,7 +78,7 @@ impl Direct {
     fn of(level: &Level) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
-        let ours = level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
+        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
             && level.proxy_set_header.iter().all(|h| h.0.eq_ignore_ascii_case("connection") && h.1.fixed() == Some("")) && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && level.proxy_hide_header.is_empty() && level.proxy_pass_header.is_empty() && level.proxy_cache.is_none() && level.proxy_store.is_none()
             && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
@@ -147,7 +161,7 @@ impl Direct {
         let Some(end) = self.answered(&answer, &mut text).filter(|_| stays()) else {
             recycle(text);
             conn.ahead = Some(Box::new((answer, went, start, at)));
-            return Some(Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, held })))
+            return Some(Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn: Ok(conn), kept: true, start, lost: None, held })))
         };
         up.put(conn, addr.clone(), tag);
         drop(held);
@@ -160,12 +174,133 @@ impl Direct {
     }
 }
 
+impl Records {
+    fn of(level: &Level) -> Option<Records> {
+        let p = level.fastcgi.as_deref()?;
+        let up = &p.upstream;
+        let ours = level.proxy.is_none() && level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && level.fastcgi_cache.is_none() && level.fastcgi_store.is_none()
+            && level.fastcgi_hide_header.is_empty() && level.fastcgi_pass_header.is_empty() && level.fastcgi_bind.is_none() && level.fastcgi_limit_rate.0.is_empty()
+            && !level.fastcgi_force_ranges && !level.fastcgi_ignore_client_abort && level.fastcgi_buffering && !level.fastcgi_intercept_errors;
+        let to = !p.unix && p.url.is_none() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
+        if !plain(level) || !ours || !to { return None }
+        let params = crate::params::Ready::of(&level.fastcgi_param, &crate::vars::Files::of(level, ""), level.fastcgi_pass_request_headers, level.fastcgi_keep_conn)?;
+        let mut after = b"Connection: keep-alive\r\n".to_vec();
+        if let Some(t) = level.keepalive_header { after.extend_from_slice(format!("Keep-Alive: timeout={t}\r\n").as_bytes()); }
+        Some(Records { up: up.clone(), params, server: server_line(level).as_bytes(), after })
+    }
+
+    fn asking(&self, buf: &[u8], found: &Found<'_, '_>, (local, peer, texts): Sides<'_>, to: &mut Vec<u8>) -> Option<()> {
+        let mut head = lines(buf);
+        let line = head.next()?;
+        let target = line.strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1")?;
+        let mut headers: Vec<(&[u8], &[u8])> = Vec::with_capacity(16);
+        for line in head {
+            let (name, value) = named_line(line)?;
+            if name.len() > 4 && name[..4].eq_ignore_ascii_case(b"sec-") && headers.iter().any(|h| h.0.eq_ignore_ascii_case(name)) { return None }
+            headers.push((name, value));
+        }
+        self.params.write(&crate::params::Line { path: found.path, target, line, host: found.host, server_name: &found.server.name, headers, local, peer, texts }, to)
+    }
+
+    fn content(answer: &[u8], to: &mut Vec<u8>) -> Option<()> {
+        let mut rest = answer;
+        loop {
+            let (kind, content, total) = crate::fastcgi::next(rest).ok()??;
+            match kind {
+                crate::fastcgi::STDOUT => to.extend_from_slice(&rest[content]),
+                crate::fastcgi::END_REQUEST => return (total == rest.len()).then_some(()),
+                _ => return None,
+            }
+            rest = &rest[total..];
+        }
+    }
+
+    fn answered(&self, head: &[u8], to: &mut Vec<u8>) -> Option<()> {
+        let (mut rest, mut seen, mut ctype, mut length) = (head, 0u32, None, None);
+        while !rest.starts_with(b"\r\n") {
+            let end = rest.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
+            let line = &rest[..end];
+            rest = &rest[end + 2..];
+            let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))?;
+            let Some(known) = ["content-type", "content-length", "cache-control"].iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else {
+                let own = name.len() > 2 && name[..2].eq_ignore_ascii_case(b"x-") && !name.eq_ignore_ascii_case(b"x-pad") && !(name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"));
+                if own { continue }
+                return None
+            };
+            if seen & 1 << known != 0 { return None }
+            seen |= 1 << known;
+            match known { 0 => ctype = Some(value).filter(|v| !v.is_empty()), 1 => length = Some(value), _ => {} }
+        }
+        let (ctype, body) = (ctype?, &rest[2..]);
+        let mut size = [0; 20];
+        let size = digits(&mut size, body.len() as u64);
+        if body.is_empty() || length.is_some_and(|l| l != size) { return None }
+        to.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        to.extend_from_slice(self.server);
+        crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
+        [b"Content-Type: ", ctype, b"\r\nContent-Length: ", size, b"\r\n", &self.after].iter().for_each(|p| to.extend_from_slice(p));
+        for (name, value) in lines(head).filter_map(named_line) {
+            if name.eq_ignore_ascii_case(b"content-type") || name.eq_ignore_ascii_case(b"content-length") { continue }
+            [name, b": ", value, b"\r\n"].iter().for_each(|p| to.extend_from_slice(p));
+        }
+        to.extend_from_slice(b"\r\n");
+        to.extend_from_slice(body);
+        Some(())
+    }
+
+    pub async fn pass(&self, level: &Level, (buf, found, ends): (&[u8], &Found<'_, '_>, Sides<'_>), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<Went> {
+        let up = &self.up;
+        if !matches!(stream, Stream::Tcp(_)) || !up.uncounted() { return None }
+        let mut text = crate::stream::buffer();
+        self.asking(buf, found, ends, &mut text)?;
+        let (addr, tag) = (&up.peers[0].addr, level as *const Level as usize);
+        let taken = if level.fastcgi_keep_conn { up.take_for(addr, tag, false) } else { None };
+        let (held, kept) = (up.held(0), taken.is_some());
+        begin();
+        let start = crate::clock::tick_instant();
+        let ahead = |conn, lost, held| Some(Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, kept, start, lost, held })));
+        let mut conn = match taken {
+            Some(conn) => conn,
+            None => match Box::pin(connect_within(addr, None, level, level.fastcgi_connect_timeout)).await {
+                Ok(s) => {
+                    if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); }
+                    Conn::new(Stream::Tcp(s), Instant::now())
+                }
+                Err(e) => return ahead(Err(e), None, held),
+            },
+        };
+        let wrote = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) { Poll::Ready(n) => n, Poll::Pending => Ok(0) })).await;
+        let (went, mut lost) = match wrote { Ok(n) => (n, None), Err(e) => (0, Some(e)) };
+        let (whole, at, mut answer) = (went == text.len(), Instant::now(), Vec::new());
+        if whole {
+            let read = crate::stream::reset_until(timer, || at.checked_add(level.fastcgi_read_timeout), crate::stream::lend(&mut conn.stream, &mut answer, level.fastcgi_buffer_size.min(4096)));
+            tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, n = read => if let Some(Err(e)) = n { lost = Some(e) } }
+        }
+        text.clear();
+        let mut content = crate::stream::buffer();
+        let done = Records::content(&answer, &mut content).and_then(|()| self.answered(&content, &mut text)).filter(|()| stays());
+        recycle(content);
+        if done.is_none() {
+            recycle(text);
+            conn.ahead = Some(Box::new((answer, went, start, at)));
+            return ahead(Ok(conn), lost, held)
+        }
+        if level.fastcgi_keep_conn { up.put(conn, addr.clone(), tag) } else { drop(conn) }
+        drop(held);
+        recycle(answer);
+        let sent = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut *stream).poll_write(cx, &text) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
+        let left = if sent == text.len() { Vec::new() } else { text.split_off(sent) };
+        recycle(text);
+        Some(Went::Left(left))
+    }
+}
+
 impl Fixed {
     fn of(level: &Level) -> Option<Fixed> {
         let Some(Op::Return(code, text, _)) = level.script.first() else { return None };
         let (code, text) = (*code, text.fixed().filter(|t| (1..=4096).contains(&t.len()))?);
         let ordinary = (200..600).contains(&code) && !(300..400).contains(&code) && ![204, 206, 408, 444, 499].contains(&code) && !(494..=497).contains(&code);
-        let plain = plain(level) && level.proxy.is_none() && error_page_for(&level.error_page, code, true).is_none();
+        let plain = plain(level) && level.fastcgi.is_none() && level.proxy.is_none() && error_page_for(&level.error_page, code, true).is_none();
         if !ordinary || !plain { return None }
         let mut head = format!("HTTP/1.1 {code} {}\r\n{}", reason(code), server_line(level));
         let date_at = head.len();
@@ -207,24 +342,30 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
+pub type Sides<'a> = (SocketAddr, SocketAddr, &'a crate::vars::Texts);
+
+pub struct Found<'a, 'b> { pub level: &'a Level, pub short: &'a Short, server: &'a Server, path: &'b str, host: &'b str }
+
+pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<Found<'a, 'b>> {
     if buf.len() > header_buffer { return None }
-    let (path, host) = asked(buf)?;
+    let (path, host, dot) = asked(buf)?;
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
-    if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
-    Some((level, level.short.as_deref()?))
+    if at.is_none() || redirect || failed.is_some() { return None }
+    let short = level.short.as_deref()?;
+    if (dot || regex.is_some()) && !matches!(short, Short::Fastcgi(_)) { return None }
+    Some(Found { level, short, server, path, host })
 }
 
-fn asked(buf: &[u8]) -> Option<(&str, &str)> {
+fn asked(buf: &[u8]) -> Option<(&str, &str, bool)> {
     let rest = buf.strip_prefix(b"GET ")?;
-    let (path, mut rest) = target(rest)?;
+    let (path, mut rest, dot) = target(rest)?;
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
     let (mut host, mut seen, mut count) = (None, 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some((path, host?)) }
+        if rest == b"\r\n" { return Some((path, host?, dot)) }
         let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
         let end = after.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| after[at..].starts_with(b"\r\n"))?;
@@ -247,7 +388,7 @@ fn asked(buf: &[u8]) -> Option<(&str, &str)> {
     }
 }
 
-fn target(rest: &[u8]) -> Option<(&str, &[u8])> {
+fn target(rest: &[u8]) -> Option<(&str, &[u8], bool)> {
     let (mut before, mut dot, mut end) = (0, false, rest.len());
     for (at, &c) in rest.iter().enumerate() {
         match c {
@@ -262,12 +403,12 @@ fn target(rest: &[u8]) -> Option<(&str, &[u8])> {
         before = c;
     }
     let (path, after) = rest.split_at(end);
-    if dot || path.first() != Some(&b'/') { return None }
+    if path.first() != Some(&b'/') { return None }
     let args = match after.strip_prefix(b"?") {
         Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c)))?..],
         None => after,
     };
-    Some((std::str::from_utf8(path).ok()?, args))
+    Some((std::str::from_utf8(path).ok()?, args, dot))
 }
 
 fn plain_host(value: &[u8]) -> Option<&str> {
