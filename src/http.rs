@@ -1073,31 +1073,49 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected, ends): (&[u8], u64, Instant, short::Sides<'_>), (phase, timer): (&mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
-    let found = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started, texts): (&[u8], u64, Instant, crate::clock::Stamp, &crate::vars::Texts), (phase, timer): (&mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
+    let found = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
     let (level, short) = (found.level, found.short);
     let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
     if !stays() { return None }
-    let left = match short {
-        Short::Text(text) => {
-            let left = text.send(stream).await?;
-            if left.is_empty() { crate::shm::count(Stat::Requests); return Some(Ok((level, true))) }
-            left
-        }
-        Short::Proxy(direct) => match direct.pass(level, buf, stream, timer, || phase.writing(), stays).await? {
-            short::Went::Left(left) if left.is_empty() => return Some(Ok((level, true))),
-            short::Went::Left(left) => left,
-            short::Went::Ahead(ahead) => return Some(Err(ahead)),
-        },
-        Short::Fastcgi(records) => match records.pass(level, (buf, &found, ends), stream, timer, || phase.writing(), stays).await? {
-            short::Went::Left(left) if left.is_empty() => return Some(Ok((level, true))),
-            short::Went::Left(left) => left,
-            short::Went::Ahead(ahead) => return Some(Err(ahead)),
-        },
+    let ends = (addrs.1, addrs.2.0, texts);
+    let went = match short {
+        Short::Text(text) => text.send(stream).await?,
+        Short::Proxy(direct) => direct.pass(level, buf, stream, timer, || phase.writing(), stays).await?,
+        Short::Fastcgi(records) => records.pass(level, (buf, &found, ends), stream, timer, || phase.writing(), stays).await?,
     };
-    let _busy = Busy::new();
-    phase.writing();
-    Some(Ok((level, write_all(stream, &left, send_timeout(level)).await)))
+    let log = |size: &short::Size| if !level.access_log.is_empty() {
+        found.log(size, (addrs.2, requests, started, buf.len()), |severity, msg| if let Some(r) = short::request(config, addrs, buf) { log_lost(level, &r, severity, msg) });
+    };
+    let (written, size) = match went {
+        short::Went::Ahead(ahead) => return Some(Err(ahead)),
+        short::Went::Left(left, size) if left.is_empty() => {
+            if let Short::Text(_) = short { crate::shm::count(Stat::Requests); }
+            (true, size)
+        }
+        short::Went::Left(left, size) => {
+            let _busy = Busy::new();
+            phase.writing();
+            Box::pin(short_rest(level, stream, left, size, matches!(short, Short::Proxy(_)))).await
+        }
+        short::Went::More(more) => {
+            let r = short::request(config, addrs, buf)?;
+            Box::pin(more.pass(level, &r, stream)).await
+        }
+    };
+    log(&size);
+    Some(Ok((level, written)))
+}
+
+async fn short_rest(level: &Level, stream: &mut Stream, left: Vec<u8>, mut size: short::Size, counts_sent: bool) -> (bool, short::Size) {
+    let mut pace = Pace::new(0, 0, 0);
+    let written = Box::pin(send_the_rest(stream, &[&left], &mut pace, send_timeout(level))).await;
+    if counts_sent {
+        let sent = size.head + size.body - left.len() + pace.sent;
+        if written.is_none() && sent == 0 { size.status = 499; }
+        (size.head, size.body) = (size.head.min(sent), sent.saturating_sub(size.head));
+    }
+    (written.unwrap_or(false), size)
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1145,7 +1163,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let short = if shortens && read_on && !in_pieces {
                 if fresh.is_none() { fresh = Some(Busy::new()) }
-                short_answer(config, listen, at, &mut stream, (&buf, requests, connected, (local, peer.0, &texts)), (&mut phase, &mut timer)).await
+                short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected, started, &texts), (&mut phase, &mut timer)).await
             } else { None };
             if let Some(Err(begun)) = short { ahead = Some(begun); } else if let Some(Ok((level, sent))) = short {
                 recycle(std::mem::take(&mut buf));
@@ -4339,6 +4357,14 @@ fn came_with(at: usize, opening: Option<(usize, usize)>, parts: &[(usize, usize)
 
 type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, (&'a str, Option<&'a str>), Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
 
+fn stderr_log(level: &Level, r: &Request, url: &str) -> crate::fastcgi::Log {
+    let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
+    (!logs.is_empty()).then(|| {
+        let (number, about) = (r.shared.number, About(r, url, None).to_string());
+        Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
+    })
+}
+
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &Cell<Cause>) -> Response {
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
     body_read(r);
@@ -4670,11 +4696,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
         }
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
-        let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
-        let stderr = (!logs.is_empty()).then(|| {
-            let (number, about) = (r.shared.number, About(r, &url(), None).to_string());
-            Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
-        });
+        let stderr = stderr_log(level, r, &url());
         let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
         let sizes = fastcgi_sizes(level, buffered);
         let store = match stored.filter(|_| refused != Some(true) && buffered && r.method != "HEAD").map_or(Ok(None), |z| fastcgi_entry((z, key), (level, r), (status, ctype.as_deref(), &headers), length)) {
