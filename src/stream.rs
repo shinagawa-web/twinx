@@ -63,7 +63,7 @@ impl Drop for Reading {
 }
 
 #[derive(Debug)]
-pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>>, files: bool }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -143,7 +143,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, file: Option<Handed>, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -151,12 +151,67 @@ struct Held(Arc<Mutex<Hold>>);
 #[derive(Debug)]
 pub struct Reads(Held);
 
-pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
+pub enum Came { Head(crate::h2::Answered), Bytes(usize), File(Handed) }
+
+#[derive(Debug)]
+pub enum Over { Whole, Gone, Short(std::io::Result<usize>, usize) }
+
+#[derive(Debug, Default)]
+struct Went { sent: usize, over: Option<Over>, waits: Option<Waker> }
+
+#[derive(Clone, Debug, Default)]
+pub struct Going(Arc<Mutex<Went>>);
+
+impl Going {
+    pub fn sent(&self) -> usize { self.0.lock().unwrap().sent }
+
+    pub fn over(&self) -> impl Future<Output = Over> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut went = self.0.lock().unwrap();
+            if let Some(over) = went.over.take() { return Poll::Ready(over) }
+            listen(&mut went.waits, cx);
+            Poll::Pending
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Handed { file: crate::ofc::Handle, at: u64, left: u64, going: Going }
+
+impl PartialEq for Handed {
+    fn eq(&self, other: &Handed) -> bool { Arc::ptr_eq(&self.going.0, &other.going.0) }
+}
+
+impl Handed {
+    pub fn left(&self) -> u64 { self.left }
+
+    pub fn read(&mut self, out: &mut Vec<u8>, n: usize) -> bool {
+        out.reserve(n);
+        let got = crate::http::read_past(&self.file, self.at, out, n);
+        if !matches!(got, Ok(m) if m == n) {
+            self.end(Over::Short(got, n));
+            return false
+        }
+        (self.at, self.left) = (self.at + n as u64, self.left - n as u64);
+        true
+    }
+
+    pub fn went(&self, n: usize) { self.going.0.lock().unwrap().sent += n; }
+
+    pub fn end(&self, over: Over) {
+        let waits = { let mut went = self.going.0.lock().unwrap(); went.over.get_or_insert(over); went.waits.take() };
+        if let Some(waits) = waits { waits.wake(); }
+    }
+}
+
+impl Drop for Handed {
+    fn drop(&mut self) { self.end(Over::Gone); }
+}
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
     let handing = hands.then(Handing::default);
-    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None }))))
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None, files: false }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -173,6 +228,7 @@ impl Reads {
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
         let n = hold.bytes.len().min(room);
         if n == 0 {
+            if hold.bytes.is_empty() && let Some(file) = hold.file.take() { return Poll::Ready(Came::File(file)) }
             if hold.ended && room > 0 {
                 recycle(std::mem::take(&mut hold.bytes));
                 return Poll::Ready(Came::Bytes(0));
@@ -190,7 +246,8 @@ impl Reads {
 
 impl Drop for Reads {
     fn drop(&mut self) {
-        let (writer, waiting) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting)) };
+        let (writer, waiting, file) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting), hold.file.take()) };
+        drop(file);
         writer.into_iter().chain(waiting).for_each(Waker::wake);
     }
 }
@@ -348,6 +405,26 @@ impl Stream {
 
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
+    }
+
+    pub fn take_files(&mut self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.files = true; }
+    }
+
+    pub fn takes_files(&self) -> bool { matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.files) }
+
+    pub fn hand_file(&mut self, file: crate::ofc::Handle, at: u64, left: u64) -> Going {
+        let going = Going::default();
+        let handed = Handed { file, at, left, going: going.clone() };
+        let Stream::Pipe(Pipe::Answer(a)) = self else { return going };
+        let reader = {
+            let mut hold = a.to.0.lock().unwrap();
+            if hold.gone || hold.ended { return going }
+            hold.file = Some(handed);
+            hold.reader.take()
+        };
+        if let Some(reader) = reader { reader.wake(); }
+        going
     }
 
     pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {
