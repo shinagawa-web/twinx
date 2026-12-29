@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::fastcgi::{BEGIN_REQUEST, PARAMS, record};
 use crate::vars::{Evaluate, Files, Now, Part, Request, Sent, Template, Var};
@@ -60,9 +61,16 @@ fn put_file(var: &Var, files: &Files, r: &Request, out: &mut Vec<u8>) -> bool {
     }
 }
 
+fn put_ip(ip: IpAddr, kept: &RefCell<Option<(IpAddr, String)>>, out: &mut Vec<u8>) -> bool {
+    let mut kept = kept.borrow_mut();
+    if kept.as_ref().is_some_and(|k| k.0 != ip) { *kept = None; }
+    out.extend_from_slice(kept.get_or_insert_with(|| (ip, ip.to_string())).1.as_bytes());
+    true
+}
+
 fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
     let port = |port: u16, out: &mut Vec<u8>| port == 0 || write!(out, "{port}").is_ok();
-    let ip = |addr: &SocketAddr, out: &mut Vec<u8>| !crate::unix::is(addr) && write!(out, "{}", addr.ip()).is_ok();
+    let ip = |addr: &SocketAddr, i: usize, out: &mut Vec<u8>| !crate::unix::is(addr) && put_ip(addr.ip(), &r.shared.texts[i], out);
     let args = || r.from_args().and_then(|a| a.get(1..)).unwrap_or_default();
     let text = match var {
         Var::Uri | Var::RequestMethod if r.method.is_empty() => "",
@@ -80,8 +88,8 @@ fn push_direct(var: &Var, r: &Request, out: &mut Vec<u8>) -> bool {
         Var::Https => if r.ssl.is_some() { "on" } else { "" },
         Var::RemotePort => return port(r.client(var).port(), out),
         Var::ServerPort => return port(r.local.port(), out),
-        Var::RemoteAddr => return ip(&r.client(var), out),
-        Var::ServerAddr => return ip(&r.local, out),
+        Var::RemoteAddr => return ip(&r.client(var), 0, out),
+        Var::ServerAddr => return ip(&r.local, 1, out),
         Var::Http(name) => return put_header(&r.headers, name, out),
         Var::ContentLength if crate::vars::named(&r.headers, "content-length").next().is_some() => return put_header(&r.headers, "content-length", out),
         Var::ContentLength => return r.read_length().is_none_or(|n| write!(out, "{n}").is_ok()),
