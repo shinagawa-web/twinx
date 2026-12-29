@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::io::Read;
 
 use bytes::Bytes;
 
@@ -72,8 +72,10 @@ impl Source {
         let n = PIECE.min(self.len - self.at);
         let mut out = Vec::with_capacity(n + 5);
         long_frame(&mut out, n);
-        out.resize(n + 5, 0);
-        self.file.as_ref()?.read_exact_at(&mut out[5..], self.at as u64).ok()?;
+        let got = self.file.as_mut()?.take(n as u64).read_to_end(&mut out).ok()?;
+        if got != n {
+            return None;
+        }
         self.at += n;
         Some(out.into())
     }
