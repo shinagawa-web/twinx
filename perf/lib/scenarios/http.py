@@ -7,6 +7,8 @@ SCENARIOS = [
      "server": RETURN, "expect": OK},
     {"feature": "connections", "name": "return, 1000 connections", "rounds": 9, "path": "/return", "connections": 1000,
      "server": RETURN, "expect": OK},
+    {"feature": "connections", "name": "return, a new connection per request, 64 connections, deferred", "listen": "deferred", "path": "/return",
+     "close": True, "server": RETURN, "expect": {**OK, "connection": "close"}},
     {"feature": "connections", "name": "return, a new connection per request, 64 connections", "path": "/return",
      "close": True, "server": RETURN, "expect": {**OK, "connection": "close"}},
     {"feature": "connections", "name": f"return, 64 connections, beside {SLOW} slow clients", "kind": "slow",
