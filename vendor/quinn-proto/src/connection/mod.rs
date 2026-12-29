@@ -232,10 +232,10 @@ pub struct Connection {
     receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
-    /// Whether the last `poll_transmit` call yielded no data because there was
-    /// no outgoing application data.
     /// Whether a packet was sent since the loss detection timer was last set
     loss_timer_due: bool,
+    /// Whether the last `poll_transmit` call yielded no data because there was
+    /// no outgoing application data.
     app_limited: bool,
 
     streams: StreamsState,
@@ -576,12 +576,8 @@ impl Connection {
                 continue;
             }
 
-            let mut ack_eliciting = !self.spaces[space_id].pending.is_empty(&self.streams)
-                || self.spaces[space_id].ping_pending
-                || self.spaces[space_id].immediate_ack_pending;
-            if space_id == SpaceId::Data {
-                ack_eliciting |= self.can_send_1rtt(frame_space_1rtt);
-            }
+            // twinx patch: `can_send` has looked at the same queues
+            let ack_eliciting = can_send.other;
 
             pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
 
