@@ -4402,7 +4402,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 };
                 loop {
                     while !over {
-                        let opened = if owed != (0, 0) || said != (0, 0) || crate::fastcgi::next(&buf).is_err() || matches!(crate::fastcgi::head(&out), Ok(Some(_))) { None } else { crate::fastcgi::sizes(&buf, crate::fastcgi::STDERR) };
+                        let mut opened = if owed != (0, 0) || said != (0, 0) { None } else { crate::fastcgi::sizes(&buf, crate::fastcgi::STDERR).filter(|_| crate::fastcgi::next(&buf).is_ok()) };
+                        if opened.is_some() {
+                            if parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
+                            if parsed.is_some() { opened = None; }
+                        }
                         if let Some(sizes) = opened {
                             said = sizes;
                             drained += 8;
@@ -4460,8 +4464,9 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                         buf.drain(..total);
                         over = kind == crate::fastcgi::END_REQUEST;
                     }
-                    let waits = |out: &[u8]| !level.fastcgi_keep_conn && matches!(crate::fastcgi::head(out), Ok(Some(h)) if !unbuffered(&h.0));
-                    if over && !(sending && waits(&out)) { headed = false; return Ok(true) }
+                    if over && sending && parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
+                    let waits = sending && !level.fastcgi_keep_conn && parsed.as_ref().is_some_and(|h| !unbuffered(&h.0));
+                    if over && !waits { headed = false; return Ok(true) }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
                     if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuse(h, &seen)); }
