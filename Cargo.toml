@@ -1,70 +1,13 @@
 [package]
 name = "twinx"
-version.workspace = true
+version = "0.0.0"
 edition = "2024"
 publish = false
-
-[workspace]
-members = ["crates/engine", "crates/engine-wasm"]
-default-members = [".", "crates/engine"]
-
-[workspace.package]
-version = "0.17.0"
+autotests = false
 
 [dependencies]
-base64ct = { version = "1.8", features = ["alloc"] }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-crc32fast = "1.5"
-crypto-bigint = { version = "0.7.12", default-features = false, features = ["alloc"] }
-cryptoki = "0.12.1"
-flate2 = "1.1.11"
-libz-sys = { version = "1.1", default-features = false, features = ["static", "libc"] }
-libc = "0.2"
-mio = { version = "1", default-features = false, features = ["net"] }
-pkcs8 = { version = "0.11.0", features = ["encryption", "pem", "std"] }
-md-5 = "0.10"
-ring = "0.17.14"
-regex = { version = "1.13.2", default-features = false, features = ["perf", "std", "unicode-case", "unicode-gencat", "unicode-perl"] }
-rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "zlib"] }
-socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-x509-parser = { version = "0.18.1", features = ["verify"] }
-pwhash = "1"
-yescrypt = { version = "0.1", default-features = false }
-quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
-quinn-proto = { version = "0.11", default-features = false }
-twinx-engine = { path = "crates/engine" }
-
-[lints.clippy]
-disallowed_methods = "deny"
-
-[patch.crates-io]
-quinn = { path = "vendor/quinn" }
-quinn-proto = { path = "vendor/quinn-proto" }
+rustix = { version = "1.1", default-features = false, features = ["event", "net", "std", "time"] }
 
 [profile.release]
 codegen-units = 1
 lto = "fat"
-
-[profile.fast]
-inherits = "release"
-lto = false
-codegen-units = 16
-incremental = true
-
-[profile.ci]
-inherits = "release"
-lto = false
-codegen-units = 256
-incremental = true
-
-[profile.ci.package.twinx]
-opt-level = 0
-
-[profile.ci.package.twinx-engine]
-opt-level = 0
-
-[profile.unit]
-inherits = "ci"
