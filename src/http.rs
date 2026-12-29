@@ -1026,7 +1026,28 @@ impl Spare {
     }
 }
 
-enum Step { Asked(Client, Asked), Answered(Option<Client>) }
+enum Step { Asked(Client, Asked), Answered(Option<Client>), Handed(Handed), Passed(Option<(Handed, Passed)>) }
+
+struct Handed {
+    config: Arc<Config>,
+    stream: Stream,
+    buf: Vec<u8>,
+    addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)),
+    shaken: Option<usize>,
+    begun: Half,
+    fresh: Option<Busy>,
+    connected: Instant,
+    requests: u64,
+    started: crate::clock::Stamp,
+    phase: Phase,
+    piped: bool,
+    nodelay: bool,
+    texts: crate::vars::Lent<crate::vars::Texts>,
+}
+
+enum Passed { Unfit, Ahead(Box<Ahead>), Answered(Option<Duration>, Option<Box<Between>>, bool) }
+
+enum Quick<'a> { Unfit, Whole(&'a Level), Passes, Rest(short::Went, short::Size) }
 
 type Handover = Rc<Cell<Option<Step>>>;
 
@@ -1053,44 +1074,120 @@ impl Turns {
         turns
     }
 
-    async fn answer(mut self) -> Option<Client> {
-        let client = std::future::poll_fn(|cx| {
-            let _ = self.future.as_mut().poll(cx);
-            match self.steps.take() {
-                Some(Step::Answered(client)) => Poll::Ready(client),
-                other => { self.steps.set(other); Poll::Pending }
+    fn pass(passing: Handed) -> Turns {
+        let turns = TURNS.with_borrow_mut(Vec::pop).unwrap_or_else(Turns::new);
+        turns.steps.set(Some(Step::Handed(passing)));
+        turns
+    }
+
+    async fn answer(self) -> Option<Client> {
+        self.until(|step| match step { Step::Answered(client) => Ok(client), other => Err(other) }).await
+    }
+
+    async fn passed(self) -> Option<(Handed, Passed)> {
+        self.until(|step| match step { Step::Passed(passed) => Ok(passed), other => Err(other) }).await
+    }
+
+    fn until<T>(self, done: impl Fn(Step) -> Result<T, Step>) -> impl Future<Output = T> {
+        let mut turns = Some(self);
+        std::future::poll_fn(move |cx| {
+            let Some(t) = turns.as_mut() else { return Poll::Pending };
+            let _ = t.future.as_mut().poll(cx);
+            match t.steps.take().map(&done) {
+                Some(Ok(out)) => {
+                    TURNS.with_borrow_mut(|spare| if spare.len() < SPARE_TURNS { spare.extend(turns.take()) });
+                    Poll::Ready(out)
+                }
+                Some(Err(other)) => { t.steps.set(Some(other)); Poll::Pending }
+                None => Poll::Pending,
             }
-        }).await;
-        TURNS.with_borrow_mut(|t| if t.len() < SPARE_TURNS { t.push(self) });
-        client
+        })
     }
 }
 
 async fn turns(steps: Handover) {
     let mut spare = Spare::default();
     loop {
-        let client = turn(&steps, &mut spare).await;
-        steps.set(Some(Step::Answered(client)));
+        let passing = std::future::poll_fn(|_| match steps.take() {
+            Some(Step::Handed(passing)) => Poll::Ready(Some(passing)),
+            other => {
+                let asked = matches!(other, Some(Step::Asked(..)));
+                steps.set(other);
+                if asked { Poll::Ready(None) } else { Poll::Pending }
+            }
+        }).await;
+        let step = match passing {
+            Some(passing) => Step::Passed(pass_on(passing).await),
+            None => Step::Answered(turn(&steps, &mut spare).await),
+        };
+        steps.set(Some(step));
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), shaken: Option<usize>, stream: &mut Stream, (buf, requests, connected, started, texts): (&[u8], u64, Instant, crate::clock::Stamp, &crate::vars::Texts), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
+fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
+    requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
+}
+
+type Counts = (u64, Instant, crate::clock::Stamp);
+
+fn quick_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), shaken: Option<usize>, (stream, cx): (&mut Stream, &mut std::task::Context), (buf, (requests, connected, started)): (&[u8], Counts)) -> Quick<'a> {
+    let Some((_, (level, short, asked))) = short::found(config, (addrs.0, shaken), buf) else { return Quick::Unfit };
+    if short.passes() { return Quick::Passes }
+    if !stays(level, requests, connected) { return Quick::Unfit }
+    match short.send(level, &asked, stream, cx) {
+        None => Quick::Unfit,
+        Some((short::Went::Whole, size)) => {
+            crate::shm::count(Stat::Requests);
+            asked.log(level, short.code(), (size.head + size.body, &size), (addrs.2, requests, started, buf.len()), |severity, msg| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg)));
+            Quick::Whole(level)
+        }
+        Some((went, size)) => Quick::Rest(went, size),
+    }
+}
+
+async fn pass_on(mut p: Handed) -> Option<(Handed, Passed)> {
+    let mut timer = crate::stream::Timer::default();
+    borrow_timer(&mut timer);
+    let config = p.config.clone();
+    let counts = (p.requests, p.connected, p.started);
+    let answered = short_answer(&config, p.addrs, p.shaken, &mut p.stream, (&p.buf, counts, &p.texts, p.begun.take()), (&mut p.fresh, &mut p.phase, &mut timer)).await;
+    lend_timer(&mut timer);
+    let (level, sent) = match answered {
+        None => return Some((p, Passed::Unfit)),
+        Some(Err(ahead)) => return Some((p, Passed::Ahead(ahead))),
+        Some(Ok(answered)) => answered,
+    };
+    recycle(std::mem::take(&mut p.buf));
+    p.fresh = None;
+    if !sent || shutting() {
+        let lingers = level.lingering_close.map_or(false, |always| always || p.piped || p.stream.waiting());
+        close(&mut p.stream, lingers.then(|| lingering(level))).await;
+        return None
+    }
+    if level.tcp_nodelay && !p.nodelay { p.nodelay = p.stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
+    Some((p, Passed::Answered(Some(level.keepalive_timeout), Between::after(level), level.short.as_deref().is_some_and(Short::passes))))
+}
+
+type Half = Option<(short::Went, short::Size)>;
+
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), shaken: Option<usize>, stream: &mut Stream, (buf, (requests, connected, started), texts, begun): (&[u8], Counts, &crate::vars::Texts, Half), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
     let (server, (level, short, asked)) = short::found(config, (addrs.0, shaken), buf)?;
-    let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
-    if !stays() { return None }
+    let stays = || stays(level, requests, connected);
+    if begun.is_none() && !stays() { return None }
     let proxied = short.passes();
-    let (went, size, mut status) = match short {
-        Short::Proxy(direct) => {
+    let (went, size, mut status) = match (begun, short) {
+        (Some((went, size)), _) => (went, size, short.code()),
+        (None, Short::Proxy(direct)) => {
             let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
             let (went, size) = direct.pass(level, (buf, &asked, (addrs.1, addrs.2.0)), stream, timer, begin, stays).await?;
             (went, size, 200)
         }
-        Short::Fastcgi(records) => {
+        (None, Short::Fastcgi(records)) => {
             let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
             records.pass(level, (buf, (server, &asked), (addrs.1, addrs.2.0, texts)), stream, timer, begin, stays).await?
         }
         _ => {
-            let (went, size) = short.send(level, &asked, stream).await?;
+            let (went, size) = std::future::poll_fn(|cx| Poll::Ready(short.send(level, &asked, stream, cx))).await?;
             (went, size, short.code())
         }
     };
@@ -1145,7 +1242,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut between = None::<Box<Between>>;
-    let mut texts = crate::vars::Lent::default();
+    let (mut texts, mut passes) = (crate::vars::Lent::default(), false);
     let (mut piped, mut nodelay) = (false, nodelay_settled(&config, listen, ssl.is_some(), crate::tls::over_quic(ssl.as_deref())));
     let mut owned = config;
     let (mut timer, mut scan) = (crate::stream::Timer::default(), Scan::default());
@@ -1189,19 +1286,33 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let ready = shortens && read_on && (!in_pieces || !pipelined && buf.ends_with(b"\r\n\r\n")) && ssl.as_ref().is_none_or(|s| !s.early);
             let fits = ready && (buf.len() <= default.level.header_buffer || overflow(&buf, default.level.header_buffer, &mut Scan::default(), buffers).is_ok());
-            let short = if fits {
-                short_answer(config, (listen, local, peer), shaken, &mut stream, (&buf, requests, connected, started, &texts), (&mut fresh, &mut phase, &mut timer)).await
-            } else { None };
-            if let Some(Err(begun)) = short { ahead = Some(begun); } else if let Some(Ok((level, sent))) = short {
+            let counts = (requests, connected, started);
+            let quick = if fits && !passes {
+                std::future::poll_fn(|cx| Poll::Ready(quick_answer(config, (listen, local, peer), shaken, (&mut stream, cx), (&buf, counts)))).await
+            } else if fits { Quick::Passes } else { Quick::Unfit };
+            if let Quick::Whole(level) = quick {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
-                if !sent || shutting() {
+                if shutting() {
                     let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
-                    return close(&mut stream, lingers.then(|| lingering(level))).await;
+                    return Box::pin(close(&mut stream, lingers.then(|| lingering(level)))).await;
                 }
                 if level.tcp_nodelay && !nodelay { nodelay = stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
                 (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
                 continue 'requests;
+            }
+            if fits { passes = matches!(quick, Quick::Passes); }
+            let handed = match quick { Quick::Rest(went, size) => Some(Some((went, size))), Quick::Passes => Some(None), _ => None };
+            if let Some(begun) = handed {
+                lend_timer(&mut timer);
+                let Some((back, passed)) = Turns::pass(Handed { config: owned.clone(), stream, buf, addrs: (listen, local, peer), shaken, begun, fresh, connected, requests, started, phase, piped, nodelay, texts }).passed().await else { return };
+                borrow_timer(&mut timer);
+                (stream, buf, fresh, phase, nodelay, texts) = (back.stream, back.buf, back.fresh, back.phase, back.nodelay, back.texts);
+                match passed {
+                    Passed::Unfit => {}
+                    Passed::Ahead(begun) => ahead = Some(begun),
+                    Passed::Answered(wait, logs, again) => { (idle, between, passes) = (wait, logs, again); continue 'requests }
+                }
             }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);

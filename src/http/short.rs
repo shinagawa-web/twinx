@@ -126,12 +126,12 @@ impl Short {
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Short::Text) }
     }
 
-    pub(super) async fn send(&self, level: &Level, asked: &Asked<'_>, stream: &mut Stream) -> Option<(Went, Size)> {
-        std::future::poll_fn(|cx| Poll::Ready(match self {
+    pub(super) fn send(&self, level: &Level, asked: &Asked<'_>, stream: &mut Stream, cx: &mut Context) -> Option<(Went, Size)> {
+        match self {
             Short::Text(text) => text.write(stream, cx),
             Short::Files(files) => files.write(level, asked, stream, cx),
             Short::Proxy(_) | Short::Fastcgi(_) => None,
-        })).await
+        }
     }
 
     pub(crate) fn frames(&self, level: &Level, asked: &Asked<'_>, out: &mut Vec<u8>, to: &crate::h2::Within) -> Option<Size> {
