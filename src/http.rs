@@ -2042,7 +2042,7 @@ async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut p
             Some(Ok(())) => true,
             Some(Err((got, asked))) => {
                 could_not_read(&path, got, asked, (r, level));
-                if following.sent() == 0 { pace.sent = 0; }
+                if following.sent() == 0 && stream.tells_sending() { pace.sent = 0; }
                 false
             }
             None => false,
@@ -2062,7 +2062,7 @@ fn could_not_read(path: &std::path::Path, got: std::io::Result<usize>, len: usiz
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), (mut through, ending): (Option<&mut dyn Through>, E)) -> (bool, (usize, usize), Vec<(String, String)>) {
-    if stream.takes_plain() && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && file.len > 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 {
+    if stream.takes_plain() && (stream.tells_sending() || !head.is_empty()) && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && file.len > 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 {
         return send_plain(stream, file, head, pace, asked).await
     }
     let direct = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0 && sends_files(stream);
