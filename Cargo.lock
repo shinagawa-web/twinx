@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "twinx"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64ct",
  "chrono",
@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "twinx-engine-wasm"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "twinx-engine",
  "wasm-bindgen",

@@ -9,7 +9,7 @@ members = ["crates/engine", "crates/engine-wasm"]
 default-members = [".", "crates/engine"]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 
 [dependencies]
 base64ct = { version = "1.8", features = ["alloc"] }
