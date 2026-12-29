@@ -1249,9 +1249,12 @@ pub(crate) async fn asked(config: Arc<Config>, stream: Stream, addrs: crate::h2:
 async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
     let (
         Client { config: owned, mut stream, mut buf, addrs: (listen, local, peer, mut ssl), mut fresh, mut origin, connected, requests, piped, nodelay: undelayed, to_https, .. },
-        Asked { default, end, ends, overflowed, mut room, gone, started, pipelined, mut phase, ahead: begun },
+        Asked { default, end, ends, overflowed, mut room, gone, started, pipelined, mut phase, .. },
     ) = std::future::poll_fn(|_| match steps.take() {
-        Some(Step::Asked(client, asked)) => Poll::Ready((client, asked)),
+        Some(Step::Asked(client, mut asked)) => {
+            if let Some(ahead) = asked.ahead.take() { *spare.shared.get_or_insert_default().ahead.borrow_mut() = Some(ahead); }
+            Poll::Ready((client, asked))
+        }
         other => { steps.set(other); Poll::Pending }
     }).await;
     let _busy = fresh.take().unwrap_or_else(Busy::new);
@@ -1282,7 +1285,6 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
             shared: spare.lend(config, peer.1, stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), undelayed, origin.as_ref().map(|o| o.held.clone().into()).unwrap_or_default()),
             ssl: None,
         };
-        if begun.is_some() { *r.shared.ahead.borrow_mut() = begun; }
         let authority = origin.as_ref().and_then(|o| o.authority);
         let flags_for = |host: Option<&str>| name_flags(config, listen, ssl.as_deref(), host);
         let merges_for = |host: Option<&str>| merges_slashes(config, listen, ssl.as_deref(), host);
@@ -7096,6 +7098,17 @@ fn pooled(level: &Level) -> bool {
     !(level.scgi || level.uwsgi)
 }
 
+fn asked_ahead(r: &Request, tag: usize, up: &Arc<Upstream>) -> Option<Conn> {
+    r.shared.ahead.take().filter(|a| a.tag == tag && Arc::ptr_eq(&a.up, up)).map(|a| a.conn)
+}
+
+fn went_ahead((got, went, _, at): (Vec<u8>, usize, Instant, Instant), answer: &mut Vec<u8>, (whole, came): (usize, &mut u64), begun: &std::cell::OnceCell<Instant>) -> Option<usize> {
+    (*came, *answer) = (got.len() as u64, got);
+    if went < whole { return Some(went) }
+    let _ = begun.set(at);
+    None
+}
+
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
     body_read(r);
     let (host, uri, ssl) = match upstream_uri(Pass { args: !p.grpc, ..p.into() }, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
@@ -7254,7 +7267,6 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or(Cow::Borrowed(host), |t| t.value(r, &sent))).to_string());
     let tag = r.shared.updated.unwrap_or(level as *const Level as usize);
-    let mut ahead = r.shared.ahead.take().filter(|a| a.tag == tag && Arc::ptr_eq(&a.up, up));
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &sent));
     let (mut last, mut waited, mut left) = (None, false, false);
@@ -7277,14 +7289,14 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake) = {
-            let taken = if let Some(ahead) = ahead.take() { Some(ahead.conn) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
+            let mut taken = asked_ahead(r, tag, up);
+            if taken.is_none() && pooled(level) { taken = up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await; }
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             (taken, cached, handshake)
         };
         let socket = bind.filter(|_| !cached).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
-        let asked_at = taken.as_ref().and_then(|c| c.ahead.as_ref()).map(|a| a.2);
-        let (start, mut time, mut counted) = (asked_at.unwrap_or_else(crate::clock::tick_instant), [None; 3], [0; 3]);
+        let (start, mut time, mut counted) = (taken.as_ref().and_then(|c| c.ahead.as_ref()).map_or_else(crate::clock::tick_instant, |a| a.2), [None; 3], [0; 3]);
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.client().filter(|_| handshake)) {
             (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&crate::tls::certificate_path(prefix, &c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.passwords()), level.proxy_ssl.certificate_cache.as_deref()) {
@@ -7293,7 +7305,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             },
             (_, tls) => tls.cloned(),
         };
-        let connecting = asked_at.unwrap_or_else(crate::clock::tick_instant);
+        let connecting = if cached { start } else { crate::clock::tick_instant() };
         let conn = match (taken, &tls) {
             (Some(conn), None) => Ok(conn),
             (taken, tls) => {
@@ -7852,13 +7864,13 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
         let ended = conn.slot.as_ref().filter(|_| unread.is_some()).map(|slot| slot.lock().unwrap().ended());
         let piece = (level.body_buffer, client.as_deref().is_some_and(|c| c.tcp().is_none()));
-        let ahead = conn.ahead.take();
-        let s = &mut conn.stream;
+        let begun = std::cell::OnceCell::new();
         let mut answer = Vec::new();
+        let early = conn.ahead.take().map(|a| went_ahead(*a, &mut answer, (req.len(), &mut bytes[1]), &begun));
+        let s = &mut conn.stream;
         let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
         let mut cut = false;
-        let begun = std::cell::OnceCell::new();
         if conn.slot.is_some() {
             let head = handed.map_or(0, |h| h.1 as u64);
             let sent;
@@ -7876,9 +7888,7 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
             bytes[2] += conn.slot.as_ref().map_or(0, |slot| std::mem::take(&mut slot.lock().unwrap().passed));
         } else {
             let alone = unread.is_none() && file.is_none_or(|f| f.1 == 0);
-            let sent_at = ahead.as_ref().map(|a| a.3);
-            let went = if let Some(a) = ahead { answer = a.0; bytes[1] = answer.len() as u64; Some(a.1).filter(|&n| n < req.len()) } else if alone { send_at_once(s, req).await? } else { Some(0) };
-            if went.is_none() && let Some(at) = sent_at { let _ = begun.set(at); }
+            let went = if let Some(went) = early { went } else if alone { send_at_once(s, req).await? } else { Some(0) };
             bytes[2] += went.unwrap_or(req.len()) as u64;
             if let Some(went) = went {
                 let body = match unread { Some(u) => Some((u, client.as_deref_mut().ok_or(Other(String::new()))?, (max, piece))), None => None };
