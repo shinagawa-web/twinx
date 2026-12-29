@@ -22,7 +22,6 @@ const NOT_FOUND: u16 = 3;
 const TIMED_OUT: u16 = 110;
 const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 
-const PTR: u16 = 12;
 const SRV: u16 = 33;
 
 #[derive(Debug)]
@@ -32,7 +31,6 @@ pub struct Resolver {
     types: Vec<u16>,
     next: AtomicUsize,
     cache: Mutex<Kept<String, Vec<IpAddr>>>,
-    names: Mutex<Kept<IpAddr, String>>,
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
     services: Mutex<Kept<String, Vec<Record>>>,
     asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
@@ -138,7 +136,6 @@ enum Reply {
     Failed(u16),
     NotFound,
     Found(Vec<IpAddr>, Option<String>, u32),
-    Named(String, u32),
     Services(Vec<Record>, Option<String>, u32),
 }
 
@@ -148,7 +145,7 @@ pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     pub fn new(Params { servers, valid, types }: Params) -> Resolver {
-        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), names: Mutex::new(Kept::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()), logs: OnceLock::new() }
+        Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(Kept::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(Kept::new()), asking_services: Mutex::new(HashMap::new()), logs: OnceLock::new() }
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -221,21 +218,6 @@ impl Resolver {
                 Some(Reply::Failed(state)) => return Err(state),
                 _ => return Err(TIMED_OUT),
             }
-        }
-    }
-
-    pub async fn reverse(&self, ip: IpAddr, timeout: Duration) -> Result<String, bool> {
-        let cached = self.names.lock().unwrap().get(&ip, Instant::now());
-        if let Some((name, _)) = cached { return Ok(name) }
-        let first = self.next.fetch_add(1, Ordering::Relaxed);
-        match self.query(&arpa(ip), &[PTR], first, Instant::now() + timeout).await.pop() {
-            Some(Reply::Named(name, ttl)) => {
-                let until = after(self.valid.unwrap_or(Duration::from_secs(ttl as u64)));
-                self.names.lock().unwrap().insert(ip, name.clone(), until, Instant::now());
-                Ok(name)
-            }
-            Some(Reply::NotFound) => Err(true),
-            _ => Err(false),
         }
     }
 
@@ -396,13 +378,6 @@ fn rotated(addrs: Vec<IpAddr>, [all, four, six]: [u32; 3]) -> Vec<IpAddr> {
     v4
 }
 
-fn arpa(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => { let [a, b, c, d] = v4.octets(); format!("{d}.{c}.{b}.{a}.in-addr.arpa") }
-        IpAddr::V6(v6) => v6.octets().iter().rev().map(|b| format!("{:x}.{:x}.", b & 0xf, b >> 4)).collect::<String>() + "ip6.arpa",
-    }
-}
-
 pub fn service_name(service: &str, host: &str) -> String {
     if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") }
 }
@@ -491,7 +466,6 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     if rcode == 3 { return Some(Reply::NotFound); }
     if rcode != 0 { return Some(Reply::Failed(if rcode > 5 { TIMED_OUT } else { rcode })); }
     if flags & 0x0200 != 0 { return Some(Reply::Truncated); }
-    if qtype == PTR { return Some(pointer(msg, at + 4, word(6)?)) }
     let (mut at, mut addrs, mut alias, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
     let mut records = Vec::new();
     for _ in 0..word(6)? {
@@ -512,20 +486,6 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     let cname = match alias.filter(|_| addrs.is_empty() && records.is_empty()) { Some(at) => Some(name(msg, at)?.0), None => None };
     if qtype == SRV { return Some(Reply::Services(records, cname, ttl)) }
     Some(Reply::Found(addrs, cname, ttl))
-}
-
-fn pointer(msg: &[u8], mut at: usize, count: u16) -> Reply {
-    let word = |at: usize| msg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    for _ in 0..count {
-        let Some(next) = skip(msg, at) else { return Reply::Failed(TIMED_OUT) };
-        let (Some(kind), Some(len), Some(ttl)) = (word(next), word(next + 8), msg.get(next + 4..next + 8)) else { return Reply::Failed(TIMED_OUT) };
-        if kind == PTR {
-            let found = (len > 0).then(|| name(msg, next + 10)).flatten();
-            return found.map_or(Reply::Failed(TIMED_OUT), |(host, _)| Reply::Named(host, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]])));
-        }
-        at = next + 10 + usize::from(len);
-    }
-    Reply::Failed(TIMED_OUT)
 }
 
 #[cfg(test)]
@@ -576,12 +536,6 @@ mod tests {
         assert_eq!(decode(&reply(0x8182, &[]), 7, "a.b", A), Reply::Failed(2));
         assert_eq!(decode(&reply(0x8380, &[]), 7, "a.b", A), Reply::Truncated);
         assert_eq!(decode(&reply(0x8180, &[(1, 1, &[1, 2])]), 7, "a.b", A), Reply::Ignore);
-        assert_eq!(decode(&reply(0x8183, &[]), 7, "a.b", PTR), Reply::NotFound);
-        assert_eq!(decode(&reply(0x8180, &[(5, 1, &[1, b'c', 0xc0, 14]), (12, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Named("h".into(), 60));
-        assert_eq!(decode(&reply(0x8180, &[(12, 60, &[])]), 7, "a.b", PTR), Reply::Failed(TIMED_OUT));
-        assert_eq!(decode(&reply(0x8180, &[(39, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Failed(TIMED_OUT));
-        assert_eq!(arpa("127.0.0.1".parse().unwrap()), "1.0.0.127.in-addr.arpa");
-        assert!(arpa("::1".parse().unwrap()).starts_with("1.0.0.0.") && arpa("::1".parse().unwrap()).ends_with(".0.ip6.arpa"));
     }
 
     fn chained(hops: usize, label: usize) -> Vec<u8> {
@@ -1026,18 +980,4 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 
-    #[test]
-    fn a_lookup_removes_names_of_addresses_not_used() {
-        let r = server(|_| reply(0x8182, &[]));
-        let past = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
-        let until = Instant::now() + Duration::from_secs(3600);
-        let ip = |n: u8| IpAddr::from([127, 0, 0, n]);
-        for n in 1..=4 { r.names.lock().unwrap().insert(ip(n), format!("{n}.a.b"), until, past); }
-        let left = || r.names.lock().unwrap().used.values().map(|(ip, _)| *ip).collect::<Vec<_>>();
-        assert_eq!(block_on(r.reverse(ip(1), Duration::from_secs(5))), Ok("1.a.b".into()));
-        assert_eq!(left(), [ip(4), ip(1)]);
-        assert_eq!(block_on(r.reverse(ip(2), Duration::from_secs(5))), Err(false));
-        assert_eq!(left(), [ip(1)]);
-        assert_eq!(r.names.lock().unwrap().found.keys().collect::<Vec<_>>(), [&ip(1)]);
-    }
 }

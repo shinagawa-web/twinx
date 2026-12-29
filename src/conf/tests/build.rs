@@ -69,13 +69,12 @@ fn reading_alone_yields_a_plain_config() {
         http { access_log plain.log; upstream u { server 127.0.0.1:9001; } \
             server { listen 127.0.0.1:8080; server_name a.test; location /a { proxy_pass http://u; if ($arg_x) { set $y 1; } limit_except GET { deny all; } location /a/b { } } location @n { return 204; } } \
             server { listen 127.0.0.1:8081; } } \
-        stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9002; } } \
-        mail { auth_http 127.0.0.1:80/auth; server { listen 127.0.0.1:8025; protocol smtp; } }";
+        stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9002; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = crate::conf::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(read.error, Ok(()));
     let config: &ConfigOf<kind::Plain> = &read.config;
-    assert_eq!((config.workers, config.servers.len(), read.stream.len(), read.mail.len()), (3, 2, 1, 1));
+    assert_eq!((config.workers, config.servers.len(), read.stream.len()), (3, 2, 1));
     let a = &config.servers[0].locations[0].level;
     let (proxy, log) = (a.proxy_id, a.access_log_id);
     assert!(proxy.is_some() && log.is_some() && log == config.servers[1].level.access_log_id);
@@ -84,7 +83,7 @@ fn reading_alone_yields_a_plain_config() {
 
     let c = crate::conf::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     assert!(dir.join("plain.log").exists());
-    assert_eq!((c.workers, c.servers.len(), c.stream.len(), c.mail.len(), c.upstreams.len()), (3, 2, 1, 1, 1));
+    assert_eq!((c.workers, c.servers.len(), c.stream.len(), c.upstreams.len()), (3, 2, 1, 1));
     let s = &c.servers[0];
     assert_eq!(s.locations.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["/a", "/a/b", "@n"]);
     assert_eq!((&s.children[..], &s.locations[0].children[..]), (&[0, 2][..], &[1][..]));

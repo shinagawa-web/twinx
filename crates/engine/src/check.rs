@@ -285,7 +285,6 @@ fn at_block_end(before: &[Directive], d: &Directive, ctx: Context, server: Serve
             .or_else(|| uncertified(block))
             .or_else(|| crate::unknown_variable::in_http(before, block)),
         "stream" => at_stream_end(block).or_else(|| crate::unknown_variable::in_stream(before, block)),
-        "mail" => at_mail_end(block),
         _ => None,
     }
 }
@@ -353,24 +352,6 @@ fn at_stream_end(block: &[Directive]) -> Option<String> {
     if !before("1.25") { return uncertified(block) }
     if named(block, &CERTIFYING) { return None }
     read.iter().find_map(|(_, listens)| listens.iter().rfind(|l| l.ssl)).map(|l| no_certificate("listen ... ssl", l.at))
-}
-
-fn at_mail_end(block: &[Directive]) -> Option<String> {
-    let read = distinct_listens(block)?;
-    let known = |port: u16| crate::mail::Protocol::by_port(port).is_some();
-    let unknown = read.iter().find(|(s, listens)| !named(inside(s), &["protocol"]) && !listens.iter().any(|l| known(l.port)));
-    if let Some((s, _)) = unknown { return Some(format!("unknown mail protocol for server in {}", s.at)) }
-    if named(block, &CERTIFYING) { return None }
-    let uncertified = read.iter().find_map(|(s, listens)| {
-        if let Some(l) = listens.iter().rfind(|l| l.ssl) { return Some(no_certificate("listen ... ssl", l.at)) }
-        let given = inside(s).iter().chain(block).find(|d| d.name == "starttls")?;
-        ["on", "only"].contains(&given.args.first()?.as_str()).then(|| no_certificate("starttls", &given.at))
-    });
-    uncertified.or_else(|| {
-        if block.iter().any(|d| d.name == "auth_http") { return None }
-        let (s, _) = read.iter().find(|(s, _)| !named(inside(s), &["auth_http"]))?;
-        Some(format!("no \"auth_http\" is defined for server in {}", s.at))
-    })
 }
 
 fn uncertified(block: &[Directive]) -> Option<String> {
@@ -889,22 +870,6 @@ mod tests {
         assert_eq!(reported("stream {\n server {\n  listen 443 ssl;\n  return a;\n }\n", ""), "unexpected end of file, expecting \"}\" in t:6");
     }
 
-    #[test]
-    fn an_error_at_the_end_of_mail_comes_before_a_later_syntax_error() {
-        for (text, want) in [
-            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 993 ssl;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:4"),
-            ("mail {\n server {\n  listen 143;\n }\n server {\n  starttls on;\n  listen 993 ssl;\n }\n}\nerror_log \"a;\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:7"),
-            ("mail {\n starttls only;\n server {\n  listen 143;\n  starttls off;\n }\n server {\n  listen 110;\n }\n}\n}\n", "no \"ssl_certificate\" is defined for the \"starttls\" directive in t:2"),
-            ("mail {\n server {\n  listen 993 ssl;\n }\n server {\n  listen 9000;\n }\n}\n}\n", "unknown mail protocol for server in t:5"),
-            ("mail {\n server {\n  listen 143;\n  auth_http 127.0.0.1:1;\n }\n server {\n  listen 9000;\n  protocol imap;\n }\n}\n}\n", "no \"auth_http\" is defined for server in t:6"),
-            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 993 ssl;\n  ssl_certificate a;\n }\n}\n}\n", "unexpected \"}\" in t:8"),
-            ("mail {\n auth_http 127.0.0.1:1;\n server {\n  listen 143;\n }\n}\n}\n", "unexpected \"}\" in t:7"),
-            ("mail {\n server {\n  listen 993 ssl;\n }\n", "unexpected end of file, expecting \"}\" in t:5"),
-        ] {
-            assert_eq!(reported(text, ""), want, "{text}");
-        }
-    }
-
     fn warned(minor: &str, text: &str) -> (Vec<String>, String) {
         use crate::nginx_version::{NginxVersion, with};
         with(Some(NginxVersion::find(minor).unwrap()), || {
@@ -989,7 +954,6 @@ mod tests {
             ("http { server { listen 80; location /a { } location /a { } } } }\n", "duplicate location \"/a\" in t:1"),
             ("http { server { listen 443 ssl; } }\n}\n", "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t:1"),
             ("http { server { connection_pool_size 16k; } }\n}\n", "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\" in t:1"),
-            ("mail { server { listen 25; protocol smtp; } }\n}\n", "no \"auth_http\" is defined for server in t:1"),
             ("http { server { listen 80; location /a { } location /a { } }", "unexpected end of file, expecting \"}\" in t:1"),
             ("http { server { listen 443 ssl; }\n", "unexpected end of file, expecting \"}\" in t:2"),
         ] {
@@ -1036,7 +1000,6 @@ mod tests {
             ("events { }\nhttp {\nupstream u {\n".into(), eof(4)),
             ("events { }\nstream {\nserver {\n".into(), eof(4)),
             ("events { }\nstream {\nserver { listen 80; }\n".into(), eof(4)),
-            ("events { }\nmail {\nserver { listen 9000; }\n".into(), eof(4)),
         ];
         for v in VERSIONS {
             for (text, want) in &cases {

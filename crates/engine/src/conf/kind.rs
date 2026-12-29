@@ -20,7 +20,6 @@ pub trait Kind {
     type Tables: Debug + Default;
     type MainLogs: Debug + Default;
     type LogPaths: Debug + Default;
-    type Mail: Debug + Default;
     type Stream: Debug + Default;
     type Upstreams: Debug + Default;
     type Caches: Debug + Default;
@@ -49,7 +48,6 @@ impl Kind for Plain {
     type Tables = ();
     type MainLogs = ();
     type LogPaths = ();
-    type Mail = ();
     type Stream = ();
     type Upstreams = ();
     type Caches = ();

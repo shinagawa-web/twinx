@@ -202,8 +202,8 @@ fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
 
 #[test]
 fn the_engine_table_of_twinx_directives_is_the_spec_table() {
-    use super::super::{EVENTS, HTTP, LIF, LMT, LOC, MAIL, MAIN, MSRV, SIF, SRV, SSRV, STREAM, SUPS, UPS, directives, engine_context};
-    let bits = [MAIN, EVENTS, HTTP, SRV, LOC, UPS, LIF, SIF, LMT, MAIL, MSRV, STREAM, SSRV, SUPS];
+    use super::super::{EVENTS, HTTP, LIF, LMT, LOC, MAIN, SIF, SRV, SSRV, STREAM, SUPS, UPS, directives, engine_context};
+    let bits = [MAIN, EVENTS, HTTP, SRV, LOC, UPS, LIF, SIF, LMT, STREAM, SSRV, SUPS];
     let specs: Vec<_> = directives()
         .map(|&(name, ctx, min, max, block)| (name, bits.iter().filter(|&&b| ctx & b != 0).filter_map(|&b| engine_context(b)).collect::<Vec<_>>(), min, max, block))
         .collect();
@@ -268,8 +268,15 @@ fn the_engine_check_gives_the_directive_level_error_and_unread_directive_notes_o
 }
 
 #[test]
+fn a_mail_block_is_refused() {
+    for text in ["events { }\nmail { }", "events { }\nmail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap; } }"] {
+        assert_eq!(build_text(text).unwrap_err(), "\"mail\" directive is not implemented by twinx in t.conf:2", "{text}");
+    }
+}
+
+#[test]
 fn an_unknown_directive_is_named_as_nginx_does_in_every_block() {
-    for text in ["http {\nnosuch 1; }", "http { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "http { server { listen 127.0.0.1:8080;\nnosuch 1; } }", "stream {\nnosuch 1; }", "stream { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "stream { server { listen 127.0.0.1:9000; return a;\nnosuch 1; } }", "mail {\nnosuch 1; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8143; protocol imap;\nnosuch 1; } }"] {
+    for text in ["http {\nnosuch 1; }", "http { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "http { server { listen 127.0.0.1:8080;\nnosuch 1; } }", "stream {\nnosuch 1; }", "stream { upstream u { server 127.0.0.1:1;\nnosuch 1; } }", "stream { server { listen 127.0.0.1:9000; return a;\nnosuch 1; } }"] {
         assert_eq!(build_text(text).unwrap_err(), "unknown directive \"nosuch\" in t.conf:2", "{text}");
     }
     let (built, notes) = analyzed("stream { upstream u { server 127.0.0.1:1;\nnosuch 1; } }");
@@ -427,7 +434,7 @@ fn tallied(path: &Path, dir: &Path, tally: &mut Tally) {
             let os = check(main, dir, &crate::host::Os, notes.clone());
             page_answers_as(&os, check(main, dir, &Page, notes), path, conf, tally);
             if os.0.is_ok() && let Ok(r) = read {
-                let accepted = twinx_engine::conf::Accepted { config: r.config, passes: r.passes, stream: Vec::new(), stream_maps: Default::default(), mail: Vec::new() };
+                let accepted = twinx_engine::conf::Accepted { config: r.config, passes: r.passes, stream: Vec::new(), stream_maps: Default::default() };
                 page_chooses_as_explained(&accepted, path, conf, tally);
                 read = Ok(Read { config: accepted.config, passes: accepted.passes, ..r });
             }
@@ -495,7 +502,6 @@ fn directives_repeated_only_in_http() {
     for (conf, name) in [
         ("stream { proxy_next_upstream on; proxy_next_upstream on; }", "proxy_next_upstream"),
         ("stream { server { listen 127.0.0.1:9000; return a; return b; } }", "return"),
-        ("mail { server_name a; server_name b; }", "server_name"),
         ("stream { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver 127.0.0.1; } }", "resolver"),
     ] {
         assert_eq!(build_text(conf).unwrap_err(), format!("\"{name}\" directive is duplicate in t.conf:1"));
@@ -516,7 +522,6 @@ fn ports_that_are_not_numbers() {
             (format!("stream {{ server {{ listen 127.0.0.1:9000; pass {a}; }} }}"), format!("\"{a}\" of the \"pass\" directive")),
             (format!("http {{ server {{ listen {a}; }} }}"), format!("\"{a}\" of the \"listen\" directive")),
             (format!("http {{ access_log syslog:server={a}; }}"), format!("syslog server \"{a}\"")),
-            (format!("mail {{ auth_http http://{a}/x; }}"), format!("auth_http \"{a}/x\"")),
         ] {
             assert_eq!(build_text(&conf).unwrap_err(), format!("invalid port in {what} in t.conf:1"));
         }

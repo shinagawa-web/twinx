@@ -29,7 +29,6 @@ pub mod loc_tree;
 pub mod location;
 pub mod log;
 pub mod lua_directives;
-pub mod mail;
 pub mod map;
 pub mod missing_module;
 pub mod nginx_directives;

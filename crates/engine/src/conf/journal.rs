@@ -5,7 +5,6 @@ use super::*;
 pub enum Block {
     Http,
     Stream,
-    Mail,
 }
 
 #[allow(dead_code)]

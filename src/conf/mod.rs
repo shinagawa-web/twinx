@@ -19,7 +19,6 @@ mod building;
 mod cache_build;
 mod journal_build;
 mod log_build;
-mod mail_build;
 mod methods;
 mod plain_build;
 mod quic_build;

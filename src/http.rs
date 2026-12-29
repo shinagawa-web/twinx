@@ -58,12 +58,12 @@ const REASONS: &[(u16, &str)] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Module { Http, Stream, Mail }
+pub enum Module { Http, Stream }
 
 pub type Listener = (TcpListener, SocketAddr, Module);
 
 pub fn module(config: &Config, addr: SocketAddr) -> Module {
-    if config.mail.iter().any(|s| s.listen.contains(&addr)) { Module::Mail } else if config.stream.iter().any(|s| s.listen.contains(&addr)) { Module::Stream } else { Module::Http }
+    if config.stream.iter().any(|s| s.listen.contains(&addr)) { Module::Stream } else { Module::Http }
 }
 
 fn sockets(config: &Config) -> Vec<(SocketAddr, Module)> {
@@ -71,23 +71,20 @@ fn sockets(config: &Config) -> Vec<(SocketAddr, Module)> {
     let binds: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.binds).copied().collect();
     fold(&mut addrs, |a| binds.contains(a));
     let taken: HashSet<SocketAddr> = addrs.iter().copied().collect();
-    let mut mail = distinct(config.mail.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
-    let binds: HashSet<SocketAddr> = config.mail.iter().flat_map(|s| &s.binds).copied().collect();
-    fold(&mut mail, |a| binds.contains(a));
     let mut stream = distinct(config.stream.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
     let binds: HashSet<SocketAddr> = config.stream.iter().flat_map(|s| &s.binds).filter(|b| !b.1).map(|b| b.0).collect();
     fold(&mut stream, |a| binds.contains(a));
-    addrs.into_iter().map(|a| (a, Module::Http)).chain(mail.into_iter().map(|a| (a, Module::Mail))).chain(stream.into_iter().map(|a| (a, Module::Stream))).collect()
+    addrs.into_iter().map(|a| (a, Module::Http)).chain(stream.into_iter().map(|a| (a, Module::Stream))).collect()
 }
 
 fn both_families(config: &Config) -> HashSet<SocketAddr> {
-    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    let given = first(config.stream.iter().flat_map(|s| &s.sockets));
     config.servers.iter().flat_map(|s| &s.ipv6only_off).filter(|o| !o.1).map(|o| o.0).chain(given.into_iter().filter(|g| g.1.ipv6only_off).map(|g| g.0)).collect()
 }
 
 fn multipath(config: &Config) -> HashSet<SocketAddr> {
     let options = first(config.servers.iter().flat_map(|s| &s.sockopts));
-    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    let given = first(config.stream.iter().flat_map(|s| &s.sockets));
     let given = given.into_iter().filter(|g| !options.contains_key(&g.0)).map(|g| (g.0, g.1.opts));
     options.iter().map(|o| (*o.0, *o.1)).chain(given).filter(|o| o.1.multipath).map(|o| o.0).collect()
 }
@@ -116,7 +113,7 @@ pub(crate) fn try_bind(addr: SocketAddr, kind: socket2::Type, ipv6only: bool, mu
 
 pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<Listener>, String> {
     let addrs = sockets(config);
-    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    let given = first(config.stream.iter().flat_map(|s| &s.sockets));
     let listening = |addr: SocketAddr| given.get(&addr).copied().unwrap_or_default();
     let backlogs = first(config.servers.iter().flat_map(|s| &s.backlogs));
     let backlog = |addr| backlogs.get(&addr).copied().or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
@@ -590,13 +587,6 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
                 Err(n) => { drop(stream); refused(&config, addr, false, n); continue }
             };
             crate::shm::count(Stat::Handled);
-            if let (Module::Mail, Some(server)) = (module, config.mail.iter().find(|s| s.listen.contains(&addr))) {
-                let local = if addr.ip().is_unspecified() { stream.local_addr().map_or(addr, |a| SocketAddr::new(a.ip(), addr.port())) } else { addr };
-                let (server, addr) = config.mail.iter().find(|s| local != addr && s.listen.contains(&local)).map_or((server, addr), |s| (s, local));
-                let local = stream.local_addr().unwrap_or(addr);
-                crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), Stream::Tcp(stream), None, (peer, addr, local, number()))));
-                continue
-            }
             if module == Module::Stream {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
                 let found = SocketAddr::new(local.ip(), addr.port());
@@ -621,7 +611,6 @@ fn not_accepted(config: &Config, (addr, module): (SocketAddr, Module), e: &std::
     let logs = match module {
         Module::Http => route::on_address(config, &addr, false).map(|on| &config.servers[on.default].level.error_log),
         Module::Stream => config.stream.on(&addr).map(|on| &on.default().error_log),
-        Module::Mail => config.mail.iter().find(|s| s.listen.contains(&addr)).map(|s| &s.error_log),
     };
     log_about(logs.map_or(&[], Vec::as_slice), severity, &format!("accept4() failed {}", os_error(e)), (0, "\n"));
     Duration::from_millis(delay)
@@ -10305,18 +10294,9 @@ pub(crate) mod tests {
     fn each_worker_owns_the_listeners_of_one_address_in_two_modules() {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         for worker in 0..2 {
-            let listeners: Vec<Listener> = [Module::Mail, Module::Stream].into_iter().map(|m| (TcpListener::bind(addr).unwrap(), addr, m)).collect();
-            assert_eq!(own(listeners, worker).0.iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Mail, Module::Stream]);
+            let listeners: Vec<Listener> = [Module::Http, Module::Stream].into_iter().map(|m| (TcpListener::bind(addr).unwrap(), addr, m)).collect();
+            assert_eq!(own(listeners, worker).0.iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Http, Module::Stream]);
         }
-    }
-
-    #[test]
-    fn mail_and_stream_on_one_address_without_a_port_bind_a_socket_each() {
-        let text = "events { } mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1; protocol smtp; } } stream { server { listen 127.0.0.1; return x; } }";
-        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-        let bound = bind(&config, &[], |_| {}).unwrap();
-        assert_eq!(bound.iter().map(|l| l.2).collect::<Vec<_>>(), [Module::Mail, Module::Stream]);
-        assert_ne!(bound[0].0.local_addr().unwrap(), bound[1].0.local_addr().unwrap());
     }
 
     #[test]

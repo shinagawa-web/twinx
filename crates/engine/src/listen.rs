@@ -103,20 +103,11 @@ pub fn stream_listening(args: &[String], at: &str) -> Result<Listening, String> 
     Ok(params)
 }
 
-pub fn mail_listening(args: &[String], at: &str) -> Result<Listening, String> {
-    let allowed: Vec<&str> = ["bind", "ssl", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "so_keepalive="].into_iter()
-        .chain(since("1.19").then_some("proxy_protocol"))
-        .chain(since("1.29").then_some("multipath"))
-        .collect();
-    listening(args, at, &allowed, invalid_parameter).map_err(|(_, e)| e)
-}
-
 pub fn listen_refusal(d: &Directive, ctx: Context) -> Option<String> {
     let (addr, params) = d.args.split_first().filter(|_| d.name == "listen")?;
     let read = match ctx {
         Context::HttpServer => |args: &[String], at: &str| http_listening(args, at).map_err(|(_, e)| e),
         Context::StreamServer => stream_listening,
-        Context::MailServer => mail_listening,
         _ => return None,
     };
     listen_url(addr).map_err(|e| crate::units::at(d, e)).and_then(|()| read(params, &d.at)).err()

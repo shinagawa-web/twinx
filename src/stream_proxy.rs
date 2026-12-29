@@ -828,14 +828,6 @@ async fn serve_with(on: Arc<Named>, config: Option<Arc<crate::conf::Config>>, cl
             return
         }
         let number = session.number;
-        if to.1 == Module::Mail {
-            let (cipher, protocol) = (session.ssl_cipher.take().unwrap_or_default(), session.ssl_protocol.take().unwrap_or_default());
-            let ssl = session.ssl_client.take().map(|s| Box::new(crate::tls::Session { cipher, protocol, ..s }));
-            let remote = session.remote;
-            drop((session, busy));
-            mailed(config, stream, ssl, to.0, (remote, local, number)).await;
-            return
-        }
         drop((session, busy));
         Box::pin(crate::http::handed(config, stream, to.0, (local, peer, number))).await;
         return
@@ -859,21 +851,12 @@ fn passed(config: Arc<crate::conf::Config>, client: crate::stream::Stream, to: S
     })
 }
 
-async fn mailed(config: Arc<crate::conf::Config>, client: crate::stream::Stream, ssl: Option<Box<crate::tls::Session>>, to: SocketAddr, (peer, local, number): (SocketAddr, SocketAddr, u64)) {
-    let connected = client.tcp().and_then(|t| t.local_addr().ok()).unwrap_or(local);
-    let local = if to.ip().is_unspecified() { connected } else { to };
-    let on = |addr: SocketAddr| config.mail.iter().find(|s| s.listen.contains(&addr)).map(|s| (s.clone(), addr));
-    let Some((server, addr)) = on(SocketAddr::new(local.ip(), to.port())).or_else(|| on(to)) else { return };
-    Box::pin(crate::mail::serve(server, client, ssl, (peer, addr, local, number))).await
-}
-
 fn listener(config: &crate::conf::Config, to: SocketAddr) -> Option<(SocketAddr, Module)> {
     let stream = |a: SocketAddr| config.stream.on(&a).map(|_| (a, Module::Stream));
-    let mail = |a: SocketAddr| config.mail.iter().any(|s| s.listen.contains(&a));
     let http = crate::http::listener(config, to).map(|a| (a, Module::Http));
     let any: IpAddr = if to.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
     let wildcard = Some(SocketAddr::new(any, to.port())).filter(|_| !crate::unix::is(&to));
-    stream(to).or_else(|| http.filter(|on| on.0 == to)).or_else(|| wildcard.and_then(stream)).or(http).or_else(|| (mail(to) && !wildcard.is_some_and(|a| a != to && mail(a))).then_some((to, Module::Mail)))
+    stream(to).or_else(|| http.filter(|on| on.0 == to)).or_else(|| wildcard.and_then(stream)).or(http)
 }
 
 fn unverified(session: &Session<'_>, owner: &Server) -> bool {

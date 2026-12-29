@@ -1,7 +1,6 @@
 use core::net::IpAddr;
 
 use crate::addr::Socket;
-use crate::conf::mail::MailRead;
 use crate::conf::stream::StreamRead;
 use crate::conf::{Accepted, OpOf, ReadConfig, ReadLevel, ReadLocation, ReadServer, StreamMaps, Written};
 use crate::location::Match;
@@ -198,29 +197,11 @@ fn reason(named: Option<&ServerName>, default_at: Option<&str>) -> &'static str 
     }
 }
 
-#[derive(Debug)]
-pub struct ChosenMail<'a> {
-    pub on: Socket,
-    pub server: &'a MailRead,
-}
-
-impl ChosenMail<'_> {
-    pub fn settings(&self) -> Vec<Setting> {
-        let mut out = settings_of(&self.server.written);
-        if !out.iter().any(|s| s.name == "protocol") {
-            let after = out.iter().take_while(|s| s.name == "listen").count();
-            out.insert(after, Setting { name: "protocol", value: self.server.server.protocol.name().into(), at: None });
-        }
-        out
-    }
-}
-
 const MAX_PASSES: usize = 10;
 
 pub enum Taken<'a> {
     Stream(ChosenStream<'a>),
     Http(&'a Socket, &'a ReadServer),
-    Mail(ChosenMail<'a>),
     Closed(String),
 }
 
@@ -248,8 +229,7 @@ fn stream_or_http(accepted: &Accepted) -> impl Iterator<Item = &Socket> {
 }
 
 pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Connect) -> Result<Passed<'a>, String> {
-    let mail: Vec<(Socket, &MailRead)> = accepted.mail.iter().flat_map(|s| s.server.listen.iter().map(move |a| (a.clone(), s))).collect();
-    let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes) || mail.iter().any(|(a, _)| takes(a));
+    let listening = |takes: &dyn Fn(&Socket) -> bool| stream_or_http(accepted).any(takes);
     let stream = || accepted.stream.iter().flat_map(|s| &s.server.listen);
     let connected = first.local.clone();
     let (mut c, mut steps, mut may_differ, mut passes, mut secured) = (first, Vec::new(), false, 0, false);
@@ -264,7 +244,6 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
         if passes > MAX_PASSES { break Taken::Closed("stream pass cycle".into()) }
         let exact = listening(&|a| *a == addr);
         may_differ |= !exact && listening(&|a| a.is_stand_in() && same_port(a, &addr));
-        let own_mail = |a: &Socket, s: &MailRead| *a == addr && (s.server.binds.contains(a) || !mail.iter().any(|(w, _)| w != a && wildcard_of(w, a)));
         let takes = |a: &Socket| if exact { *a == addr } else { wildcard_of(a, &addr) };
         secured |= c.ssl;
         if let Some(on) = stream().find(|a| takes(a)) {
@@ -279,9 +258,6 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
             let server = default_server(&accepted.config, on, false);
             steps.push(format!("http default server {}", server.at));
             break Taken::Http(on, server);
-        } else if let Some((on, server)) = mail.iter().find(|(a, s)| own_mail(a, s)) {
-            steps.push(format!("mail server {}", server.at));
-            break Taken::Mail(ChosenMail { on: on.clone(), server });
         } else {
             break Taken::Closed(format!("port not found for \"{addr}\""));
         }
@@ -292,13 +268,6 @@ pub fn follow_pass<'a>(accepted: &'a Accepted, first: ChosenStream<'a>, to: &Con
         _ => {}
     }
     Ok(Passed { steps, last, may_differ })
-}
-
-pub fn choose_mail<'a>(servers: &'a [MailRead], to: &Connect) -> Result<ChosenMail<'a>, String> {
-    let sockets: Vec<(Socket, &MailRead)> = servers.iter().flat_map(|s| s.server.listen.iter().map(move |a| (a.clone(), s))).collect();
-    let on = listen_in(sockets.iter().map(|(a, _)| a), &to.host, to.port, to.unix.as_deref(), to.client)?;
-    let server = sockets.iter().find(|(a, _)| a == on).map(|(_, s)| *s).ok_or_else(|| format!("no server listens on {on}"))?;
-    Ok(ChosenMail { on: on.clone(), server })
 }
 
 pub fn head(ask: &Ask) -> String {
@@ -863,7 +832,6 @@ server { listen 9000; server_name star.a; return a; }
             let last = match p.last {
                 Taken::Stream(c) => format!("stream {}{}", c.server.at, if c.rejects { " rejects" } else { "" }),
                 Taken::Http(on, s) => format!("http {on} {}", s.at),
-                Taken::Mail(c) => format!("mail {} {}", c.on, c.server.at),
                 Taken::Closed(why) => why,
             };
             (p.steps, last)
@@ -875,7 +843,7 @@ server { listen 9000; server_name star.a; return a; }
     }
 
     #[test]
-    fn a_passed_connection_is_taken_by_the_stream_http_or_mail_server_of_the_address() {
+    fn a_passed_connection_is_taken_by_the_stream_or_http_server_of_the_address() {
         let text = "stream {\nserver { listen 9000; pass 127.0.0.1:81; }\nserver { listen 9001; pass 127.0.0.2:81; }\nserver { listen 9002; pass 127.0.0.1:143; }\nserver { listen 9003; pass 127.0.0.1:9004; }\nserver { listen 9004; pass unix:/s; }\nserver { listen unix:/s; return s; }\nserver { listen 9005; pass [::1]:81; }\nserver { listen 9006; pass 127.0.0.1:9007; }\nserver { listen 9007 udp; return u; }\nserver { listen 9008; pass 0.0.0.0:81; }\nserver { listen 9009; return r; }\nserver { listen 9010; pass 127.0.0.1:25; }\nserver { listen 9011; pass 127.0.0.1:110; }\nserver { listen 9012; pass 0.0.0.0:143; } server { listen 9013; pass 127.0.0.1:995; }\n}\nhttp {\nserver { listen 81; }\nserver { listen 127.0.0.1:81; }\nserver { listen 81 default_server; server_name d; }\n}\nmail {\nauth_http 127.0.0.1:9;\nserver { listen 143; }\nserver { listen 127.0.0.1:25; }\nserver { listen 110; }\nserver { listen 127.0.0.1:110; }\nserver { listen 995; }\nserver { listen 127.0.0.1:995 bind; }\n}";
         for minor in ["1.25", "1.31"] {
             let a = accepted_at(minor, text);
@@ -883,10 +851,7 @@ server { listen 9000; server_name star.a; return a; }
                 (9000, &["pass 127.0.0.1:81", "http default server t:20"][..], "http 127.0.0.1:81 t:20"),
                 (9001, &["pass 127.0.0.2:81", "http default server t:21"], "http 0.0.0.0:81 t:21"),
                 (9002, &["pass 127.0.0.1:143", "port not found for \"127.0.0.1:143\""], "port not found for \"127.0.0.1:143\""),
-                (9010, &["pass 127.0.0.1:25", "mail server t:26"], "mail 127.0.0.1:25 t:26"),
                 (9011, &["pass 127.0.0.1:110", "port not found for \"127.0.0.1:110\""], "port not found for \"127.0.0.1:110\""),
-                (9012, &["pass 0.0.0.0:143", "mail server t:25"], "mail 0.0.0.0:143 t:25"),
-                (9013, &["pass 127.0.0.1:995", "mail server t:30"], "mail 127.0.0.1:995 t:30"),
                 (9003, &["pass 127.0.0.1:9004", "stream server t:7", "pass unix:/s", "stream server t:8"], "stream t:8"),
                 (9005, &["pass [::1]:81", "port not found for \"[::1]:81\""], "port not found for \"[::1]:81\""),
                 (9006, &["pass 127.0.0.1:9007", "port not found for \"127.0.0.1:9007\""], "port not found for \"127.0.0.1:9007\""),
@@ -918,35 +883,10 @@ server { listen 9000; server_name star.a; return a; }
         assert_eq!(passed("1.31", &a, tcp(9001, Some("b"))).1, "stream t:6");
     }
 
-    fn mailed(a: &crate::conf::Accepted, host: &str, port: u16) -> Result<(String, String), String> {
-        choose_mail(&a.mail, &Connect { host: host.into(), port, unix: None, udp: false, sni: None, client: None }).map(|c| (c.on.to_string(), c.server.at.clone()))
-    }
-
     #[test]
-    fn a_mail_connection_takes_the_exact_address_then_the_wildcard() {
-        for minor in ["1.18", "1.31"] {
-            let a = accepted_at(minor, "mail {\nauth_http 127.0.0.1:9;\nserver { listen 143; }\nserver { listen 127.0.0.1:143; protocol pop3; }\nserver { listen [::1]:143; listen 127.0.0.1:2525; protocol smtp; }\n}\nstream { server { listen 9000; return a; } }");
-            let took = |on: &str, at: &str| Ok((on.to_string(), at.to_string()));
-            assert_eq!(mailed(&a, "127.0.0.1", 143), took("127.0.0.1:143", "t:5"));
-            assert_eq!(mailed(&a, "127.0.0.2", 143), took("0.0.0.0:143", "t:4"));
-            assert_eq!(mailed(&a, "[::1]", 143), took("[::1]:143", "t:6"));
-            assert_eq!(mailed(&a, "127.0.0.1", 2525), took("127.0.0.1:2525", "t:6"));
-            assert_eq!(mailed(&a, "127.0.0.1", 9000), Err("no server listens on port 9000".into()));
-        }
-    }
-
-    #[test]
-    fn a_mail_protocol_guessed_from_the_port_is_a_setting_without_a_place() {
-        let a = accepted_at("1.31", "mail {\nauth_http 127.0.0.1:9;\nstarttls off;\nserver { listen 110; listen 2110; }\nserver { listen 143; protocol smtp; }\n}");
-        let said = |port: u16| choose_mail(&a.mail, &Connect { host: "127.0.0.1".into(), port, unix: None, udp: false, sni: None, client: None }).unwrap().settings().into_iter().map(|s| format!("{} {} {}", s.at.unwrap_or_default(), s.name, s.value)).collect::<Vec<_>>();
-        for port in [110, 2110] { assert_eq!(said(port), ["t:5 listen 110", "t:5 listen 2110", " protocol pop3", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]) }
-        assert_eq!(said(143), ["t:6 listen 143", "t:6 protocol smtp", "t:4 starttls off", "t:3 auth_http 127.0.0.1:9"]);
-    }
-
-    #[test]
-    fn stream_and_mail_servers_reach_explain_apart_from_http() {
-        let a = accepted_at("1.31", "stream { server { listen 9000; return a; } }\nmail { auth_http 127.0.0.1:9; server { listen 143; } }\nhttp { server { listen 80; } }");
-        assert_eq!((a.stream[0].at.as_str(), a.mail[0].at.as_str()), ("t:2", "t:3"));
+    fn stream_servers_reach_explain_apart_from_http() {
+        let a = accepted_at("1.31", "stream { server { listen 9000; return a; } }\nhttp { server { listen 80; } }");
+        assert_eq!(a.stream[0].at, "t:2");
         assert_eq!(listen(&a.config, "127.0.0.1", 9000, None, None).unwrap_err(), "no server listens on port 9000");
         assert_eq!(streamed(&a, "127.0.0.1", 80, false), Err("no server listens on port 80".into()));
     }

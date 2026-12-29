@@ -7,7 +7,6 @@ pub const ACCESS_DIRECTIVES: &[Spec] = &[
     ("limit_conn", SSM, 2, 2, false),
     ("limit_conn_dry_run", SSM, 1, 1, false),
     ("limit_conn_log_level", SSM, 1, 1, false),
-    ("set_real_ip_from", MSM, 1, 1, false),
     ("auth_basic", HSL | LMT, 1, 1, false),
     ("allow", HSL | LMT, 1, 1, false),
     ("deny", HSL | LMT, 1, 1, false),

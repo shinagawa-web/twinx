@@ -283,13 +283,12 @@ fn host_lookups() {
 }
 
 #[test]
-fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
-    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { geoip_country /fake/country.dat; quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { geoip_country /fake/country.dat; upstream s { server backend:9001; } server { listen backend:9000; pass 10.0.0.1:9002; } server { listen backend:9003; proxy_pass s; } }\nmail { auth_http backend:81/auth; server { listen backend:25; } server { listen backend:26; protocol smtp; server_name mx; } }";
+fn reading_http_and_stream_takes_machine_facts_from_the_host_only() {
+    let text = "load_module /fake/m.so;\nevents { }\nuser www;\nworker_processes auto;\nerror_log syslog:server=backend;\nhttp { geoip_country /fake/country.dat; quic_host_key /fake/host.key; upstream u { server backend:8081; } server { listen backend:8080; location / { proxy_pass http://u; } location /b { proxy_pass http://backend:8082; } } }\nstream { geoip_country /fake/country.dat; upstream s { server backend:9001; } server { listen backend:9000; pass 10.0.0.1:9002; } server { listen backend:9003; proxy_pass s; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, Path::new("/p"), &Fake, None).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |port: u16| SocketAddr::from(([10, 0, 0, 1], port));
     let both = |port: u16| vec![addr(port), SocketAddr::from(([10, 0, 0, 2], port))];
-    let sockets = |port: u16| both(port).into_iter().map(Into::into).collect::<Vec<twinx_engine::addr::Socket>>();
     let pass = || Some(vec![crate::stream_proxy::Piece::Text("10.0.0.1:9002".into())]);
     assert_eq!(read.error, Ok(()));
     assert_eq!((read.config.workers, read.config.user.as_ref().map(|u| (u.uid, u.gid))), (6, Some((33, 34))));
@@ -300,10 +299,9 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     assert_eq!(read.implicit.values().map(|(_, a)| a.clone()).collect::<Vec<_>>(), [[Addr::Inet(addr(8082)), Addr::Inet("[::2]:8082".parse().unwrap())]]);
     assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to), (&both(9000).into_iter().map(Into::into).collect::<Vec<twinx_engine::addr::Socket>>(), &pass()));
     assert_eq!(read.stream_groups[0].peers.iter().map(|p| (&*p.name, p.addr.clone())).collect::<Vec<_>>(), both(9001).into_iter().map(|a| ("backend:9001", a.into())).collect::<Vec<_>>());
-    assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| crate::unix::of(&a.addr)))).collect::<Vec<_>>(), [("fake", sockets(25), Some(addr(81))), ("mx", sockets(26), Some(addr(81)))]);
     let analyzed = super::super::read(&main, Path::new("/p"), &Fake, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(analyzed.error, Ok(()));
-    assert_eq!((analyzed.mail[0].server.name.as_str(), &analyzed.stream[0].level.pass_to), ("fake", &pass()));
+    assert_eq!(analyzed.stream[0].level.pass_to, pass());
     for (text, error) in [
         ("http { geoip_country /fake/none; }", "GeoIP_open(\"/fake/none\") failed in t.conf:1"),
         ("stream { geoip_org /fake/directory; }", "GeoIP_open(\"/fake/directory\") failed in t.conf:1"),
@@ -446,8 +444,7 @@ fn tuning() {
 fn worker_connections() {
     assert_eq!(build_text("events { worker_connections 3; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap().connections, 3);
     assert_eq!(build_text("events { worker_connections 2; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
-    assert_eq!(build_text("events { worker_connections 2; } mail { auth_http 127.0.0.1:1; server { listen 127.0.0.1:2525; protocol smtp; } } stream { server { listen 127.0.0.1:2525; return x; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
-    assert_eq!(build_text("events { worker_connections 2; } mail { auth_http 127.0.0.1:1; server { listen 127.0.0.1; protocol smtp; } } stream { server { listen 127.0.0.1; return x; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
+    assert_eq!(build_text("events { worker_connections 2; } http { server { listen 127.0.0.1:2525; } } stream { server { listen 127.0.0.1:2525; return x; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
     assert_eq!(build_text("events { worker_connections 0; }").unwrap_err(), "0 worker_connections are not enough for 0 listening sockets");
     assert_eq!(build_text("events { worker_connections -1; }").unwrap_err(), "invalid number \"-1\" in t.conf:1");
     assert_eq!(build_text("events { worker_connections 1; worker_connections 1; }").unwrap_err(), "\"worker_connections\" directive is duplicate in t.conf:1");

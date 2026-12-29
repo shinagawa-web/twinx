@@ -4,8 +4,6 @@ pub const HTTP_DIRECTIVES: &[Spec] = &[
     ("resolver", SSM | SUPS, 1, usize::MAX, false),
     ("resolver_timeout", SSM | SUPS, 1, 1, false),
     ("tcp_nodelay", SSM, 1, 1, false),
-    ("resolver", MSM, 1, usize::MAX, false),
-    ("resolver_timeout", MSM, 1, 1, false),
     ("keepalive_requests", UPS, 1, 1, false),
     ("keepalive_time", UPS, 1, 1, false),
     ("keepalive_timeout", UPS, 1, 1, false),

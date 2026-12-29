@@ -65,7 +65,7 @@ fn listened(addr: Socket, udp: bool, bind: bool, given: Option<&Listening>) -> B
     Bound { reuseport: given.reuseport && matches!(addr, Socket::Inet(_)), addr, udp, bind, ipv6only: !given.ipv6only_off }
 }
 
-pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: &Accepted, taken: &[u16]) -> Vec<String> {
+pub fn bind_failures(main: &[Directive], Accepted { config, stream, .. }: &Accepted, taken: &[u16]) -> Vec<String> {
     let mut sockets: Vec<Bound> = Vec::new();
     for d in main {
         match d.name.as_str() {
@@ -77,9 +77,6 @@ pub fn bind_failures(main: &[Directive], Accepted { config, stream, mail, .. }: 
                 let of = |udp: bool, listen: &[Socket], given: &[(Socket, Listening)]| listen.iter()
                     .map(|a| listened(a.clone(), udp, s.binds.contains(&(a.clone(), udp)), given.iter().find(|g| g.0 == *a).map(|g| &g.1))).collect::<Vec<_>>();
                 of(false, &s.listen, &s.sockets).into_iter().chain(of(true, &s.udp_listen, &s.udp_sockets))
-            }))),
-            "mail" => sockets.extend(own_sockets(mail.iter().map(|s| &s.server).flat_map(|s| {
-                s.listen.iter().map(|a| listened(a.clone(), false, s.binds.contains(a), s.sockets.iter().find(|g| g.0 == *a).map(|g| &g.1)))
             }))),
             _ => {}
         }

@@ -25,7 +25,7 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     let journal = vec![
         Event::Load(Phase::Directive, Load::Session(zone::SessionLoad { name: "d7b_replay".to_string(), size: 1 << 16, at: "a.conf:2".to_string() })),
         Event::Load(Phase::BlockEnd(Block::Stream), Load::Session(zone::SessionLoad { name: "d7b_replay".to_string(), size: 1 << 16, at: "a.conf:2".to_string() })),
-        Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
+        Event::Load(Phase::BlockEnd(Block::Stream), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), id: 0 })),
     ];
@@ -80,7 +80,6 @@ fn a_password_file_that_cannot_be_read_names_its_line() {
         for (text, line) in [
             (format!("http {{\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8080; }}\n}}"), 2),
             (format!("http {{\nserver {{\nlisten 127.0.0.1:8080;\nssl_password_file {path};\n}}\n}}"), 4),
-            (format!("mail {{\nauth_http 127.0.0.1:80;\nssl_password_file {path};\nserver {{ listen 127.0.0.1:8143; protocol imap; }}\n}}"), 3),
             (format!("stream {{\nssl_password_file {path};\nserver {{ listen 127.0.0.1:9000; return ok; }}\n}}"), 2),
             (format!("stream {{\nserver {{\nlisten 127.0.0.1:9000;\nssl_password_file {path};\nreturn ok;\n}}\n}}"), 4),
         ] {
@@ -115,7 +114,7 @@ fn a_ticket_key_that_cannot_be_loaded_names_the_end_of_its_block() {
     let d = dir.display();
     let certificate = format!("ssl_certificate {d}/a.crt; ssl_certificate_key {d}/a.key;");
     let mut said = Vec::new();
-    for (block, inner) in [("http", ""), ("stream", "return ok;"), ("mail", "protocol imap; auth_http 127.0.0.1:80;")] {
+    for (block, inner) in [("http", ""), ("stream", "return ok;")] {
         for (file, error) in [("none", format!("open() \"{d}/none\" failed (2: No such file or directory)")), ("short", format!("\"{d}/short\" must be 48 or 80 bytes"))] {
             let text = format!("{block} {{\nserver {{\nlisten 127.0.0.1:8443 ssl; {inner} {certificate}\nssl_session_ticket_key {d}/{file};\n}}\n}}");
             said.push((build_text(&text).err().unwrap_or_default(), format!("{error} in t.conf:6")));
@@ -160,14 +159,6 @@ fn a_reading_error_later_in_http_wins_over_a_failing_proxy_trusted_certificate()
 }
 
 #[test]
-fn a_reading_error_later_in_mail_wins_over_a_failing_mail_certificate() {
-    let e = build_text("mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key; } server { listen 127.0.0.1:8143 ipv6only=bad; protocol imap; } }").unwrap_err();
-    assert!(!e.contains("/nonexistent/twinx-journal/m.crt") && e.contains("ipv6only"), "{e}");
-    let e = build_text("mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key; } } http { server { listen 127.0.0.1:8080; log_not_found bogus; } }").unwrap_err();
-    assert!(e.contains("/nonexistent/twinx-journal/m.crt"), "{e}");
-}
-
-#[test]
 fn a_reading_error_later_in_stream_wins_over_a_failing_stream_certificate() {
     let e = build_text("stream { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; proxy_pass 127.0.0.1:8081; } server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
     assert!(!e.contains("/nonexistent/twinx-journal/s.crt") && e.contains("ipv6only"), "{e}");
@@ -205,28 +196,6 @@ fn a_failing_certificate_wins_over_a_failing_server_conf_command() {
 fn a_failing_dhparam_wins_over_a_failing_server_conf_command() {
     let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command NumTickets 1; ssl_dhparam /nonexistent/twinx-journal/dh.pem; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/dh.pem"), "{e}");
-}
-
-#[test]
-fn a_mail_conf_command_fails_after_the_other_tls_errors_of_its_server() {
-    let dir = std::env::temp_dir().join(format!("twinx-mail-commands-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
-    std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
-    let good = format!("ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem;", dir.display());
-    let bad = "ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key;";
-    let fails = |tls: &str| build_text(&format!("mail {{ auth_http 127.0.0.1:9000; ssl_conf_command Nope on; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {tls} }} }}")).unwrap_err();
-    for (tls, error) in [
-        (bad.to_string(), "/nonexistent/twinx-journal/m.crt"),
-        (format!("{good} ssl_ecdh_curve nope;"), "SSL_CTX_set1_curves_list(\"nope\") failed"),
-        (format!("{good} ssl_dhparam /nonexistent/twinx-journal/dh.pem;"), "/nonexistent/twinx-journal/dh.pem"),
-        (format!("{good} ssl_session_ticket_key /nonexistent/twinx-journal/t.key;"), "/nonexistent/twinx-journal/t.key"),
-        (good.clone(), "SSL_CONF_cmd(\"Nope\", \"on\") failed"),
-    ] {
-        let e = fails(&tls);
-        assert!(e.contains(error), "{tls}: {e}");
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -448,9 +417,9 @@ fn limit_zones_share_their_memory_between_levels_and_keep_it_on_a_reload_of_the_
 
 #[test]
 fn session_cache_loads_name_their_zone() {
-    let text = "events { } http {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:T:2m shared:S:1m; }\n}\nstream {\nssl_session_cache shared:U:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}\nmail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:V:1m;\nserver { listen 127.0.0.1:8143; protocol imap; }\n}";
+    let text = "events { } http {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:T:2m shared:S:1m; }\n}\nstream {\nssl_session_cache shared:U:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
     let load = |name: &str, size: u64, line: usize| zone::SessionLoad { name: name.into(), size: size << 20, at: format!("t.conf:{line}") };
-    let expected = [load("S", 1, 2), load("T", 2, 4), load("S", 1, 4), load("U", 1, 7), load("V", 1, 12)];
+    let expected = [load("S", 1, 2), load("T", 2, 4), load("S", 1, 4), load("U", 1, 7)];
     let pick = |l: Load| if let Load::Session(l) = l { Some(l) } else { None };
     assert_eq!(plain_loads(text, None, pick), expected);
     assert_eq!(plain_loads(text, Some(&mut Vec::new()), pick), expected);
@@ -461,7 +430,6 @@ fn failing_session_cache_zones_keep_their_errors_and_order() {
     for (text, line) in [
         ("http {\nssl_session_cache shared:huge:1000000000m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:huge:1000000000m; }\n}", 2),
         ("http {\nssl_session_cache shared:huge:1000000000m;\nlimit_req_zone $uri zone=huge_req:1000000000m rate=1r/s;\n}", 3),
-        ("mail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:huge:1000000000m;\n}\nhttp {\nlimit_req_zone $uri zone=huge_req:1000000000m rate=1r/s;\n}", 3),
     ] {
         let e = build_text(text).unwrap_err();
         assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(&format!(" in t.conf:{line}")), "{e}");
@@ -469,16 +437,16 @@ fn failing_session_cache_zones_keep_their_errors_and_order() {
 }
 
 #[test]
-fn http_stream_and_mail_each_have_a_session_cache_and_keep_it_on_a_reload_of_the_same_size() {
+fn http_and_stream_each_have_a_session_cache_and_keep_it_on_a_reload_of_the_same_size() {
     let dir = std::env::temp_dir().join(format!("twinx-session-zones-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
     std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
     let files = format!("ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem;", dir.display());
     let text = |size: &str| {
-        let [http, stream, mail] = ["sessions", "stream_sessions", "mail_sessions"].map(|zone| format!("{files} ssl_session_cache shared:d7b_{zone}:{size};"));
+        let [http, stream] = ["sessions", "stream_sessions"].map(|zone| format!("{files} ssl_session_cache shared:d7b_{zone}:{size};"));
         format!("http {{ {http} server {{ listen 127.0.0.1:8443 ssl; location / {{ }} }} server {{ listen 127.0.0.1:8444 ssl; ssl_session_cache shared:d7b_sessions:{size}; }} }} \
-            stream {{ {stream} server {{ listen 127.0.0.1:9443 ssl; return a; }} }} mail {{ auth_http 127.0.0.1:1; {mail} server {{ listen 127.0.0.1:8993 ssl; protocol imap; }} }}")
+            stream {{ {stream} server {{ listen 127.0.0.1:9443 ssl; return a; }} }}")
     };
     let [first, second, resized] = ["1m", "1m", "2m"].map(|size| build_text(&text(size)).unwrap());
     for c in [&first, &second, &resized] {
@@ -486,9 +454,9 @@ fn http_stream_and_mail_each_have_a_session_cache_and_keep_it_on_a_reload_of_the
         assert!(slot.get().is_some());
         for level in [&c.servers[0].level, &c.servers[0].locations[0].level, &c.servers[1].level] { assert_eq!(level.ssl_sessions.zone.as_deref(), Some("d7b_sessions")) }
     }
-    let stores = |c: &Config| [c.servers[0].tls.as_ref().unwrap(), c.servers[1].tls.as_ref().unwrap(), c.stream[0].tls.as_deref().unwrap(), c.mail[0].tls.as_deref().unwrap()].map(|t| t.config.session_storage.clone());
-    for (i, session) in [(0, "http"), (2, "stream"), (3, "mail")] { assert!(stores(&first)[i].put(b"id".to_vec(), session.into())) }
-    for c in [&first, &second] { assert_eq!(stores(c).map(|s| s.get(b"id")), ["http", "http", "stream", "mail"].map(|session| Some(session.into()))) }
+    let stores = |c: &Config| [c.servers[0].tls.as_ref().unwrap(), c.servers[1].tls.as_ref().unwrap(), c.stream[0].tls.as_deref().unwrap()].map(|t| t.config.session_storage.clone());
+    for (i, session) in [(0, "http"), (2, "stream")] { assert!(stores(&first)[i].put(b"id".to_vec(), session.into())) }
+    for c in [&first, &second] { assert_eq!(stores(c).map(|s| s.get(b"id")), ["http", "http", "stream"].map(|session| Some(session.into()))) }
     for store in &stores(&resized) { assert_eq!(store.get(b"id"), None) }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -668,7 +636,7 @@ fn server_loads(text: &str) -> Vec<ssl::Load> {
 }
 
 #[test]
-fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
+fn server_tls_loads_hold_plain_options_in_http_and_stream() {
     let path = |name: &str| Path::new("/p").join(name);
     let command = |name: &str, value: &str| (name.to_string(), value.to_string());
     let commands = [command("Ciphersuites", "TLS_AES_128_GCM_SHA256"), command("Options", "KTLS"), command("Certificate", "/p/d.crt"), command("PrivateKey", "/p/d.key")];
@@ -682,12 +650,7 @@ fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
 
     let stream = server_loads(&format!("events {{ }} stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {SERVER_TLS} }} }}"));
     let stream: Vec<_> = stream.into_iter().filter_map(|l| match l { ssl::Load::Stream(l) => Some((l.server, l.commands)), _ => None }).collect();
-    assert_eq!(stream, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected.clone() }, commands.to_vec())]);
-
-    let mail = server_loads(&format!("events {{ }} mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {SERVER_TLS} }} }}"));
-    let mail: Vec<_> = mail.into_iter().filter_map(|l| match l { ssl::Load::Mail(l) => Some((l.server, l.commands, l.ciphers)), _ => None }).collect();
-    let plain = ssl::ServerLoad { options: ssl::ServerOptions { ciphers: None, ..expected.options.clone() }, ..expected };
-    assert_eq!(mail, [(plain, commands.to_vec(), Some(("HIGH".to_string(), "t.conf:1".to_string())))]);
+    assert_eq!(stream, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected }, commands.to_vec())]);
 }
 
 #[test]

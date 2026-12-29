@@ -106,7 +106,6 @@ pub(super) struct Built {
     clients: Vec<ClientSlot>,
     stream_clients: Vec<ClientSlot>,
     servers: Vec<Option<crate::tls::ServerTls>>,
-    mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     warnings: Vec<String>,
     checking: bool,
@@ -176,9 +175,6 @@ impl Built {
 
     pub(super) fn install(self, config: &mut Config) {
         for (server, tls) in config.servers.iter_mut().zip(self.servers) { server.tls = tls; }
-        for (index, tls) in self.mail {
-            if let Some(server) = config.mail.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
-        }
         for (index, tls) in self.stream {
             if let Some(server) = config.stream.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
         }
@@ -189,7 +185,6 @@ fn without_unimplemented_options(load: &mut Load) -> Vec<(String, String)> {
     let (commands, used) = match load {
         Load::Server { commands, strict, .. } => (commands, *strict),
         Load::Client { load, .. } => (&mut load.commands, load.used),
-        Load::Mail(load) => (&mut load.commands, true),
         Load::Stream(load) => (&mut load.commands, true),
         Load::StreamClient { load, .. } => (&mut load.commands, true),
         _ => return Vec::new(),
@@ -210,7 +205,6 @@ fn conf_ca_files(commands: &[(String, String)]) -> Result<(), String> {
 fn ticket_keys(load: &Load) -> &[PathBuf] {
     match load {
         Load::Server { load, .. } => &load.options.ticket_keys,
-        Load::Mail(load) => &load.server.options.ticket_keys,
         Load::Stream(load) => &load.server.options.ticket_keys,
         _ => &[],
     }
@@ -249,33 +243,6 @@ fn loaded_alone(plain: Load, names: &crate::vars::Names, built_tls: &mut Built) 
             Ok(())
         }
         Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
-        Load::Mail(l) => {
-            let MailLoad { index, ciphers, commands, dhparam, alpn, server } = *l;
-            let ServerLoad { mut files, passwords, trust, options, .. } = server;
-            let passwords = built_tls.passwords(passwords.as_deref())?;
-            let mut options = built_options(options, &built_tls.session_zones);
-            if let Some((list, at)) = ciphers {
-                crate::tls_names::server_ciphers(&list, options.protocols).map_err(|e| if e.ends_with("is not implemented by twinx") { format!("{e} in {at}") } else { e })?;
-                options.ciphers = Some(list);
-            }
-            let plain = options.clone();
-            let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
-            let extra = server_conf_commands("ssl_conf_command", &commands, &mut options);
-            let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
-            if later {
-                let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                crate::tls::server((&first, passwords.as_ref()), None, &trust, plain)?;
-                if let Some(file) = &dhparam { crate::tls::dhparam(file)? }
-            }
-            let extra = extra?;
-            crate::tls::conf_command_files(&extra)?;
-            files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
-            let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-            let tls = crate::tls::server((&files, passwords.as_ref()), None, &trust, options)?.with_alpn(alpn);
-            if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
-            built_tls.mail.push((index, Arc::new(tls)));
-            Ok(())
-        }
         Load::Stream(l) => {
             let StreamLoad { index, alpn, cache, commands, dhparam, conflict, server } = *l;
             if let Some((conflict, error)) = conflict {

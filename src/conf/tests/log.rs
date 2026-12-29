@@ -148,7 +148,6 @@ fn error_log_is_built_from_its_plain_value() {
     assert_eq!((c.notice_logs.len(), c.warn_logs.len()), (1, 1));
     assert_eq!(build_text("http { server { error_log a.log bogus; } }").unwrap_err(), "invalid log level \"bogus\" in t.conf:1");
     assert_eq!(build_text("stream { error_log a.log warn error; }").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
-    assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
     assert_eq!(build_text("error_log syslog:server=a,facility=x;").unwrap_err(), "unknown syslog facility \"x\" in t.conf:1");
 }
 
@@ -298,10 +297,7 @@ error_log syslog:server=127.0.0.1:5140,tag=t warn;
 error_log all.log crit; } } }
 stream { log_format s $remote_addr; access_log all.log s;
 server { listen 127.0.0.1:9000; return a; }
-server { listen 127.0.0.1:9001; return a; error_log all.log alert; } }
-mail { auth_http 127.0.0.1:80/auth;
-server { listen 127.0.0.1:8025; protocol smtp; error_log all.log; }
-server { listen 127.0.0.1:8026; protocol smtp; } }";
+server { listen 127.0.0.1:9001; return a; error_log all.log alert; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let path = dir.join("all.log");
     for analysis in [true, false] {
@@ -320,7 +316,6 @@ server { listen 127.0.0.1:8026; protocol smtp; } }";
         assert!(matches!(read.logs.access.iter().map(|l| &l.target).collect::<Vec<_>>()[..], [TargetPlain::Log(0), TargetPlain::Log(0), TargetPlain::Path(_)]));
         assert!(read.logs.access.iter().all(|l| l.format == "combined") && read.stream_logs.access[0].target == TargetPlain::Log(0));
         assert_eq!(read.stream.iter().map(|s| s.level.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4), (1, 1)], vec![(0, 6)]]);
-        assert_eq!(read.mail.iter().map(|s| s.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4)], vec![(0, 4), (1, 1)]]);
         assert!(!path.exists());
         let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
         assert_eq!(path.exists(), !analysis);
@@ -329,8 +324,8 @@ server { listen 127.0.0.1:8026; protocol smtp; } }";
         let (http, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
         let Target::File(access) = &http.access_log[0].target else { panic!("a literal path is a file") };
         let crate::stream_proxy::Target::File(stream) = &c.stream[0].logs[0].target else { panic!("a literal path is a file") };
-        for log in [&c.emerg_logs[0], access, stream, &http.error_log[0].0, &location.error_log[1].0, &c.stream[0].error_log[0].0, &c.stream[1].error_log[0].0, &c.mail[0].error_log[0].0, &c.mail[1].error_log[0].0] { assert!(Arc::ptr_eq(log, all)) }
-        for log in [&http.error_log[1].0, &c.stream[0].error_log[1].0, &c.mail[1].error_log[1].0] { assert!(Arc::ptr_eq(log, stderr)) }
+        for log in [&c.emerg_logs[0], access, stream, &http.error_log[0].0, &location.error_log[1].0, &c.stream[0].error_log[0].0, &c.stream[1].error_log[0].0] { assert!(Arc::ptr_eq(log, all)) }
+        for log in [&http.error_log[1].0, &c.stream[0].error_log[1].0] { assert!(Arc::ptr_eq(log, stderr)) }
         assert!([all, stderr, &location.error_log[0].0].iter().all(|l| l.file.get().is_some()));
         assert!(Arc::ptr_eq(http.access_log[0].buffer.as_ref().unwrap(), c.stream[0].logs[0].buffer.as_ref().unwrap()));
     }

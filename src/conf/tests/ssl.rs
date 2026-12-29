@@ -182,8 +182,6 @@ fn ssl_protocols() {
     assert_eq!(c.servers[0].level.ssl_protocols, [false, true]);
     let c = build_text("events { } stream { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8443; ssl_protocols TLSv1.3; ssl_protocols TLSv1.2 TLSv1.3; return x; } }").unwrap();
     assert_eq!(c.warnings, ["duplicate value \"TLSv1.3\" in t.conf:1"]);
-    let c = build_text("events { } mail { ssl_protocols TLSv1.2 TLSv1.2; }").unwrap();
-    assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
     assert_eq!(build_text("events { } stream { ssl_protocols TLSv1.2; ssl_protocols x; }").unwrap_err(), "invalid value \"x\" in t.conf:1");
     let c = build_text("http { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8080; } }").unwrap();
     assert_eq!(c.servers[0].level.ssl_protocols, [true, false]);
@@ -216,7 +214,7 @@ fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
 
 #[test]
 fn ssl_session_timeout_invalid_value_is_told_as_nginx_does() {
-    for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
+    for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }"] {
         assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
     }
 }
@@ -574,7 +572,7 @@ fn plain_servers_and_configs_hold_no_runtime_values() {
     let _: fn(ServerOf<kind::Plain>) -> [(); 4] = |s| [s.tls, s.tables, s.level.proxy_ssl.tls, s.level.proxy_ssl.certificate_cache];
     let _: fn(LevelOf<kind::Plain>) -> [(); 7] = |l| [l.limit_req, l.limit_conn, l.access_log, l.error_log, l.quic_host_key, l.resolver, l.ssl_certificate_cache];
     let _: fn(ConfigOf<kind::Plain>) -> [(); 6] = |c| [c.emerg_logs, c.alert_logs, c.crit_logs, c.notice_logs, c.warn_logs, c.logs];
-    let _: fn(ConfigOf<kind::Plain>) -> [(); 4] = |c| [c.mail, c.stream, c.upstreams, c.caches];
+    let _: fn(ConfigOf<kind::Plain>) -> [(); 3] = |c| [c.stream, c.upstreams, c.caches];
 }
 
 #[test]

@@ -37,7 +37,7 @@ fn the_last_stream_geo_map_or_split_clients_defines_a_name() {
 
 #[test]
 fn passes_are_recorded_by_directive() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), unread_blocks: Default::default(), not_given: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, sheet: None, before_http: 0, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
+    let mut b = Builder { prefix: Path::new("/p"), host: &Literals, analysis: false, loading: false, unread: Vec::new(), unread_blocks: Default::default(), not_given: Vec::new(), partial: Vec::new(), notes: Default::default(), formats: HashMap::new(), format_names: HashMap::new(), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::from([("grp".into(), "grp".into())]), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, sheet: None, before_http: 0, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new() };
     b.upstreams.insert("grp".into(), upstream::HttpUpstream::default());
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into(), end: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
@@ -122,9 +122,6 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
         ("stream { geoip_org /g/o.dat; }", file("geoip_org", "/g/o.dat")),
         ("http { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
         ("stream { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
-        ("mail { set_real_ip_from lb.example; }", host("set_real_ip_from", "lb.example")),
-        ("mail { auth_http http://auth.example:9000/auth; }", host("auth_http", "auth.example")),
-        ("mail { auth_http 127.0.0.1:9000; server { listen mx.example:25; } }", host("listen", "mx.example")),
         ("stream { server { listen db.example:5432; return x; } }", host("listen", "db.example")),
         ("stream { server { listen 127.0.0.1:5432; proxy_pass db.example:5432; } }", host("proxy_pass", "db.example")),
         ("stream { upstream u { server db.example:5432; } }", host("server", "db.example")),
@@ -150,7 +147,6 @@ fn what_a_caller_without_files_or_dns_cannot_check_is_a_note() {
 fn a_name_that_is_not_looked_up_causes_no_false_error_and_hides_none() {
     let error = |text: &str| checked_alone(&format!("{text}\nevents {{ }}\n")).0.map(|c| c.conflicts).map_err(|e| e.split(" in t.conf").next().unwrap_or_default().to_string());
     for text in [
-        "mail { auth_http 127.0.0.1:9000; server { listen a.example:25; } server { listen b.example:25; } server { listen 25; } }",
         "stream { server { listen a.example:53; listen b.example:53; listen 53; return x; } }",
         "http { server { listen a.example:80 default_server; } server { listen b.example:80 default_server; } server { listen 80 default_server; } }",
     ] {
@@ -172,16 +168,9 @@ fn loading_resolves_the_names_that_offline_leaves() {
         ("events { } stream {\nserver {\nlisten 127.0.0.1:8081;\nproxy_pass f.invalid:9000;\n}\n}\n", "host not found in upstream \"f.invalid\"", 4, 0),
         ("events { } stream {\nserver {\nlisten e.invalid:8081;\nreturn x;\n}\n}\n", "host not found in \"e.invalid:8081\" of the \"listen\" directive", 3, 0),
         ("server {\nlisten g.invalid:8080-8090;\n}\n", "host not found in \"g.invalid:8080-8090\" of the \"listen\" directive", 2, 1),
-        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten h.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in \"h.invalid:8143\" of the \"listen\" directive", 4, 0),
-        ("events { } mail {\nauth_http http://i.invalid:9000/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"i.invalid:9000/auth\"", 2, 0),
         ("server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=j.invalid:5140;\n}\n", "host not found in syslog server \"j.invalid:5140\"", 3, 0),
         ("events { }\nerror_log syslog:server=k.invalid,tag=t;\n", "host not found in syslog server \"k.invalid\"", 2, 0),
         ("events { } stream {\nlog_format s '$status';\nserver {\nlisten 127.0.0.1:8081;\nreturn x;\naccess_log syslog:server=l.invalid s;\n}\n}\n", "host not found in syslog server \"l.invalid\"", 6, 0),
-        ("events { } mail {\nauth_http 127.0.0.1:1;\nerror_log syslog:server=m.invalid;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"m.invalid\"", 3, 0),
-        ("events { } mail {\nserver {\nlisten n.invalid:8143;\nprotocol imap;\nauth_http o.invalid/auth;\n}\n}\n", "host not found in \"n.invalid:8143\" of the \"listen\" directive", 3, 0),
-        ("events { } mail {\nserver {\nauth_http p.invalid/auth;\nlisten q.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in auth_http \"p.invalid/auth\"", 3, 0),
-        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten r.invalid:8143;\nerror_log syslog:server=s.invalid;\nprotocol imap;\n}\n}\n", "host not found in \"r.invalid:8143\" of the \"listen\" directive", 4, 0),
-        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nerror_log syslog:server=t.invalid;\nlisten u.invalid:8143;\nprotocol imap;\n}\n}\n", "host not found in syslog server \"t.invalid\"", 4, 0),
     ];
     for (text, error, line, noted) in cases {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
@@ -194,7 +183,6 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let unix = [
         "events { }\nerror_log syslog:server=unix:/dev/log;\n",
         "server {\nlisten 127.0.0.1:8080;\naccess_log syslog:server=UNIX:/var/run/log.sock;\n}\n",
-        "events { } mail {\nauth_http unix:/run/auth.sock:/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n",
     ];
     for text in unix {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
@@ -208,19 +196,14 @@ fn loading_resolves_the_names_that_offline_leaves() {
     let refused = [
         ("events { }\nerror_log syslog:server=unix:;\n".to_string(), "no path in the unix domain socket in syslog server \"unix:\"".to_string(), 2),
         (format!("events {{ }}\nerror_log syslog:server=unix:{long};\n"), format!("too long path in the unix domain socket in syslog server \"unix:{long}\""), 2),
-        ("events { } mail {\nauth_http unix:;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in auth_http \"unix:\"".to_string(), 2),
-        (format!("events {{ }} mail {{\nauth_http unix:{long}:/auth;\nserver {{\nlisten 127.0.0.1:8143;\nprotocol imap;\n}}\n}}\n"), format!("too long path in the unix domain socket in auth_http \"unix:{long}:/auth\""), 2),
         ("server {\nlisten unix:;\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 2),
         (format!("events {{ }} stream {{\nserver {{\nlisten unix:{long};\nreturn x;\n}}\n}}\n"), format!("too long path in the unix domain socket in \"unix:{long}\" of the \"listen\" directive"), 3),
-        ("events { } mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten unix:;\nprotocol imap;\n}\n}\n".to_string(), "no path in the unix domain socket in \"unix:\" of the \"listen\" directive".to_string(), 4),
     ];
     for (text, error, line) in refused {
         let offline = crate::report::check(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals);
         let loading = crate::report::check_loading(text.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()));
         for r in [offline, loading] { assert_eq!(said(r).0, Some((error.clone(), line)), "{text}"); }
     }
-    let ipv6 = "events { } mail {\nauth_http http://[::1]/auth;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
-    assert_eq!(said(crate::report::check_loading(ipv6.as_bytes(), Path::new("t.conf"), &NO_FILES, &Literals, &mut |_: ssl::Load, _: &str| Ok(()))), (None, 0));
 }
 
 #[test]
@@ -639,7 +622,6 @@ fn a_bad_size_or_time_value_names_the_directive_as_nginx_does() {
     assert_eq!(error(&http("send_timeout 1.5s;")), invalid("send_timeout"));
     assert_eq!(error(&http("keepalive_timeout 1x;")), invalid("keepalive_timeout"));
     assert_eq!(error("events {} stream { server { listen 9000; proxy_timeout 1.5s; proxy_pass 127.0.0.1:1; } }"), invalid("proxy_timeout"));
-    assert_eq!(error("events {} mail { server { listen 2525; protocol smtp; smtp_client_buffer 4q; } }"), invalid("smtp_client_buffer"));
 }
 
 struct Resolving;
@@ -694,7 +676,6 @@ fn offline_names_do_not_share_one_wildcard_address() {
         "stream { server { listen a.example:53 default_server; return x; } server { listen 53 default_server; return x; } }",
         "http { server { listen a.example:80 backlog=10; } server { listen b.example:80 backlog=10; } }",
         "http { server { listen a.example:80 default_server; } server { listen 80 default_server; } }",
-        "mail { auth_http 127.0.0.1:9000; server { listen a.example:25; listen 25; } }",
     ] {
         assert_eq!(error(text), None, "{text}");
     }
@@ -779,18 +760,6 @@ fn http_listen_on_a_name_resolved_twice_is_refused_before_1_23() {
 }
 
 #[test]
-fn mail_set_real_ip_from_warns_of_low_address_bits_from_1_19() {
-    use crate::nginx_version::with;
-    let conf = "events {}\nmail {\nauth_http 127.0.0.1:9001/auth;\nset_real_ip_from 10.0.0.1/8;\nserver { listen 8143; protocol imap; }\n}";
-    let checked = |minor: &str| with(at_minor(minor), || checked_alone(conf).0.map(|c| c.warnings));
-    assert_eq!(checked("1.18").err(), Some("\"set_real_ip_from\" directive is not allowed here in t.conf:4".into()));
-    for minor in ["1.19", "1.31"] {
-        let warnings = checked(minor).unwrap();
-        assert!(warnings.iter().any(|w| w == "low address bits of 10.0.0.1/8 are meaningless in t.conf:4"), "{minor}: {warnings:?}");
-    }
-}
-
-#[test]
 fn stream_realip_and_access_warn_of_low_address_bits_at_every_minor() {
     use crate::nginx_version::with;
     let conf = "events {}\nstream {\nset_real_ip_from 10.20.0.1/16;\nserver { listen 9000;\nallow 192.168.2.1/24;\ndeny 2001:db8::1/64;\nallow 127.0.0.1;\nreturn x; }\n}";
@@ -813,8 +782,6 @@ fn logs_without_arguments_are_refused_at_every_level() {
         ("events { }\nhttp {\nserver {\nlocation / {\nlimit_except GET {\n", "}\n}\n}\n}\n", false, true),
         ("events { }\nstream {\n", "}\n", true, true),
         ("events { }\nstream {\nserver {\n", "}\n}\n", true, true),
-        ("events { }\nmail {\n", "}\n", true, false),
-        ("events { }\nmail {\nserver {\n", "}\n}\n", true, false),
     ];
     for (open, close, error_log, access_log) in levels {
         for (name, allowed) in [("error_log", error_log), ("access_log", access_log)] {
@@ -859,48 +826,6 @@ proxy_pass 127.0.0.1:9001;
     assert_eq!(read[1].server.defaults_at, [((addr.clone(), false), "t.conf:10".to_string()), ((addr, true), "t.conf:11".to_string())]);
     assert_eq!(said(&read[0].written), ["t.conf:5 listen 127.0.0.1:9000", "t.conf:3 ssl_preread on", "t.conf:7 return $remote_addr"]);
     assert_eq!(said(&read[1].written), ["t.conf:10 listen 127.0.0.1:9000 default_server", "t.conf:11 listen 127.0.0.1:9000 udp default_server", "t.conf:12 ssl_preread off", "t.conf:13 proxy_pass 127.0.0.1:9001"]);
-}
-
-#[test]
-fn mail_servers_keep_their_places_and_written_settings() {
-    let read = read_at("1.31", r"events { }
-mail {
-auth_http 127.0.0.1:9000/a;
-starttls off;
-server {
-listen 127.0.0.1:143;
-}
-server {
-listen 127.0.0.1:2525;
-protocol smtp;
-auth_http 127.0.0.1:9000/b;
-}
-}
-").mail;
-    assert_eq!(read.iter().map(|s| s.at.as_str()).collect::<Vec<_>>(), ["t.conf:5", "t.conf:8"]);
-    assert_eq!(said(&read[0].written), ["t.conf:6 listen 127.0.0.1:143", "t.conf:4 starttls off", "t.conf:3 auth_http 127.0.0.1:9000/a"]);
-    assert_eq!(said(&read[1].written), ["t.conf:9 listen 127.0.0.1:2525", "t.conf:10 protocol smtp", "t.conf:4 starttls off", "t.conf:11 auth_http 127.0.0.1:9000/b"]);
-}
-
-#[test]
-fn a_mail_server_lists_ssl_only_when_it_is_on() {
-    let read = read_at("1.24", r"events { }
-mail {
-auth_http 127.0.0.1:9000;
-ssl on;
-ssl_certificate c;
-ssl_certificate_key k;
-server {
-listen 127.0.0.1:143;
-}
-server {
-listen 127.0.0.1:110;
-ssl off;
-}
-}
-").mail;
-    assert_eq!(said(&read[0].written), ["t.conf:8 listen 127.0.0.1:143", "t.conf:4 ssl on", "t.conf:3 auth_http 127.0.0.1:9000"]);
-    assert_eq!(said(&read[1].written), ["t.conf:11 listen 127.0.0.1:110", "t.conf:3 auth_http 127.0.0.1:9000"]);
 }
 
 #[test]
@@ -964,7 +889,6 @@ fn an_invalid_listen_parameter_before_an_unknown_directive_is_refused_first() {
         ("http", "listen 8080 bogus;", "nosuch on;", "invalid parameter \"bogus\""),
         ("stream", "listen 8080 bogus;", "ssl_alpn h2;", "the invalid \"bogus\" parameter"),
         ("stream", "listen 8080 udp ssl;", "ssl_alpn h2;", "\"listen\" directive \"ssl\" parameter is incompatible with \"udp\""),
-        ("mail", "listen 8080 bogus;", "max_errors 3;", "the invalid \"bogus\" parameter"),
     ];
     for (block, listen, unknown, refusal) in rows {
         let name = unknown.split(' ').next().unwrap();

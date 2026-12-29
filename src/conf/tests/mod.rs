@@ -30,7 +30,6 @@ mod journal;
 mod listen;
 mod location;
 mod log;
-mod mail;
 mod main;
 mod notes;
 mod odd_arguments;

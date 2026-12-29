@@ -37,7 +37,6 @@ mod http;
 #[allow(dead_code)]
 mod ktls;
 mod log;
-mod mail;
 mod stream_proxy;
 mod mp4;
 mod name_constraints;
@@ -76,7 +75,7 @@ use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module \
 --with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_mp4_module --with-http_flv_module --with-http_random_index_module --with-http_secure_link_module --with-http_slice_module \
---with-mail --with-mail_ssl_module --with-stream --with-stream_realip_module --with-stream_ssl_module --with-stream_ssl_preread_module";
+--with-stream --with-stream_realip_module --with-stream_ssl_module --with-stream_ssl_preread_module";
 
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
 
@@ -85,13 +84,13 @@ const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p pref
        twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME]
                      [--http VERSION] [--unix PATH] [--client ADDRESS] [-g directives]
                      [--nginx VERSION] [-p PREFIX]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS]
+       twinx explain <config> stream HOST:PORT [-s NAME] [--client ADDRESS]
                      [-g directives] [--nginx VERSION] [-p PREFIX]
 
 Commands:
   check          read a configuration without side effects and say what was read and left out
   explain        say which server and location a request goes to, and what they do with it,
-                 or which stream or mail server takes a connection
+                 or which stream server takes a connection
 
 Options, as nginx's:
   -h, --help     this help
@@ -1649,9 +1648,6 @@ mod tests {
         let file = written("ssl.conf", "events { }\nstream {\nserver {\nlisten 9000;\nserver_name b;\nreturn a;\n}\n}\n");
         let status = |list: &[&str]| explained(&strings(&[&[file.as_str()], list].concat())).map_err(|(status, _)| status).map(|_| ());
         assert_eq!([status(&["stream", "127.0.0.1:9000", "--nginx", "1.24"]), status(&["stream", "127.0.0.1:9000", "--nginx", "1.25"])], [Err(1), Ok(())]);
-        let file = written("mail.conf", "events { }\nmail {\nserver {\nlisten 143;\nssl off;\nauth_http 127.0.0.1:1;\n}\n}\n");
-        let status = |list: &[&str]| explained(&strings(&[&[file.as_str()], list].concat())).map_err(|(status, _)| status).map(|_| ());
-        assert_eq!([status(&["mail", "127.0.0.1:143", "--nginx", "1.24"]), status(&["mail", "127.0.0.1:143"])], [Ok(()), Err(1)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1873,7 +1869,7 @@ mod tests {
             std::fs::create_dir_all(at.join("modules")).unwrap();
             std::fs::copy(std::env::current_exe().unwrap(), at.join("modules").join(name)).unwrap();
         }
-        let blocks = "events { }\nhttp { server { listen 8080; } }\nstream { server { listen 9000; return a; } }\nmail { server { listen 143; auth_http 127.0.0.1:1; } }\n";
+        let blocks = "events { }\nhttp { server { listen 8080; } }\nstream { server { listen 9000; return a; } }\n";
         let written = |name: &str, module: &str| {
             let file = conf.join(name);
             std::fs::write(&file, format!("{module}\n{blocks}")).unwrap();
@@ -1887,7 +1883,7 @@ mod tests {
             let path = format!("{at}/modules/{name}");
             Err((1, format!("dlopen() \"{path}\" failed ({path}: cannot open shared object file: No such file or directory) in {line}")))
         };
-        for ask in [["GET", "http://a:8080/"], ["stream", "127.0.0.1:9000"], ["mail", "127.0.0.1:143"]] {
+        for ask in [["GET", "http://a:8080/"], ["stream", "127.0.0.1:9000"]] {
             let status = |file: &str, options: &[&str]| explained(&strings(&[&[file], &ask[..], options].concat())).map(|_| ());
             assert_eq!([status(&given, &["-p", p]), status(&given, &["-p", p, "--nginx", "1.24"]), status(&given, &["--nginx", "1.24", "-p", p])], [Ok(()), Ok(()), Ok(())], "{ask:?}");
             assert_eq!([status(&absolute, &["-p", p]), status(&absolute, &[])], [Ok(()), Ok(())], "{ask:?}");
@@ -1947,7 +1943,6 @@ mod tests {
         for (name, text, error) in [
             ("http.conf", "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
             ("stream.conf", "events { } stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_certificate c.pem;\nssl_certificate_key none.key;\n}\n}\n", format!("cannot load certificate key \"{d}/none.key\": {}", missing("none.key"))),
-            ("mail.conf", "events { } mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\n}\n", format!("cannot load certificate \"{d}/none.pem\": {}", missing("none.pem"))),
         ] {
             assert_eq!(checked(name, text, false), (1, Some(error), Vec::new()), "{name}");
             let (status, error, _) = checked(name, text, true);
@@ -1960,8 +1955,6 @@ mod tests {
             let denied = format!("cannot load certificate key \"{d}/locked.key\": BIO_new_file() failed (SSL: error:8000000D:system library::Permission denied:calling fopen({d}/locked.key, r) error:10080002:BIO routines::system lib)");
             assert_eq!(checked("locked.conf", text, false), (1, Some(denied), Vec::new()));
         }
-        let plain_mail = "events { } mail {\nauth_http 127.0.0.1:1;\nssl_certificate none.pem;\nssl_certificate_key none.key;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n";
-        assert_eq!(checked("plain-mail.conf", plain_mail, false), (0, None, Vec::new()));
         let rejecting = "server {\nlisten 127.0.0.1:8443 ssl default_server;\nssl_reject_handshake on;\nssl_session_ticket_key none.key;\n}\n";
         assert_eq!(checked("rejecting.conf", rejecting, false), (1, Some(format!("open() \"{d}/none.key\" failed (2: No such file or directory) in {d}/rejecting.conf:1")), Vec::new()));
         let ordered = "server {\nlisten 127.0.0.1:8443 ssl;\nssl_certificate none.pem;\nssl_certificate_key k.pem;\n}\nserver {\nlisten 127.0.0.1:8444;\nlocation / {\nproxy_pass https://127.0.0.1:8445;\nproxy_ssl_certificate none2.pem;\nproxy_ssl_certificate_key k.pem;\n}\n}\n";
@@ -1994,7 +1987,6 @@ mod tests {
         for (before, after) in [
             ("http {\nserver {\nlisten 127.0.0.1:8443 ssl;\nssl_", "}\n}\n"),
             ("stream {\nserver {\nlisten 127.0.0.1:8443 ssl;\nreturn x;\nssl_", "}\n}\n"),
-            ("mail {\nserver {\nlisten 127.0.0.1:8993 ssl;\nprotocol imap;\nauth_http 127.0.0.1:1;\nssl_", "}\n}\n"),
             ("http {\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass https://127.0.0.1:8445;\nproxy_ssl_", "}\n}\n}\n"),
             ("stream {\nserver {\nlisten 127.0.0.1:8080;\nproxy_pass 127.0.0.1:8445;\nproxy_ssl on;\nproxy_ssl_", "}\n}\n"),
         ] {
@@ -2035,7 +2027,6 @@ mod tests {
             ("certless.conf", "server {\nlisten 127.0.0.1:8080;\nssl_password_file long;\n}\n"),
             ("proxy.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass https://127.0.0.1:8081;\nproxy_ssl_password_file long;\n}\n}\n"),
             ("stream.conf", "events { } stream {\nserver {\nlisten 127.0.0.1:8443;\nreturn x;\nssl_password_file long;\n}\n}\n"),
-            ("mail.conf", "events { } mail {\nauth_http 127.0.0.1:1;\nssl_password_file long;\nserver {\nlisten 127.0.0.1:8143;\nprotocol imap;\n}\n}\n"),
         ] {
             let at = text.lines().position(|l| l.contains("password_file")).unwrap() + 1;
             let error = format!("too long line in \"{d}/long\" in {d}/{name}:{at}");

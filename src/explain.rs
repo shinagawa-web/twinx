@@ -14,7 +14,7 @@ use twinx_engine::pass::PlainPass;
 use twinx_engine::written::Written;
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...] [-s NAME] [--http VERSION] [--unix PATH] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
-       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
+       twinx explain <config> stream HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]
 
 Reads <config> as `twinx check` does and says which server and which location
 a request goes to, one line each, as below. The options are:
@@ -277,8 +277,8 @@ name, and $ssl_client_verify, which is NONE without ssl_verify_client.
 $server_addr is the address of the listen, or that of <URL> when the listen is
 a wildcard of its family, and \"unevaluated\" when neither names one.
 
-With stream or mail in place of <METHOD>, it says which server of the stream
-or mail block takes a TCP connection to HOST:PORT, chosen by address as above,
+With stream in place of <METHOD>, it says which server of the stream
+block takes a TCP connection to HOST:PORT, chosen by address as above,
 with a line for each of its settings, as written, but return with the text the
 client gets and proxy_pass with the values of its variables:
 
@@ -289,8 +289,7 @@ client gets and proxy_pass with the values of its variables:
   handshake unrecognized_name
   SETTING FILE:LINE[ unevaluated] VALUE
 
-NAME of -s is the server name the client sends in its TLS ClientHello, for
-stream only. It chooses the server on an address with listen ... ssl, or
+NAME of -s is the server name the client sends in its TLS ClientHello. It chooses the server on an address with listen ... ssl, or
 where the default server of the address has ssl_preread on. The
 default_server line is there when no name chose the stream server. The
 handshake line is there, in place of the settings, when that server has
@@ -298,14 +297,11 @@ ssl_reject_handshake on. The access line is there, before the handshake, when
 allow and deny of the stream server refuse the client (nginx closes the
 connection, so no other line follows) or are not known without --client. From
 nginx 1.25 they are those of the default server of the address, whatever NAME
-is. --client, for stream only too, is the address the
+is. --client is the address the
 connection comes from, which $remote_addr and a geo without a source variable
-in return and proxy_pass then use. A mail server is chosen by address alone, and its
-server line has no server_name.
+in return and proxy_pass then use.
 
-SETTING is listen, ssl_preread, proxy_pass, pass or return in stream, and
-listen, protocol, starttls, ssl or auth_http in mail; \"protocol default
-NAME\" is the protocol nginx takes from the port of listen. pass, a return or proxy_pass
+SETTING is listen, ssl_preread, proxy_pass, pass or return. pass, a return or proxy_pass
 with a variable whose value is not known, such as $remote_addr without --client, and
 ssl_preread where TLS ends on the address and another server there has a name
 are \"unevaluated\".";
@@ -385,21 +381,20 @@ pub fn ask(list: &[String]) -> Result<Ask, String> {
 pub enum Asked {
     Http(Ask),
     Stream { host: String, port: u16, sni: Option<String>, client: Option<IpAddr> },
-    Mail { host: String, port: u16 },
 }
 
 pub fn asked(list: &[String]) -> Result<Asked, String> {
     let [kind, address, rest @ ..] = list else { return Err(missing()) };
-    if kind != "stream" && kind != "mail" { return ask(list).map(Asked::Http) }
+    if kind != "stream" { return ask(list).map(Asked::Http) }
     let (mut sni, mut from) = (None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        if !["-s", "--client"].contains(&a.as_str()) || kind == "mail" { return Err(format!("invalid option: \"{a}\"")) }
+        if !["-s", "--client"].contains(&a.as_str()) { return Err(format!("invalid option: \"{a}\"")) }
         let given = it.next().ok_or_else(|| format!("option \"{a}\" requires an argument"))?;
         if a == "-s" { sni = Some(given.clone()) } else { from = Some(client(given)?) }
     }
     let (host, port) = host_port(address).ok_or_else(|| format!("invalid address \"{address}\": give HOST:PORT such as 127.0.0.1:9000"))?;
-    Ok(if kind == "mail" { Asked::Mail { host, port } } else { Asked::Stream { host, port, sni, client: from } })
+    Ok(Asked::Stream { host, port, sni, client: from })
 }
 
 fn host_port(address: &str) -> Option<(String, u16)> {
@@ -413,7 +408,6 @@ pub fn answer(accepted: &Accepted, asked: &Asked) -> Result<Vec<String>, String>
     match asked {
         Asked::Http(ask) => explain(accepted, ask),
         Asked::Stream { host, port, sni, client } => stream_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: sni.clone(), client: *client }),
-        Asked::Mail { host, port } => mail_lines(accepted, &Connect { host: host.clone(), port: *port, unix: None, udp: false, sni: None, client: None }),
     }
 }
 
@@ -434,14 +428,6 @@ fn stream_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String
     let mut settings = c.settings_with(&accepted.stream_maps);
     if let Some(text) = c.text(&accepted.stream_maps) { settings.iter_mut().filter(|s| s.name == "return").for_each(|s| s.value.clone_from(&text)) }
     lines.extend(setting_lines(&settings, &c.not_evaluated(accepted, to)));
-    Ok(lines)
-}
-
-fn mail_lines(accepted: &Accepted, to: &Connect) -> Result<Vec<String>, String> {
-    let c = twinx_engine::explain::choose_mail(&accepted.mail, to)?;
-    let listen: Vec<String> = c.server.server.listen.iter().map(ToString::to_string).collect();
-    let mut lines = vec![format!("server {} listen {}", c.server.at, listen.join(" "))];
-    lines.extend(setting_lines(&c.settings(), &[]));
     Ok(lines)
 }
 
@@ -1040,7 +1026,6 @@ mod tests {
     fn takes_the_global_directives_out_of_the_options() {
         let list = |l: &[&str]| l.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(take(&list(&["GET", "u", "-H", "-g", "-g", "user a;", "-s", "b"]), "-g"), Ok((Some("user a;".into()), list(&["GET", "u", "-H", "-g", "-s", "b"]))));
-        assert_eq!(take(&list(&["mail", "a:25"]), "-g"), Ok((None, list(&["mail", "a:25"]))));
         assert_eq!(take(&list(&["GET", "u", "-g"]), "-g"), Err("option \"-g\" requires an argument".into()));
     }
 
@@ -1139,20 +1124,17 @@ mod tests {
     fn reads_the_command_line_of_a_connection() {
         let read = |list: &[&str]| asked(&list.iter().map(|a| a.to_string()).collect::<Vec<_>>());
         assert_eq!(read(&["stream", "a:90", "-s", "b"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: Some("b".into()), client: None }));
-        assert_eq!(read(&["mail", "[::1]:25"]), Ok(Asked::Mail { host: "[::1]".into(), port: 25 }));
         assert_eq!(read(&["GET", "http://a/"]), Ok(Asked::Http(Ask { method: "GET".into(), url: "http://a/".into(), headers: Vec::new(), sni: None, version: "HTTP/1.1", unix: None, client: None })));
         assert_eq!(read(&["stream", "a:90", "--client", "::1"]), Ok(Asked::Stream { host: "a".into(), port: 90, sni: None, client: Some("::1".parse().unwrap()) }));
-        assert_eq!(read(&["mail", "a:25", "--client", "::1"]), Err("invalid option: \"--client\"".into()));
         assert_eq!(read(&["stream", "a:90", "--client"]), Err("option \"--client\" requires an argument".into()));
         assert!(read(&["stream", "a:90", "--client", "a"]).unwrap_err().starts_with("invalid client address \"a\""));
         assert_eq!(read(&["stream"]), Err(missing()));
-        assert_eq!(read(&["mail", "a:25", "-s", "b"]), Err("invalid option: \"-s\"".into()));
         assert_eq!(read(&["stream", "a:90", "-H", "A: b"]), Err("invalid option: \"-H\"".into()));
         assert_eq!(read(&["stream", "a:90", "-s"]), Err("option \"-s\" requires an argument".into()));
         for bad in ["a", ":90", "a:", "a:99999", "::1:90", "http://a:90"] {
             assert_eq!(read(&["stream", bad]), Err(format!("invalid address \"{bad}\": give HOST:PORT such as 127.0.0.1:9000")));
         }
-        assert!(USAGE.contains("\n       twinx explain <config> stream|mail HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\n"));
+        assert!(USAGE.contains("\n       twinx explain <config> stream HOST:PORT [-s NAME] [--client ADDRESS] [-g DIRECTIVES] [--nginx VERSION] [-p PREFIX]\n"));
     }
 
     #[test]
@@ -1171,7 +1153,6 @@ mod tests {
             "pass t:10 unevaluated 127.0.0.1:9000",
         ]);
         assert_eq!(connected(conf, &["stream", "a:9003"]), Err("no server listens on port 9003".into()));
-        assert_eq!(connected(conf, &["mail", "a:9000"]), Err("no server listens on port 9000".into()));
         let mapped = "stream {\nmap $server_port $m { 9000 \"on $server_addr\"; }\nserver { listen 9000;\nreturn \"$m $protocol\"; }\n}";
         assert_eq!(connected(mapped, &["stream", "127.0.0.1:9000"]).unwrap().last().unwrap(), "return t:5 on 127.0.0.1 TCP");
         let both = "stream {\nserver { listen 127.0.0.1:9000; listen 127.0.0.1:9000 udp;\nproxy_pass 127.0.0.1:9001; }\n}";
@@ -1210,14 +1191,6 @@ mod tests {
             "default_server implicit 0.0.0.0:9000 (the first server there)",
             "handshake unrecognized_name",
         ]);
-    }
-
-    #[test]
-    fn says_the_mail_server_and_its_settings() {
-        let conf = "mail {\nauth_http 127.0.0.1:9;\nserver { listen 143; }\nserver { listen 127.0.0.2:143;\nprotocol pop3; }\n}";
-        assert_eq!(connected(conf, &["mail", "127.0.0.1:143"]).unwrap(), ["server t:4 listen 0.0.0.0:143", "listen t:4 143", "protocol default imap", "auth_http t:3 127.0.0.1:9"]);
-        assert_eq!(connected(conf, &["mail", "127.0.0.2:143"]).unwrap(), ["server t:5 listen 127.0.0.2:143", "listen t:5 127.0.0.2:143", "protocol t:6 pop3", "auth_http t:3 127.0.0.1:9"]);
-        assert_eq!(connected(conf, &["mail", "127.0.0.1:25"]), Err("no server listens on port 25".into()));
     }
 
     #[test]

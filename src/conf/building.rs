@@ -87,7 +87,6 @@ pub mod kind {
         type Tables = Arc<crate::vars::Tables>;
         type MainLogs = Vec<Arc<crate::log::Log>>;
         type LogPaths = Vec<(std::path::PathBuf, Arc<crate::log::Log>)>;
-        type Mail = Vec<Arc<crate::mail::Server>>;
         type Stream = crate::stream_proxy::Servers;
         type Upstreams = Vec<Arc<crate::upstream::Upstream>>;
         type Caches = Vec<Arc<crate::cache::Zone>>;
@@ -145,7 +144,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
 }
 
 pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let mut config: Config = build::Build::build(config, &mut build::Levels::default());
     let resolvers = plain_build::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
@@ -173,7 +172,6 @@ pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mute
     let access = logs.access(access, formats);
     let access_logs: plain_build::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
     let error_logs: plain_build::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
-    config.mail = mail_build::build_servers(mail, &logs, &resolvers);
     let stream_groups = stream_build::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl_build::client_slots(stream_clients);
     config.stream = stream_build::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers)).into();

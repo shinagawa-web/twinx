@@ -16,7 +16,7 @@ pub use crate::gzip::GZIP_PROXIED;
 use crate::host::Host;
 use crate::inherit::inherited;
 pub use crate::inherit::Inherit;
-use crate::listen::{http_listening, listen, listen_name, listen_ports, mail_listening, not_looked_up, shown, stream_listening, unchecked_host};
+use crate::listen::{http_listening, listen_name, listen_ports, not_looked_up, shown, stream_listening, unchecked_host};
 pub use crate::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use crate::location::{error_page, location, try_files};
 pub use crate::location::{ErrorPage, Fallback, Match, TryFiles};
@@ -31,7 +31,7 @@ pub use crate::rewrite::{Condition, Flag, Rewrite};
 use crate::server_name::{regex_captures, server_name};
 pub use crate::server_name::ServerName;
 use crate::template::Escape;
-use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at};
+use crate::tls_names::{conf_command_file, protocols, protocols_at};
 use crate::units::{atoi, check_buffers, flag, offset, pool_size, scaled, seconds, size_value};
 pub use crate::units::{millis, size};
 use crate::upstream::{Addr, Balance, Keepalive, Peer};
@@ -83,7 +83,6 @@ pub mod hash;
 pub mod json;
 pub mod http_block;
 pub mod journal;
-pub mod mail;
 pub mod main;
 pub mod merge;
 pub mod pass_ports;
@@ -269,7 +268,6 @@ pub struct ConfigOf<K: kind::Kind> {
     pub temp_paths: Vec<PathBuf>,
     pub servers: Vec<ServerOf<K>>,
     pub by_address: crate::by_name::ByAddress<K::Addr>,
-    pub mail: K::Mail,
     pub stream: K::Stream,
     pub upstreams: K::Upstreams,
     pub caches: K::Caches,
@@ -288,9 +286,6 @@ pub const LIF: u16 = 64;
 pub const SIF: u16 = 128;
 pub const LMT: u16 = 256;
 pub const HSL: u16 = HTTP | SRV | LOC;
-pub const MAIL: u16 = 512;
-pub const MSRV: u16 = 1024;
-pub const MSM: u16 = MAIL | MSRV;
 pub const STREAM: u16 = 2048;
 pub const SSRV: u16 = 4096;
 pub const SSM: u16 = STREAM | SSRV;
@@ -357,7 +352,6 @@ pub const MOD_DIRECTIVES: &[Spec] = &[
     ("load_module", MAIN, 1, 1, false),
     ("quic_bpf", MAIN, 1, 1, false),
     ("http", MAIN, 0, 0, true),
-    ("mail", MAIN, 0, 0, true),
     ("stream", MAIN, 0, 0, true),
     ("server", STREAM, 0, 0, true),
     ("listen", SSRV, 1, usize::MAX, false),
@@ -409,34 +403,6 @@ pub const MOD_DIRECTIVES: &[Spec] = &[
     ("proxy_upload_rate", SSM, 1, 1, false),
     ("upstream", STREAM, 1, 1, true),
     ("server", SUPS, 1, usize::MAX, false),
-    ("server", MAIL, 0, 0, true),
-    ("listen", MSRV, 1, usize::MAX, false),
-    ("protocol", MSRV, 1, 1, false),
-    ("server_name", MSM, 1, 1, false),
-    ("timeout", MSM, 1, 1, false),
-    ("proxy_timeout", MSM, 1, 1, false),
-    ("proxy_pass_error_message", MSM, 1, 1, false),
-    ("auth_http", MSM, 1, 1, false),
-    ("imap_capabilities", MSM, 1, usize::MAX, false),
-    ("pop3_capabilities", MSM, 1, usize::MAX, false),
-    ("smtp_capabilities", MSM, 1, usize::MAX, false),
-    ("imap_auth", MSM, 1, usize::MAX, false),
-    ("pop3_auth", MSM, 1, usize::MAX, false),
-    ("smtp_auth", MSM, 1, usize::MAX, false),
-    ("starttls", MSM, 1, 1, false),
-    ("ssl", MSM, 1, 1, false),
-    ("auth_http_pass_client_cert", MSM, 1, 1, false),
-    ("max_errors", MSM, 1, 1, false),
-    ("proxy_protocol", MSM, 1, 1, false),
-    ("proxy_smtp_auth", MSM, 1, 1, false),
-    ("xclient", MSM, 1, 1, false),
-    ("auth_http_header", MSM, 2, 2, false),
-    ("smtp_client_buffer", MSM, 1, 1, false),
-    ("imap_client_buffer", MSM, 1, 1, false),
-    ("proxy_buffer", MSM, 1, 1, false),
-    ("auth_http_timeout", MSM, 1, 1, false),
-    ("smtp_greeting_delay", MSM, 1, 1, false),
-    ("proxy", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -574,7 +540,7 @@ pub const MOD_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "listen ... bind",
-        "in http, stream (tcp and udp apart) and mail, twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it; bind()ed addresses are opened before the wildcard, so the same `Address already in use` stops the start.",
+        "in http and stream (tcp and udp apart), twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it; bind()ed addresses are opened before the wildcard, so the same `Address already in use` stops the start.",
     ),
     (
         "validated",
@@ -594,11 +560,10 @@ pub const MOD_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 pub const REPEATED: &[&str] = &[
-    "error_log", "env", "debug_connection", "load_module", "thread_pool", "index", "auth_http", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
+    "error_log", "env", "debug_connection", "load_module", "thread_pool", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "ssl_ech_file", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream", "tunnel_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
-    "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
     "dav_methods", "empty_gif", "fastcgi_split_path_info", "flv", "grpc_set_header", "gzip_disable", "gzip_proxied", "mp4", "random", "stub_status", "userid_flags", "uwsgi_next_upstream", "valid_referers", "zone", "addition_types", "charset_types", "ssi_types", "sub_filter_types", "proxy_cache_methods", "proxy_cache_use_stale", "fastcgi_cache_methods", "fastcgi_cache_use_stale", "scgi_cache_methods", "scgi_cache_use_stale", "uwsgi_cache_methods", "uwsgi_cache_use_stale",
 ];
@@ -660,7 +625,6 @@ pub struct Builder<'a> {
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::piece::Piece>>>,
     streams: Vec<stream::StreamRead>,
-    mails: Vec<mail::MailRead>,
     resolvers: plain::Resolvers,
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, PlainPass>,
@@ -695,59 +659,6 @@ fn last_written(blocks: [&[Directive]; 2], name: &'static str) -> Option<(&'stat
     blocks.into_iter().rev().find_map(|block| all_written(block, name).pop())
 }
 
-#[derive(Clone)]
-pub struct MailLevel {
-    pub server_name: Option<String>,
-    pub timeout: Duration,
-    pub auth_http: Option<String>,
-    pub protocol: Option<crate::mail::Protocol>,
-    pub capabilities: [Option<Vec<String>>; 3],
-    pub auth: [Option<u8>; 3],
-    pub starttls: Option<(crate::mail::Starttls, String)>,
-    pub ssl_on: Option<(bool, String)>,
-    pub certificates: Vec<PathBuf>,
-    pub keys: Vec<PathBuf>,
-    pub verify: u8,
-    pub client_certificate: Option<PathBuf>,
-    pub trusted_certificate: Option<PathBuf>,
-    pub pass_client_cert: bool,
-    pub max_errors: u64,
-    pub proxy_timeout: Duration,
-    pub pass_error_message: bool,
-    pub error_log: Option<Vec<log::ErrorPlain>>,
-    pub proxy_protocol: bool,
-    pub smtp_auth: bool,
-    pub xclient: bool,
-    pub auth_http_headers: Option<String>,
-    pub real_ip_from: Option<Vec<crate::geo::Net>>,
-    pub resolver: Option<usize>,
-    pub resolver_timeout: Duration,
-    pub client_buffer: u64,
-    pub imap_client_buffer: u64,
-    pub proxy_buffer: u64,
-    pub auth_http_timeout: Duration,
-    pub greeting_delay: Duration,
-    pub password_file: Option<PathBuf>,
-    pub protocols: [bool; 2],
-    pub ciphers: Option<(String, String)>,
-    pub prefer: bool,
-    pub sessions: SessionOptions,
-    pub session_zone: Option<String>,
-    pub conf_commands: Vec<(String, String)>,
-    pub compress: bool,
-    pub crl: Option<PathBuf>,
-    pub dhparam: Option<PathBuf>,
-    pub curves: Option<String>,
-    pub ticket_keys: Vec<PathBuf>,
-    pub depth: u64,
-}
-
-impl Default for MailLevel {
-    fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, ssl_on: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: crate::tls_names::default_protocols(), ciphers: None, prefer: false, sessions: SessionOptions::default(), session_zone: None, conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub struct Checked {
     pub ignored: Vec<String>,
@@ -763,7 +674,6 @@ pub struct Accepted {
     pub passes: HashMap<usize, PlainPass>,
     pub stream: Vec<stream::StreamRead>,
     pub stream_maps: StreamMaps,
-    pub mail: Vec<mail::MailRead>,
 }
 
 pub type StreamMaps = crate::stream_upstream::Maps<crate::geoip::Conf>;
@@ -802,7 +712,7 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<cra
 }
 
 fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>, tls: Option<journal::TlsLoader<'_>>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
-    let Read { mut config, mut journal, passes, unprovided, mut obsolete, error, stream, stream_maps, mail, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
+    let Read { mut config, mut journal, passes, unprovided, mut obsolete, error, stream, stream_maps, .. } = match read_in(main, prefix, host, Some(&mut notes), tls.is_some()) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
@@ -812,7 +722,7 @@ fn accept_in(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<
         journal.push(journal::Event::Load(journal::Phase::CycleEnd, journal::Load::Opens(log::Opens::written(main, host.files().nginx_prefix().unwrap_or(prefix), host, defaults))));
     }
     let accepted = match journal::check(journal, error, host, &mut notes, &mut config.warnings, tls) {
-        Ok(()) => Ok(Accepted { config, passes, stream, stream_maps, mail }),
+        Ok(()) => Ok(Accepted { config, passes, stream, stream_maps }),
         Err(mut error) => {
             let partial = notes.iter().any(|n| matches!(n.kind, NoteKind::Partial { .. }));
             if !partial && let Some(key) = xslt::host_key(main, &error) {
@@ -886,7 +796,6 @@ pub struct Read {
     pub session_zones: HashMap<String, u64>,
     pub zones: cache::CacheZones,
     pub stream: Vec<stream::StreamRead>,
-    pub mail: Vec<mail::MailRead>,
     pub stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::piece::Piece>>>,
     pub stream_logs: stream::StreamLogs,
     pub stream_maps: crate::stream_upstream::Maps<crate::geoip::Conf>,
@@ -940,8 +849,8 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, loading, unread, unread_blocks, not_given, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
-    let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), by_address: Default::default(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), limit_zones: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, loading, unread, unread_blocks, not_given, partial, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, location_named: false, listens: HashMap::new(), ssl_zones: HashMap::new(), zone_clash: None, declared_zones: Vec::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, failed_at_http_end: false, pass_ports: Default::default(), unknown_zones: Vec::new(), zero_zones: Vec::new(), ssl_on_in_http: false, block_end: String::new(), sheet: sheet.as_ref().map(|s| s.error.clone()), before_http: 0 };
+    let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), advice: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), by_address: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), limit_zones: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let mut error = fill(main, written, prefix, &mut b, &mut config).map_err(|e| refused(earlier_hash_error(host, main, crate::check::earliest(written, e))));
     if let (Some(s), Err(e)) = (&sheet, &error) && *e == s.error {
         s.reached(written, &mut b.journal, b.before_http);
@@ -953,7 +862,7 @@ fn read_placed(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), formats: std::mem::take(&mut b.formats), logs: std::mem::take(&mut b.logs), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), formats: std::mem::take(&mut b.formats), logs: std::mem::take(&mut b.logs), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 pub fn inheritable(main: &[Directive]) -> Result<bool, String> {
@@ -1070,12 +979,6 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
                 config.advice.extend(skipped_try_files(block));
                 if b.analysis { let mut notes = b.notes(); config.advice.extend(fastcgi_traps(block, &b.skips, !b.unread.is_empty(), &mut notes)); b.keep(notes) }
             }
-            "mail" => {
-                b.block_end.clone_from(&d.end);
-                b.mails = b.mail(d.block.as_deref().unwrap_or_default())?;
-                b.journal.push(journal::Event::End(journal::Block::Mail, d.end.clone()));
-                config.warnings.append(&mut b.obsolete);
-            }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 b.block_end.clone_from(&d.end);
@@ -1098,11 +1001,10 @@ pub fn fill(main: &[Directive], written: &[Directive], prefix: &Path, b: &mut Bu
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if config.user.is_none() && !b.analysis && b.host.root() { config.user = Some(default_user(b.host)?) }
     b.unused_zones_check()?;
-    let modules: [Vec<Socket>; 4] = [
+    let modules: [Vec<Socket>; 3] = [
         config.servers.iter().flat_map(|s| &s.listen).cloned().collect(),
         b.streams.iter().flat_map(|s| &s.server.listen).cloned().collect(),
         b.streams.iter().flat_map(|s| &s.server.udp_listen).cloned().collect(),
-        b.mails.iter().flat_map(|s| &s.server.listen).cloned().collect(),
     ];
     let mut listening: Vec<Socket> = Vec::new();
     for mut sockets in modules {
@@ -1170,8 +1072,6 @@ pub fn engine_context(ctx: u16) -> Option<Context> {
         LIF => Context::HttpLocationIf,
         SIF => Context::HttpServerIf,
         LMT => Context::HttpLimitExcept,
-        MAIL => Context::Mail,
-        MSRV => Context::MailServer,
         STREAM => Context::Stream,
         SSRV => Context::StreamServer,
         SUPS => Context::StreamUpstream,

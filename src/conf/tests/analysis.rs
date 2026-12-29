@@ -315,7 +315,7 @@ fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
 }
 
 #[test]
-fn analysis_reads_stream_and_mail_with_the_table() {
+fn analysis_reads_stream_with_the_table() {
     let refused = |text: &str| analyzed(text).0.unwrap_err();
     let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
     let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
@@ -323,13 +323,11 @@ fn analysis_reads_stream_and_mail_with_the_table() {
     assert_eq!(refused("events { }\nstream {\nuserid_p3p x;\n}"), not_allowed("userid_p3p", 3));
     assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
     assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-    assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"), not_allowed("userid_p3p", 5));
-    assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
     assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
-    let text = "events { }\nstream {\nfoo_bar x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+    let text = "events { }\nstream {\nfoo_bar x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
     let (built, notes) = analyzed(text);
     let built = built.unwrap();
-    assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
+    assert_eq!((built.servers.len(), built.stream.len()), (1, 1));
     assert_eq!(notes, ["t.conf:3: unknown directive \"foo_bar\", perhaps from a third-party module"]);
     let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
     assert!(built.is_ok(), "{built:?}");
@@ -346,7 +344,6 @@ fn analysis_checks_the_variables_stream_uses() {
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable".into()));
     assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable".into()));
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
-    assert_eq!(read("events { }\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
 }
 
 #[test]

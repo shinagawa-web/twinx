@@ -180,13 +180,6 @@ events { } stream { proxy_responses 9223372036854775807; server { listen 127.0.0
 events { } stream { proxy_responses 9223372036854775808; server { listen 127.0.0.1:9000; return x; } }	"proxy_responses" directive invalid number
 events { } stream { proxy_responses 18446744073709551615; server { listen 127.0.0.1:9000; return x; } }	"proxy_responses" directive invalid number
 events { } stream { proxy_responses 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"proxy_responses" directive invalid number
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 2147483647; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 2147483648; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 3000000000; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 4294967295; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 4294967296; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 9223372036854775807; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; ssl_verify_depth 9223372036854775808; server { listen 127.0.0.1:143; } }	"ssl_verify_depth" directive invalid number
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 2147483647; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 2147483648; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
 events { } http { upstream u { server 127.0.0.1:8081; keepalive 3000000000; } server { listen 127.0.0.1:8080; location / { proxy_pass http://u; } } }	
@@ -398,42 +391,6 @@ events { } stream { proxy_buffer_size 9223372036854775808; server { listen 127.0
 events { } stream { proxy_buffer_size 9007199254740992k; server { listen 127.0.0.1:9000; return x; } }	"proxy_buffer_size" directive invalid value
 events { } stream { proxy_buffer_size 8796093022208m; server { listen 127.0.0.1:9000; return x; } }	"proxy_buffer_size" directive invalid value
 events { } stream { proxy_buffer_size 18446744073709551616; server { listen 127.0.0.1:9000; return x; } }	"proxy_buffer_size" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 2147483648; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4294967295; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4294967296; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4096m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 4194304k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	"imap_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	"imap_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	"imap_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; imap_client_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	"imap_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 2147483648; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4294967295; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4294967296; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4096m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 4194304k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	"smtp_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	"smtp_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	"smtp_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; smtp_client_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	"smtp_client_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 2147483648; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4294967295; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4294967296; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4096m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 4194304k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9223372036854775807; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9007199254740991k; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 8796093022207m; server { listen 127.0.0.1:143; } }	
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9223372036854775808; server { listen 127.0.0.1:143; } }	"proxy_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 9007199254740992k; server { listen 127.0.0.1:143; } }	"proxy_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 8796093022208m; server { listen 127.0.0.1:143; } }	"proxy_buffer" directive invalid value
-events { } mail { auth_http 127.0.0.1:80; proxy_buffer 18446744073709551616; server { listen 127.0.0.1:143; } }	"proxy_buffer" directive invalid value
 events { } http { access_log logs/a.log combined buffer=2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { access_log logs/a.log combined buffer=4294967295; server { listen 127.0.0.1:8080; } }	
 events { } http { access_log logs/a.log combined buffer=4294967296; server { listen 127.0.0.1:8080; } }	
@@ -517,6 +474,3 @@ events { } http { userid_service 4294967296; server { listen 127.0.0.1:8080; } }
 events { } http { userid_service 9223372036854775807; server { listen 127.0.0.1:8080; } }	
 events { } http { userid_service 9223372036854775808; server { listen 127.0.0.1:8080; } }	"userid_service" directive invalid number
 events { } http { userid_service +1; server { listen 127.0.0.1:8080; } }	"userid_service" directive invalid number
-events { } mail { max_errors 4294967296; auth_http 127.0.0.1:1; server { listen 2525; protocol smtp; } }	
-events { } mail { max_errors 9223372036854775807; auth_http 127.0.0.1:1; server { listen 2525; protocol smtp; } }	
-events { } mail { max_errors 9223372036854775808; auth_http 127.0.0.1:1; server { listen 2525; protocol smtp; } }	"max_errors" directive invalid number

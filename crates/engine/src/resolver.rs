@@ -123,7 +123,6 @@ mod tests {
             ("events { }\nhttp {\nupstream u {\nserver 127.0.0.1:1;\nresolver nosuch.invalid:53;\n}\n}\n", 5),
             ("events { }\nstream {\nserver {\nlisten 8080;\nreturn x;\nresolver nosuch.invalid:53;\n}\n}\n", 6),
             ("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nresolver nosuch.invalid:53;\n}\n}\n", 5),
-            ("events { }\nmail {\nauth_http 127.0.0.1:1;\nresolver nosuch.invalid:53;\n}\n", 4),
         ] {
             let said = |minor: &str, names: &[String]| crate::nginx_version::with(Some(NginxVersion::find(minor).unwrap()), || {
                 let r = checked_unresolved(text, Vec::new(), names);
@@ -167,7 +166,7 @@ mod tests {
         assert_eq!(parse("dns.example:5353"), (Ok(vec!["127.0.0.9:5353".parse().unwrap(), "[::1]:5353".parse().unwrap()]), 0));
         assert_eq!(parse("nosuch.invalid:5353"), (Err("host not found in resolver \"nosuch.invalid:5353\"".into()), 0));
         let files = crate::config::tests::Mem(Vec::new());
-        for block in ["http {\nresolver nosuch.invalid;\n}\n", "stream {\nresolver nosuch.invalid;\n}\n", "mail {\nresolver nosuch.invalid;\n}\n"] {
+        for block in ["http {\nresolver nosuch.invalid;\n}\n", "stream {\nresolver nosuch.invalid;\n}\n"] {
             let r = crate::report::check_loading(format!("events {{ }}\n{block}").as_bytes(), std::path::Path::new("t.conf"), &files, &Literals, &mut |_: crate::conf::ssl::Load, _: &str| Ok(()));
             assert_eq!(r.error.map(|e| (e.message, e.at.map(|a| a.1))), Some(("host not found in resolver \"nosuch.invalid\"".into(), Some(3))), "{block}");
         }

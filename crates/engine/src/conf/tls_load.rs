@@ -10,7 +10,6 @@ pub enum Load {
     Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf>, cache: Option<usize> },
     Client { load: Box<ClientLoad>, id: usize, after: Option<usize> },
     OcspZone { name: String, size: u64, at: String },
-    Mail(Box<MailLoad>),
     StreamCiphers { list: String, protocols: [bool; 2], at: String },
     Stream(Box<StreamLoad>),
     StreamClient { load: Box<StreamClientLoad>, id: usize },
@@ -29,10 +28,6 @@ impl Load {
             Load::StreamClient { load, .. } => check_client(&(*load).into()).map(drop),
             Load::Server { load, .. } => curves(&load),
             Load::Stream(load) => curves(&load.server),
-            Load::Mail(load) => {
-                if let Some((list, _)) = &load.ciphers { crate::tls_names::server_ciphers(list, load.server.options.protocols).map(drop).or_else(|e| if e.ends_with("is not implemented by twinx") { Ok(()) } else { Err(e) })? }
-                curves(&load.server)
-            }
             Load::OcspZone { .. } => Ok(()),
         }
     }
@@ -87,15 +82,6 @@ impl From<StreamClientLoad> for ClientLoad {
         let StreamClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, analyzing } = load;
         ClientLoad { commands, protocols, fixed, keyless, password, verify, ciphers, reuse, server_name, used: true, module: "proxy".into(), analyzing }
     }
-}
-
-pub struct MailLoad {
-    pub index: usize,
-    pub ciphers: Option<(String, String)>,
-    pub commands: Vec<(String, String)>,
-    pub dhparam: Option<PathBuf>,
-    pub alpn: &'static [u8],
-    pub server: ServerLoad,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,7 +222,6 @@ mod tests {
             ("uwsgi_ssl_conf_command", "http { server { location / { uwsgi_pass suwsgi://127.0.0.1:1;\nuwsgi_ssl_conf_command RequestCAFile ca.pem; } } }".to_string()),
             ("ssl_conf_command", format!("stream {{ server {{ listen 443 ssl; proxy_pass 127.0.0.1:1; {tls}\nssl_conf_command ChainCAFile ca.pem; }} }}")),
             ("proxy_ssl_conf_command", "stream { server { listen 443; proxy_pass 127.0.0.1:1; proxy_ssl on;\nproxy_ssl_conf_command VerifyCAFile ca.pem; } }".to_string()),
-            ("ssl_conf_command", format!("mail {{ auth_http 127.0.0.1:1; server {{ listen 993 ssl; protocol imap; {tls}\nssl_conf_command ClientCAFile ca.pem; }} }}")),
         ] {
             let (checked, notes) = crate::conf::tests::checked_alone(&format!("events {{ }} {text}"));
             assert_eq!(checked.err(), None, "{text}");
