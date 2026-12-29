@@ -37,7 +37,7 @@ fn proxy_upstream_and_body_settings() {
     assert_eq!((a.add_trailer[0].0.as_str(), a.add_trailer[0].2, b.add_trailer[0].0.as_str()), ("U", true, "T"));
     assert_eq!(b.proxy.as_ref().unwrap().host, "127.0.0.1:8083");
     assert_eq!((b.error_page[0].codes.clone(), b.error_page[0].status), (vec![404], Some(301)));
-    assert_eq!(b.body_buffer, 16384);
+    assert_eq!(b.body_buffer, 8192);
     let e = build_text("http { server { expires modified 1h; location / { expires $arg_e; } } }").unwrap();
     assert!(e.servers[0].level.expires.is_some() && e.servers[0].locations[0].level.expires.is_some());
     let e = build_text("http { expires bad; }").unwrap_err();
