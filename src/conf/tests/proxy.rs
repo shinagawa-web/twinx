@@ -180,7 +180,7 @@ fn proxy_bind_values() {
 fn runtime_proxy_field_keeps_its_type() {
     let level = Level::default();
     let _: &Option<Arc<Proxy>> = &level.proxy;
-    let _: fn(LevelOf<kind::Plain>) -> [(); 3] = |l| [l.proxy, l.fastcgi, l.memcached];
+    let _: fn(LevelOf<kind::Plain>) -> [(); 2] = |l| [l.proxy, l.fastcgi];
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
@@ -190,9 +190,9 @@ fn recorded_passes_are_built() {
     let text = "events { } http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; \
         location /a { proxy_pass http://grp/a; } location /b { proxy_pass https://127.0.0.1:8081; } location /c { proxy_pass http://unix:/tmp/s:/x; } location /d { proxy_pass http://$host; } \
         location /e { grpc_pass grpcs://127.0.0.1:8082; } location /f { grpc_pass $host; } location /g { uwsgi_pass suwsgi://127.0.0.1:8083; } location /h { scgi_pass 127.0.0.1:8084; } \
-        location /i { fastcgi_pass 127.0.0.1:9000; } location /j { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; } } }";
+        location /i { fastcgi_pass 127.0.0.1:9000; } } }";
     let read = super::super::read(&parse(text, Path::new("t.conf")).unwrap(), Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
-    assert_eq!((read.passes.len(), &read.error), (10, &Ok(())));
+    assert_eq!((read.passes.len(), &read.error), (9, &Ok(())));
     let built = build_passes(read.passes.clone(), &build_upstreams(read.upstreams, &Default::default()), &build_implicit(read.implicit));
     for (id, p) in &read.passes {
         let b = &built[id];
@@ -205,28 +205,27 @@ fn passes_are_built_from_the_configuration() {
     assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in t.conf:1");
     assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\" in t.conf:1"));
     assert_eq!(build_text("http { server { location ~ x { proxy_pass http://127.0.0.1:8081/u; } } }").unwrap_err(), "\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1");
-    let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } location /m { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; } } }").unwrap();
+    let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } } }").unwrap();
     let locations = &c.servers[0].locations;
     assert!(locations.iter().any(|l| l.level.proxy.as_ref().is_some_and(|p| p.host == "grp" && p.uri.as_deref() == Some("/b/")) && l.level.proxy_redirect.as_ref().is_some_and(|r| r.len() == 1)));
     assert!(locations.iter().any(|l| l.level.grpc && l.level.proxy.is_some()));
     assert!(locations.iter().any(|l| l.level.fastcgi.is_some()));
-    assert!(locations.iter().any(|l| l.level.memcached.is_some()));
 }
 
 #[test]
 fn installed_passes_follow_locations_ifs_and_limit_except() {
     let text = "events { } http { server { listen 127.0.0.1:8080; \
-        location /a { set $memcached_key $uri; memcached_pass 127.0.0.1:11211; proxy_pass http://127.0.0.1:9001/a/; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } if ($arg_z) { } limit_except GET { } \
+        location /a { proxy_pass http://127.0.0.1:9001/a/; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } if ($arg_z) { } limit_except GET { } \
             location /a/n { } location /a/m { grpc_pass 127.0.0.1:9003; } } \
         location /b { proxy_pass http://127.0.0.1:9001/b/; limit_except GET { proxy_pass https://127.0.0.1:9004; } } location /c { } \
-        location /d { fastcgi_pass 127.0.0.1:9000; memcached_pass 127.0.0.1:11211; if ($arg_x) { grpc_pass 127.0.0.1:9003; } if ($arg_y) { } limit_except GET { proxy_pass http://127.0.0.1:9002; } } } }";
+        location /d { fastcgi_pass 127.0.0.1:9000; if ($arg_x) { grpc_pass 127.0.0.1:9003; } if ($arg_y) { } limit_except GET { proxy_pass http://127.0.0.1:9002; } } } }";
     let c = build_text(text).unwrap();
     let l = &c.servers[0].locations;
     let (a, n, m, b, last) = (&l[0].level, &l[1].level, &l[2].level, &l[3].level, &l[4].level);
     let (pa, pb) = (a.proxy.clone().unwrap(), b.proxy.clone().unwrap());
     assert_eq!((pa.host.as_str(), pa.uri.as_deref(), pb.uri.as_deref(), pb.ssl), ("127.0.0.1:9001", Some("/a/"), Some("/b/"), false));
     assert!(Arc::ptr_eq(&pa.upstream, &pb.upstream));
-    assert!(a.memcached.is_none() && a.fastcgi.is_none());
+    assert!(a.fastcgi.is_none());
     assert_eq!(a.pass_facts.as_ref().map(|f| (f.host.clone(), f.uri.clone(), f.ssl, f.variable)), Some(("127.0.0.1:9001".into(), Some("/a/".into()), false, false)));
     let ifs_of = |level: &Level| -> Vec<Arc<Level>> { level.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(l.clone()) } else { None }).collect() };
     let ifs = ifs_of(a);
@@ -237,14 +236,14 @@ fn installed_passes_follow_locations_ifs_and_limit_except() {
     assert!(Arc::ptr_eq(a.limit_except.as_ref().unwrap().1.proxy.as_ref().unwrap(), &pa));
     let own = b.limit_except.as_ref().unwrap().1.proxy.clone().unwrap();
     assert!(own.ssl && own.host == "127.0.0.1:9004" && !Arc::ptr_eq(&own, &pb));
-    assert!(n.proxy.is_none() && n.memcached.is_none() && n.pass_facts.is_none());
-    assert!(m.grpc && m.proxy.as_ref().is_some_and(|p| p.host == "127.0.0.1:9003") && m.memcached.is_none());
+    assert!(n.proxy.is_none() && n.pass_facts.is_none());
+    assert!(m.grpc && m.proxy.as_ref().is_some_and(|p| p.host == "127.0.0.1:9003"));
     assert!(last.proxy.is_none() && c.servers[0].level.proxy.is_none());
     assert_eq!(format!("{:?}", ifs[2].proxy), format!("{:?}", a.proxy));
     let d = &l[5].level;
-    let kinds = |l: &Level| (l.proxy.is_some(), l.fastcgi.is_some(), l.memcached.is_some());
-    assert_eq!((kinds(d), kinds(&ifs_of(d)[0]), kinds(&ifs_of(d)[1])), ((false, false, true), (true, false, false), (false, false, true)));
-    assert_eq!(kinds(&d.limit_except.as_ref().unwrap().1), (true, false, false));
+    let kinds = |l: &Level| (l.proxy.is_some(), l.fastcgi.is_some());
+    assert_eq!((kinds(d), kinds(&ifs_of(d)[0]), kinds(&ifs_of(d)[1])), ((false, true), (true, false), (false, true)));
+    assert_eq!(kinds(&d.limit_except.as_ref().unwrap().1), (true, false));
 }
 
 #[test]

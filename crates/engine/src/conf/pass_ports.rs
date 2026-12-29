@@ -24,14 +24,13 @@ fn module(name: &str) -> Option<PassModule> {
         "uwsgi_pass" => PassModule::Uwsgi,
         "scgi_pass" => PassModule::Scgi,
         "fastcgi_pass" => PassModule::Fastcgi,
-        "memcached_pass" => PassModule::Memcached,
         "tunnel_pass" => PassModule::Tunnel,
         _ => return None,
     })
 }
 
-pub fn takes_variables(module: PassModule, a: &str) -> bool {
-    module != PassModule::Memcached && a.contains('$')
+pub fn takes_variables(a: &str) -> bool {
+    a.contains('$')
 }
 
 pub fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
@@ -55,7 +54,7 @@ fn host_and_port(rest: &str) -> (&str, Option<u16>) {
 
 fn passes<'a>(block: &'a [Directive], out: &mut Vec<(PassModule, &'a Directive)>) {
     for d in block {
-        if let Some(m) = module(&d.name).filter(|m| d.args.len() == 1 && !takes_variables(*m, &d.args[0])) { out.push((m, d)) }
+        if let Some(m) = module(&d.name).filter(|_| d.args.len() == 1 && !takes_variables(&d.args[0])) { out.push((m, d)) }
         if !DATA_BLOCKS.contains(&d.name.as_str()) { passes(d.block.as_deref().unwrap_or_default(), out) }
     }
 }

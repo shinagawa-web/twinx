@@ -565,7 +565,7 @@ impl Chosen<'_> {
         if self.adds_slash || self.status.is_some() { return out }
         if let Some(own) = self.location { out.extend(script(route::limited(&own.level, &self.asked.method).unwrap_or(&own.level))) }
         out.extend(l.try_files.iter().map(|t| Setting { name: "try_files", value: t.written.clone(), at: Some(t.at.clone()) }));
-        let answers = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.memcached_id.is_some() || l.stub_status || l.empty_gif;
+        let answers = l.proxy_id.is_some() || l.fastcgi_id.is_some() || l.stub_status || l.empty_gif;
         if self.uri.ends_with('/') && !answers { out.extend(self.settings().into_iter().filter(|s| s.name == "index")) }
         out
     }
@@ -1484,7 +1484,7 @@ server { listen 9000; server_name star.a; return a; }
             let a = accepted(&format!("server {{ listen 80; location /p/ {{ {inner} }} location = /e/ {{ {inner} }} location ~ ^/r/$ {{ {inner} }} }}"));
             ["/p", "/e", "/r", "/p/"].map(|target| choose(&a.config, &ask("a", "GET", target)).unwrap().ok().unwrap().adds_slash)
         };
-        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "fastcgi_pass $host;", "uwsgi_pass 127.0.0.1:81;", "scgi_pass 127.0.0.1:81;", "set $memcached_key $uri; memcached_pass 127.0.0.1:81;", "grpc_pass 127.0.0.1:81;"] {
+        for inner in ["proxy_pass http://127.0.0.1:81;", "fastcgi_pass 127.0.0.1:81;", "fastcgi_pass $host;", "uwsgi_pass 127.0.0.1:81;", "scgi_pass 127.0.0.1:81;", "grpc_pass 127.0.0.1:81;"] {
             assert_eq!(adds(inner), [true, true, false, false], "{inner}");
         }
         for inner in ["if ($arg_a) { fastcgi_pass 127.0.0.1:81; }", "return 200;"] {

@@ -180,7 +180,7 @@ impl Builder<'_> {
     pub fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<crate::route::Children, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (mut kind, path) = location(&d.args).map_err(|e| crate::units::at(d, e))?;
             if let Match::Predicate(t) = &mut kind { *t = crate::template::Template(vec![Part::Var(crate::vars::indexed_in(&self.names, &path[1..]).map_err(|e| if e.starts_with("unknown ") { e } else { crate::units::at(d, e) })?)]); }
@@ -189,7 +189,7 @@ impl Builder<'_> {
             self.location_named = matches!(kind, Match::Named);
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named | Match::Predicate(_));
             self.level(inner, LOC, &mut level)?;
-            let passes = level.pass_facts.is_some() || level.fastcgi_id.is_some() || level.memcached_id.is_some();
+            let passes = level.pass_facts.is_some() || level.fastcgi_id.is_some();
             let auto_redirect = passes && path.ends_with('/') && !matches!(kind, Match::Regex(_));
             if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_) | Match::Predicate(_))).then_some(path.len()); }
             let name = path.clone();

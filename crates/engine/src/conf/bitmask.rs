@@ -15,7 +15,6 @@ const GATEWAY_NEXT_UPSTREAM: &[(&str, u32)] = &[
     ("http_403", 1 << 8), ("http_404", 1 << 9), ("http_429", 1 << 10), ("updating", 1 << 11), ("off", 1 << 31),
 ];
 
-const MEMCACHED_NEXT_UPSTREAM: &[(&str, u32)] = &[("error", 1 << 1), ("timeout", 1 << 2), ("invalid_response", 1 << 3), ("not_found", 1 << 9), ("off", 1 << 31)];
 
 const TUNNEL_NEXT_UPSTREAM: &[(&str, u32)] = &[("error", 1 << 1), ("timeout", 1 << 2), ("off", 1 << 31)];
 
@@ -50,7 +49,6 @@ fn masks(name: &str) -> Option<&'static [(&'static str, u32)]> {
         "proxy_next_upstream" | "proxy_cache_use_stale" => NEXT_UPSTREAM,
         "grpc_next_upstream" => GRPC_NEXT_UPSTREAM,
         "fastcgi_next_upstream" | "fastcgi_cache_use_stale" | "scgi_next_upstream" | "scgi_cache_use_stale" | "uwsgi_next_upstream" | "uwsgi_cache_use_stale" => GATEWAY_NEXT_UPSTREAM,
-        "memcached_next_upstream" => MEMCACHED_NEXT_UPSTREAM,
         "tunnel_next_upstream" => TUNNEL_NEXT_UPSTREAM,
         "proxy_cache_methods" | "fastcgi_cache_methods" | "scgi_cache_methods" | "uwsgi_cache_methods" => CACHE_METHODS,
         "proxy_ignore_headers" | "fastcgi_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" | "grpc_ignore_headers" => IGNORE_HEADERS,

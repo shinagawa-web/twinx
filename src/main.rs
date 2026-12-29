@@ -24,7 +24,6 @@ mod explain;
 mod geo;
 mod geoip;
 mod map;
-mod memcached;
 mod split;
 mod sub;
 mod ssi;

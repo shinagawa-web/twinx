@@ -242,7 +242,7 @@ enum LineOf {
 }
 
 fn named_at_its_end(name: &str) -> bool {
-    matches!(name, "uwsgi_pass" | "scgi_pass" | "memcached_pass" | "pass" | "resolver")
+    matches!(name, "uwsgi_pass" | "scgi_pass" | "pass" | "resolver")
 }
 
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
@@ -967,7 +967,7 @@ pub(crate) mod tests {
     fn some_directives_are_named_at_the_line_where_they_end_at_every_minor() {
         for v in crate::nginx_version::VERSIONS {
             let line = |text: &str| crate::report::tests::checked_at(v.minor, text).error.unwrap().to_string().rsplit_once(':').unwrap().1.parse::<usize>().unwrap();
-            for name in ["uwsgi_pass", "scgi_pass", "memcached_pass"] {
+            for name in ["uwsgi_pass", "scgi_pass"] {
                 assert_eq!(line(&format!("events {{ }}\nhttp {{ server {{ location / {{\n{name}\n127.0.0.1x:\n;\n}} }} }}\n")), 5, "{name} {}", v.minor);
             }
             for (text, want) in [

@@ -45,7 +45,7 @@ impl Shared<'_> {
     }
 
     fn set(&mut self, level: &mut Level) {
-        [level.proxy, level.fastcgi, level.memcached] = [level.proxy_id, level.fastcgi_id, level.memcached_id].map(|id| id.and_then(|id| self.passes.get(&id).cloned()));
+        [level.proxy, level.fastcgi] = [level.proxy_id, level.fastcgi_id].map(|id| id.and_then(|id| self.passes.get(&id).cloned()));
         level.limit_req = level.limit_req_id.and_then(|id| self.limits.0.get(&id).cloned()).unwrap_or_default();
         level.limit_conn = level.limit_conn_id.and_then(|id| self.limits.1.get(&id).cloned()).unwrap_or_default();
         level.access_log = level.access_log_id.and_then(|id| self.access_logs.get(&id).cloned()).unwrap_or_default();
