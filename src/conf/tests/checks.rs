@@ -478,11 +478,11 @@ fn every_configuration_of_the_test_files_is_checked_as_it_replays_and_as_a_page_
 #[test]
 fn repeated_directives_keep_every_line() {
     let read = |lines: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ {lines} }} }} }}")).map(|c| c.servers[0].locations[0].level.clone()).unwrap();
-    let l = read("gzip_types text/css; gzip_types text/xml; gzip_proxied expired; gzip_proxied auth; gzip_disable a; gzip_disable b; ssi_types a/a; ssi_types b/b; addition_types a/a; addition_types b/b; sub_filter_types a/a; sub_filter_types b/b; charset_types a/a; charset_types b/b;");
+    let l = read("gzip_types text/css; gzip_types text/xml; gzip_proxied expired; gzip_proxied auth; gzip_disable a; gzip_disable b; addition_types a/a; addition_types b/b; sub_filter_types a/a; sub_filter_types b/b; charset_types a/a; charset_types b/b;");
     assert_eq!(l.gzip_types, ["text/css", "text/xml"]);
     assert_eq!(l.gzip_proxied, read("gzip_proxied expired auth;").gzip_proxied);
     assert_eq!(l.gzip_disable.len(), 2);
-    for types in [&l.ssi_types, &l.addition_types, &l.sub_filter_types, l.charset_types.as_ref().unwrap()] { assert_eq!(*types, ["a/a", "b/b"]); }
+    for types in [&l.addition_types, &l.sub_filter_types, l.charset_types.as_ref().unwrap()] { assert_eq!(*types, ["a/a", "b/b"]); }
     let l = read("proxy_cache_methods POST; proxy_cache_methods GET; fastcgi_cache_methods POST; fastcgi_cache_methods GET; scgi_cache_methods POST; scgi_cache_methods GET; uwsgi_cache_methods POST; uwsgi_cache_methods GET;");
     assert_eq!([l.proxy_cache_post, l.fastcgi_cache_post, l.scgi_cache_post, l.uwsgi_cache_post], [true; 4]);
     let l = read("proxy_cache_use_stale error; proxy_cache_use_stale timeout; fastcgi_cache_use_stale error; fastcgi_cache_use_stale timeout; scgi_cache_use_stale error; scgi_cache_use_stale timeout; uwsgi_cache_use_stale error; uwsgi_cache_use_stale timeout;");

@@ -821,7 +821,7 @@ fn varies(v: &Var, r: &crate::vars::Request, depth: usize) -> bool {
     let any = |t: &crate::vars::Template| t.0.iter().any(|p| matches!(p, Part::Var(v) if varies(v, r, depth + 1)));
     match v {
         Var::RequestId | Var::Pid | Var::Connection | Var::ConnectionRequests | Var::ConnectionTime | Var::Pipe | Var::Stat(_)
-        | Var::RemotePort | Var::RealipRemote(true) | Var::Msec | Var::TimeIso8601 | Var::TimeLocal | Var::Date(_) | Var::RequestTime | Var::RequestLength
+        | Var::RemotePort | Var::RealipRemote(true) | Var::Msec | Var::TimeIso8601 | Var::TimeLocal | Var::RequestTime | Var::RequestLength
         | Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio
         | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
         | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_) => true,
@@ -1871,9 +1871,9 @@ mod tests {
         assert_eq!(ifs_of(length, "http://a:8080/", &["Transfer-Encoding: chunked"]), ["if t:5 unevaluated ($content_length =  )"]);
     }
 
-    const OWN: [&str; 17] = [
+    const OWN: [&str; 15] = [
         "request_id", "remote_port", "realip_remote_port", "pid", "connection", "connection_requests", "connection_time", "pipe", "connections_active",
-        "msec", "time_iso8601", "time_local", "date_gmt", "date_local", "request_time", "request_length", "connections_waiting",
+        "msec", "time_iso8601", "time_local", "request_time", "request_length", "connections_waiting",
     ];
 
     #[test]

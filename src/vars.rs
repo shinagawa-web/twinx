@@ -28,7 +28,6 @@ pub struct Shared {
     pub updater: bool,
     pub updated: Option<usize>,
     pub subrequest: bool,
-    pub depth: u8,
     pub background: RefCell<Option<tokio::task::JoinHandle<()>>>,
     pub mirrors: RefCell<Vec<tokio::task::JoinHandle<()>>>,
     pub config: OnceCell<std::sync::Arc<crate::conf::Config>>,
@@ -150,19 +149,14 @@ impl Shared {
         self.geo.swap(&other.geo);
     }
 
-    pub fn copy_vars(&self, other: &Shared) {
-        self.vars.borrow_mut().trade(&mut other.vars.borrow().clone());
-        self.geo.borrow_mut().clone_from(&other.geo.borrow());
-    }
-
     pub fn next(&mut self) {
         let Shared {
-            number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
+            number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, moves, limited, realip, client, held, referers, browser, secure_link,
             secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
-        (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
+        (*updater, *updated, *subrequest) = (false, None, false);
         (err_status.set(0), evaluating.set(0), sent.set(0), preread.set(0), scripted.set(None), moves.set(0));
         for flag in [nodelay, rewritten, prefix_lost, root_tested, unlocated, internal, body_read, body_taken, discarded, timedout, reset_timedout, accessed, server_scripted, cycled] { flag.set(false); }
         vars.get_mut().forget();
@@ -878,7 +872,6 @@ impl Evaluate for Var {
             Var::Msec => { let now = now.get(); format!("{}.{:03}", now.timestamp(), now.timestamp_subsec_millis()) }
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
-            Var::Date(gmt) => return crate::ssi::date(*gmt, crate::ssi::TIMEFMT),
             Var::RemoteAddr => crate::unix::ip(&r.client(self)),
             Var::RemotePort => match r.client(self).port() { 0 => String::new(), port => port.to_string() },
             Var::BinaryRemoteAddr => return Some(match r.client(self) { a if crate::unix::is(&a) => crate::unix::ip(&a).into_bytes(), a => match a.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() } }),
@@ -1218,7 +1211,7 @@ pub(crate) mod tests {
     fn nothing_of_a_request_is_left_for_the_next() {
         let mut shared = Shared::default();
         let fresh = format!("{shared:?}");
-        (shared.number, shared.fd, shared.updater, shared.updated, shared.subrequest, shared.depth) = (7, Some(3), true, Some(1), true, 1);
+        (shared.number, shared.fd, shared.updater, shared.updated, shared.subrequest) = (7, Some(3), true, Some(1), true);
         shared.limit_rate.set(5);
         shared.steps.set(1);
         shared.err_status.set(502);

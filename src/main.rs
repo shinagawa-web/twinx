@@ -27,7 +27,6 @@ mod map;
 mod memcached;
 mod split;
 mod sub;
-mod ssi;
 mod limit;
 mod proxy_protocol;
 mod h2;

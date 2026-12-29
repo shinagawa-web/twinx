@@ -319,18 +319,6 @@ events { } http { postpone_gzipping 9223372036854775808; server { listen 127.0.0
 events { } http { postpone_gzipping 9007199254740992k; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
 events { } http { postpone_gzipping 8796093022208m; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
 events { } http { postpone_gzipping 18446744073709551616; server { listen 127.0.0.1:8080; } }	"postpone_gzipping" directive invalid value
-events { } http { ssi_value_length 2147483648; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 4294967295; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 4294967296; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 4096m; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 4194304k; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 9223372036854775807; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 9007199254740991k; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 8796093022207m; server { listen 127.0.0.1:8080; } }	
-events { } http { ssi_value_length 9223372036854775808; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
-events { } http { ssi_value_length 9007199254740992k; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
-events { } http { ssi_value_length 8796093022208m; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
-events { } http { ssi_value_length 18446744073709551616; server { listen 127.0.0.1:8080; } }	"ssi_value_length" directive invalid value
 events { } http { subrequest_output_buffer_size 2147483648; server { listen 127.0.0.1:8080; } }	
 events { } http { subrequest_output_buffer_size 4294967295; server { listen 127.0.0.1:8080; } }	
 events { } http { subrequest_output_buffer_size 4294967296; server { listen 127.0.0.1:8080; } }	

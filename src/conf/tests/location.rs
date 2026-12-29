@@ -132,7 +132,7 @@ fn types() {
 
 #[test]
 fn duplicate_mime_types() {
-    let c = build_text("http { gzip_types text/html Text/CSS;\ngzip_types text/css a/b a/b; ssi_types a/b *; ssi_types a/b;\nserver { charset_types TEXT/HTML; location / { sub_filter_types x/y x/y * x/y; addition_types * text/html; } } }").unwrap();
+    let c = build_text("http { gzip_types text/html Text/CSS;\ngzip_types text/css a/b a/b;\nserver { charset_types TEXT/HTML; location / { sub_filter_types x/y x/y * x/y; addition_types * text/html; } } }").unwrap();
     assert_eq!(c.warnings, [
         "duplicate MIME type \"text/html\" in t.conf:1",
         "duplicate MIME type \"text/css\" in t.conf:2",
@@ -140,7 +140,7 @@ fn duplicate_mime_types() {
         "duplicate MIME type \"text/html\" in t.conf:3",
         "duplicate MIME type \"x/y\" in t.conf:3",
     ]);
-    let c = build_text("http { gzip_types text/css text/plain; ssi_types *; sub_filter_types text/xml; addition_types a/b; charset_types text/xml; }").unwrap();
+    let c = build_text("http { gzip_types text/css text/plain; sub_filter_types text/xml; addition_types a/b; charset_types text/xml; }").unwrap();
     assert_eq!(c.warnings, Vec::<String>::new());
 }
 
@@ -154,16 +154,6 @@ fn disable_symlinks() {
     assert!(build_text("http { disable_symlinks yes; }").unwrap_err().contains("invalid parameter \"yes\""));
     assert!(build_text("http { disable_symlinks from=/x; }").unwrap_err().contains("\"disable_symlinks\" must have \"off\", \"on\" or \"if_not_owner\" parameter"));
     assert!(build_text("http { disable_symlinks on off; }").unwrap_err().contains("duplicate parameters \"on off\""));
-}
-
-#[test]
-fn ssi_value_length_min_file_chunk_and_recycled_buffers() {
-    let c = build_text("http { ssi_value_length 4; ssi_min_file_chunk 1k; server { location / { ssi_ignore_recycled_buffers on; } } }").unwrap();
-    let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
-    assert_eq!((l.ssi_value_length, l.ssi_ignore_recycled_buffers, inner.ssi_value_length, inner.ssi_ignore_recycled_buffers), (4, false, 4, true));
-    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.ssi_value_length, 255);
-    assert_eq!(build_text("http { ssi_value_length x; }").unwrap_err(), "\"ssi_value_length\" directive invalid value in t.conf:1");
-    assert_eq!(build_text("http { ssi_min_file_chunk x; }").unwrap_err(), "\"ssi_min_file_chunk\" directive invalid value in t.conf:1");
 }
 
 #[test]
