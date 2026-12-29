@@ -25,6 +25,7 @@ pub struct Text {
     body: usize,
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
+    frames: Mutex<(i64, crate::h2::Ready)>,
 }
 
 #[derive(Debug)]
@@ -35,23 +36,31 @@ pub struct Files {
     before: Vec<u8>,
     kept: Vec<u8>,
     after: Vec<u8>,
+    fields: Option<crate::h2::FileFields>,
 }
 
 pub(super) enum Went { Whole, Left(Vec<u8>), File(Vec<u8>, Box<FileBody>) }
 
-pub(super) struct Size { pub head: usize, pub body: usize }
+pub(crate) struct Size { pub head: usize, pub body: usize }
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
 
 impl Asked<'_> {
     pub(super) fn log(&self, level: &Level, short: &Short, (sent, size): (usize, &Size), (peer, requests, started, length): ((SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
         if level.access_log.is_empty() { return }
         let method = if self.head { "HEAD" } else { "GET" };
         let brief = crate::vars::Brief {
-            method, uri: self.path, target: &self.line[method.len() + 1..self.line.len() - " HTTP/1.1".len()], line: self.line, host: self.host, referer: self.referer, agent: self.agent,
+            method, uri: self.path, target: self.target, version: self.version, host: self.host, referer: self.referer, agent: self.agent,
             peer: peer.0, number: peer.1, requests, started, length, status: short.code(), bytes: sent, body: sent.saturating_sub(size.head),
         };
         level.access_log.iter().for_each(|log| log.write_brief(&brief, &tell));
+    }
+
+    pub(crate) fn log_h2(&self, (config, level, short): (&Config, &Level, &Short), addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), (requests, started, length): (u64, crate::clock::Stamp, usize), size: &Size) {
+        self.log(level, short, (size.head + size.body, size), (addrs.2, requests, started, length), |severity, msg| {
+            let text = [if self.head { b"HEAD " } else { &b"GET "[..] }, self.target, b" HTTP/1.1\r\nHost: ", self.host.as_bytes(), b"\r\n\r\n"].concat();
+            told(config, addrs, (&text, self.version), |r| log_lost(level, r, severity, msg));
+        });
     }
 }
 
@@ -72,6 +81,13 @@ impl Short {
             Short::Text(text) => text.write(tcp, cx),
             Short::Files(files) => files.write(level, asked, tcp, cx),
         })).await
+    }
+
+    pub(crate) fn frames(&self, level: &Level, asked: &Asked<'_>, out: &mut Vec<u8>, to: &crate::h2::Within) -> Option<Size> {
+        match self {
+            Short::Text(text) => text.frames(out, to),
+            Short::Files(files) => files.frames(level, asked, out, to),
+        }
     }
 
     fn code(&self) -> u16 { match self { Short::Text(text) => text.code, Short::Files(_) => 200 } }
@@ -118,7 +134,22 @@ impl Text {
         head += &added(level, code)?;
         let mut answer = crate::vars::bytes(&head);
         answer.extend(crate::vars::bytes(text));
-        Some(Text { code, body: crate::vars::bytes(text).len(), date_at, answer: Mutex::new((i64::MIN, answer)) })
+        Some(Text { code, body: crate::vars::bytes(text).len(), date_at, answer: Mutex::new((i64::MIN, answer)), frames: Mutex::default() })
+    }
+
+    fn frames(&self, out: &mut Vec<u8>, to: &crate::h2::Within) -> Option<Size> {
+        if self.body > to.window || self.body > to.piece { return None }
+        let now = crate::clock::seconds();
+        let mut kept = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, ready) = &mut *kept;
+        if *at != now {
+            let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+            crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
+            let (head, body) = answer.1.split_at(answer.1.len() - self.body);
+            *ready = crate::h2::Ready::of(&head[..head.len() - 4], body);
+            *at = now;
+        }
+        ready.write(out, to.sid).map(|head| Size { head, body: self.body })
     }
 
     fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
@@ -145,20 +176,40 @@ impl Files {
         let after = format!("Accept-Ranges: bytes\r\n{}", added(level, 200)?);
         Some(Files {
             base: base.clone(), cut, once: if level.sendfile { PIECE / 2 } else { PIECE },
+            fields: crate::h2::FileFields::of(started(level, 200).as_bytes(), &crate::vars::bytes(&after)),
             before: started(level, 200).into(), kept: kept_alive(level).into(), after: crate::vars::bytes(&after),
         })
     }
 
-    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
+    fn open(&self, level: &Level, asked: &Asked) -> Option<(crate::ofc::Handle, std::fs::Metadata, PathBuf)> {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
         let (file, meta) = match &level.open_file_cache {
             None => nonblocking(&path, None).map(|(file, meta)| (file.into(), meta)),
             Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
         }.ok()?;
+        meta.is_file().then_some((file, meta, path))
+    }
+
+    fn frames(&self, level: &Level, asked: &Asked, out: &mut Vec<u8>, to: &crate::h2::Within) -> Option<Size> {
+        let fields = self.fields.as_ref()?;
+        let (file, meta, _) = self.open(level, asked)?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if !asked.head && (meta.len() > self.once || len > to.window) { return None }
+        let (mtime, from) = (modified(&meta), out.len());
+        let ctype = crate::vars::bytes(&content_type(level, exten(asked.path)));
+        let etag = level.etag.then(|| format!("\"{mtime:x}-{len:x}\""));
+        let head = fields.write(out, to.sid, (&ctype, len, expires::http_date(mtime as i64).as_bytes(), etag.as_deref()), asked.head || len == 0)?;
+        let body = if asked.head { 0 } else { len };
+        if !crate::h2::data_frames(out, to, body, |part, at| file.read_exact_at(part, at as u64).is_ok()) { out.truncate(from); return None }
+        Some(Size { head, body })
+    }
+
+    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Went, Size)> {
+        let (file, meta, path) = self.open(level, asked)?;
         let len = meta.len();
         let large = !asked.head && len > self.once;
-        if !meta.is_file() || large && !level.sendfile { return None }
+        if large && !level.sendfile { return None }
         ROOM.with_borrow_mut(|room| {
             room.clear();
             self.head(level, asked.path, &meta, room);
@@ -174,7 +225,7 @@ impl Files {
     }
 
     fn head(&self, level: &Level, path: &str, meta: &std::fs::Metadata, out: &mut Vec<u8>) {
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let mtime = modified(meta);
         let ctype = content_type(level, exten(path));
         out.extend_from_slice(&self.before);
         crate::clock::date_line(|line| out.extend_from_slice(line.as_bytes()));
@@ -192,6 +243,10 @@ impl Files {
     }
 }
 
+fn modified(meta: &std::fs::Metadata) -> u64 {
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+}
+
 pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBody>), level: &Level, told: impl Fn(&str, &str)) -> (bool, usize) {
     let Stream::Tcp(tcp) = stream else { return (false, 0) };
     let mut pace = Pace::new(0, 0, crate::clock::seconds());
@@ -207,9 +262,10 @@ pub(super) async fn send_large(stream: &Stream, (head, file): (&[u8], Box<FileBo
     (sent, pace.sent)
 }
 
-pub fn told(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), buf: &[u8], tell: impl FnOnce(&Request)) {
+pub fn told(config: &Config, (listen, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), (buf, version): (&[u8], &str), tell: impl FnOnce(&Request)) {
     let Ok((_, _, mut r)) = route(config, &listen, local, &crate::vars::text(buf)) else { return };
     r.peer.set(peer.0);
+    if version != "HTTP/1.1" { r.line = r.line.replace("HTTP/1.1", version); }
     r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
     tell(&r);
 }
@@ -222,6 +278,41 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
 pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
     if buf.len() > header_buffer { return None }
     let asked = asked(buf)?;
+    let (_, level, short) = placed(config, listen, &asked)?;
+    Some((level, short, asked))
+}
+
+pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
+    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.proxy_protocol)
+        && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+}
+
+pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+    let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 0);
+    for (name, value) in fields {
+        count += 1;
+        if count > MOST_HEADERS || value.iter().any(|c| matches!(c, 0 | b'\r' | b'\n')) { return None }
+        if let Some(name) = name.strip_prefix(b":") {
+            let at = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)?;
+            if own[at].replace(value).is_some() { return None }
+            continue;
+        }
+        if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { continue }
+        let known = NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1)?;
+        if seen & 1 << known != 0 && name != b"cookie" { return None }
+        seen |= 1 << known;
+        match known { 2 => agent = Some(value), 8 => referer = Some(value), _ => {} }
+    }
+    let [Some(method @ (b"GET" | b"HEAD")), Some(b"http" | b"https"), Some(whole), Some(host)] = own else { return None };
+    let (path, dot, rest) = target(whole)?;
+    if !rest.is_empty() { return None }
+    let size = size + 4 * count + 32;
+    let asked = Asked { head: method == b"HEAD", path, dot, host: plain_host(host)?, target: whole, version: "HTTP/2.0", referer, agent };
+    let (server, level, short) = placed(config, listen, &asked)?;
+    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0 && http2(config, listen, server)).then_some((level, short, asked))
+}
+
+fn placed<'a>(config: &'a Config, listen: SocketAddr, asked: &Asked) -> Option<(&'a Server, &'a Level, &'a Short)> {
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, false, Some(asked.host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
@@ -229,17 +320,18 @@ pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usiz
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
     let short = level.short.as_deref()?;
     if matches!(short, Short::Text(_)) && (asked.head || asked.dot) { return None }
-    Some((level, short, asked))
+    Some((server, level, short))
 }
 
 fn asked(buf: &[u8]) -> Option<Asked<'_>> {
     let (head, rest) = match buf.strip_prefix(b"GET ") { Some(rest) => (false, rest), None => (true, buf.strip_prefix(b"HEAD ")?) };
+    let asked_for = rest;
     let (path, dot, mut rest) = target(rest)?;
-    let line = &buf[..buf.len() - rest.len() + " HTTP/1.1".len().min(rest.len())];
+    let target = &asked_for[..asked_for.len() - rest.len()];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
     let (mut host, mut referer, mut agent, mut seen, mut count) = (None, None, None, 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, line, referer, agent }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, target, version: "HTTP/1.1", referer, agent }) }
         let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
         let end = after.iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).filter(|&at| after[at..].starts_with(b"\r\n"))?;
@@ -281,7 +373,7 @@ fn target(rest: &[u8]) -> Option<(&str, bool, &[u8])> {
     let (path, after) = rest.split_at(end);
     if path.first() != Some(&b'/') { return None }
     let args = match after.strip_prefix(b"?") {
-        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c)))?..],
+        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c))).unwrap_or(args.len())..],
         None => after,
     };
     Some((std::str::from_utf8(path).ok()?, dot, args))

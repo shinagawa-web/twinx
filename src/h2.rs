@@ -704,6 +704,88 @@ fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct Ready { bytes: Vec<u8>, data_at: usize, head: usize }
+
+impl Ready {
+    pub(crate) fn of(head: &[u8], body: &[u8]) -> Ready {
+        let Some((status, headers)) = answer_head(head) else { return Ready::default() };
+        let block = header_block(status, &headers);
+        if block.len() > FRAME || body.len() > FRAME { return Ready::default() }
+        let mut bytes = Vec::with_capacity(18 + block.len() + body.len());
+        frame(&mut bytes, HEADERS, END_HEADERS, 0, &block);
+        let data_at = bytes.len();
+        frame(&mut bytes, DATA, END_STREAM, 0, body);
+        Ready { bytes, data_at, head: counted(head) }
+    }
+
+    pub(crate) fn write(&self, out: &mut Vec<u8>, sid: u32) -> Option<usize> {
+        if self.bytes.is_empty() { return None }
+        let from = out.len();
+        out.extend_from_slice(&self.bytes);
+        for at in [from, from + self.data_at] { out[at + 5..at + 9].copy_from_slice(&sid.to_be_bytes()); }
+        Some(self.head)
+    }
+}
+
+pub(crate) struct Within { pub sid: u32, pub window: usize, pub piece: usize }
+
+#[derive(Debug)]
+pub(crate) struct FileFields { before: Vec<u8>, after: Vec<u8>, head: usize }
+
+impl FileFields {
+    pub(crate) fn of(started: &[u8], after: &[u8]) -> Option<FileFields> {
+        let whole = [started, after].concat();
+        let (status, fields) = answer_head(whole.strip_suffix(b"\r\n\r\n")?)?;
+        if fields.iter().any(|f| f.0.eq_ignore_ascii_case(b"location")) || fields.iter().map(|f| f.0.len() + f.1.len() + 8).sum::<usize>() > FRAME / 2 { return None }
+        let mut rest = Vec::new();
+        literals(&mut rest, fields[1..].iter());
+        Some(FileFields { before: header_block(status, &fields[..1]), after: rest, head: counted(&whole[..whole.len() - 4]) })
+    }
+
+    pub(crate) fn write(&self, out: &mut Vec<u8>, sid: u32, (ctype, len, modified, etag): (&[u8], usize, &[u8], Option<&str>), end: bool) -> Option<usize> {
+        let from = out.len();
+        frame(out, HEADERS, END_HEADERS | if end { END_STREAM } else { 0 }, sid, &self.before);
+        let mut indexed = |index: u8, value: &[u8]| { out.push(0x40 | index); write_string(out, value, false); };
+        crate::clock::date_line(|line| indexed(33, line.as_bytes()["Date: ".len()..].trim_ascii()));
+        indexed(31, ctype);
+        let digits = len.to_string();
+        out.push(0x40 | 28);
+        write_integer(out, 0, 7, digits.len());
+        out.extend_from_slice(digits.as_bytes());
+        out.push(0x40 | 44);
+        write_string(out, modified, false);
+        if let Some(etag) = etag { literals(out, [("etag", etag)].iter()); }
+        out.extend_from_slice(&self.after);
+        let size = out.len() - from - 9;
+        if size > FRAME { out.truncate(from); return None }
+        out[from..from + 3].copy_from_slice(&(size as u32).to_be_bytes()[1..]);
+        let dated = "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n".len();
+        Some(self.head + dated + "Content-Type: \r\nContent-Length: \r\nLast-Modified: \r\n".len() + ctype.len() + digits.len() + modified.len() + etag.map_or(0, |e| "ETag: \r\n".len() + e.len()))
+    }
+}
+
+fn counted(head: &[u8]) -> usize {
+    let lines = head.split(|&c| c == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+    lines.filter(|line| !line.split(|&c| c == b':').next().is_some_and(own_to_a_connection)).map(|line| line.len() + 2).sum::<usize>() + "Connection: close\r\n\r\n".len()
+}
+
+pub(crate) fn data_frames(out: &mut Vec<u8>, to: &Within, len: usize, mut read: impl FnMut(&mut [u8], usize) -> bool) -> bool {
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(to.piece);
+        frame(out, DATA, if at + n == len { END_STREAM } else { 0 }, to.sid, &[]);
+        let from = out.len();
+        out[from - 9..from - 6].copy_from_slice(&(n as u32).to_be_bytes()[1..]);
+        out.resize(from + n, 0);
+        if !read(&mut out[from..], at) { return false }
+        at += n;
+    }
+    true
+}
+
+struct Shorts { config: Arc<Config>, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), header_buffer: usize, answered: Vec<u32> }
+
 #[derive(Default)]
 struct Open {
     send: i64, recv: i64, head: Option<(Asked, usize, Option<Authority>)>, ended: bool, reading: Option<Reading>,
@@ -751,6 +833,10 @@ impl Priorities {
         self.make(sid);
         if self.nodes.get(&sid).is_some_and(|n| n.closed.is_some() || n.parent.is_none()) { self.queue(sid); }
         self.depend(sid, on, weight);
+    }
+
+    fn knows(&self, sid: u32) -> bool {
+        self.nodes.len() > 1 && self.nodes.contains_key(&sid)
     }
 
     fn close(&mut self, sid: u32) {
@@ -872,6 +958,7 @@ struct Connection {
     received: u64,
     payload: u64,
     untold: Vec<u32>,
+    shorts: Option<Shorts>,
 }
 
 impl Connection {
@@ -907,6 +994,7 @@ impl Connection {
 
     fn read(&mut self, buf: &mut Vec<u8>) -> Result<(), u32> {
         let mut at = 0;
+        if let Some(shorts) = &mut self.shorts { shorts.answered.clear(); }
         let read = loop {
             let skipped = self.skipping.min(buf.len() - at);
             self.skipping -= skipped;
@@ -981,6 +1069,7 @@ impl Connection {
             _ => {
                 if kind == RST_STREAM {
                     if let Some(s) = self.streams.get(&sid).filter(|s| !s.bad) { s.heard_body.left.set(true); }
+                    if let Some(shorts) = &mut self.shorts { shorts.answered.retain(|&s| s != sid); }
                     self.close(sid);
                 }
                 if kind == PING && flags & ACK == 0 { frame(&mut self.out, PING, ACK, 0, p); self.received += 17; }
@@ -1011,15 +1100,42 @@ impl Connection {
         if sid % 2 == 0 || sid <= self.last_sid || depends.is_some_and(|d| d.0 & 0x7fff_ffff == sid) { return Err(PROTOCOL_ERROR) }
         self.last_sid = sid;
         let early = !self.acked && flags & END_STREAM == 0 && self.preread < 65535;
-        let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid) || early;
+        let refused = self.streams.len() + self.shorts.as_ref().map_or(0, |s| s.answered.len()) >= self.concurrent || self.dropped == Some(sid) || early;
         self.refused += usize::from(refused);
         if self.refused > self.concurrent.max(100) + 1 { return Err(NO_ERROR) }
         self.requests += u64::from(!refused);
-        if !refused { self.priorities += self.concurrent; self.tree.open(sid, depends); }
+        if !refused { self.priorities += self.concurrent; }
+        let short = !refused && flags == END_STREAM | END_HEADERS && self.shorts.is_some() && !self.table_update && !self.tree.knows(sid) && p.first().is_some_and(|b| b & 0xe0 != 0x20);
+        if !refused && !short { self.tree.open(sid, depends); }
         let (requests, timeout, time) = self.keepalive;
         if !refused && (timeout.is_zero() || self.requests >= requests || crate::clock::since(self.started) > time) { self.goaway(); }
+        if short {
+            let mut decoder = Decoder::new(self.limits, Some(false));
+            let done = self.table.resume(p, p.len(), self.limits.1, &mut decoder);
+            if done.is_ok() && decoder.dropped == Some(false) && self.short(sid, &decoder.fields, p.len()) { self.payload += p.len() as u64; return Ok(()) }
+            self.tree.open(sid, None);
+            let mut block = p.to_vec();
+            squeeze(&mut block, self.table.limit, &mut decoder);
+            self.block = Some((sid, flags, block, false, decoder));
+            return self.headers_done(done);
+        }
         self.block = Some((sid, flags, Vec::new(), refused, Decoder::new(self.limits, Some(false))));
         self.header_block(flags, &p[pad + priority..p.len() - padding])
+    }
+
+    fn short(&mut self, sid: u32, asked: &Block, length: usize) -> bool {
+        let Some(shorts) = &mut self.shorts else { return false };
+        let started = crate::clock::Stamp::now();
+        let Some((level, short, asked)) = crate::http::short::found_h2(&shorts.config, shorts.addrs.0, shorts.header_buffer, (asked.fields(), asked.bytes.len())) else { return false };
+        let window = self.window.min(self.send - (WAITING * self.streams.len()) as i64);
+        let Ok(window) = usize::try_from(window) else { return false };
+        if self.out.capacity() == 0 { self.out = buffer(); }
+        let Some(size) = short.frames(level, &asked, &mut self.out, &Within { sid, window, piece: self.frame_size.min(level.http2_chunk_size) }) else { return false };
+        self.send -= size.body as i64;
+        shorts.answered.push(sid);
+        crate::shm::count(crate::shm::Stat::Requests);
+        asked.log_h2((&shorts.config, level, short), shorts.addrs, (self.requests, started, length), &size);
+        true
     }
 
     fn headers_done(&mut self, done: Result<(), u32>) -> Result<(), u32> {
@@ -1235,7 +1351,10 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new() };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None };
+    if crate::http::short::over_h2(&config, addrs.0) {
+        c.shorts = Some(Shorts { config: config.clone(), addrs: (addrs.0, addrs.1, addrs.2), header_buffer: crate::http::default_server(&config, addrs.0).level.header_buffer, answered: Vec::new() });
+    }
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4224,7 +4343,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new() }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), shorts: None }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {

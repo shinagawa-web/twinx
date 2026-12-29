@@ -1155,7 +1155,7 @@ pub struct Brief<'a> {
     pub method: &'a str,
     pub uri: &'a str,
     pub target: &'a [u8],
-    pub line: &'a [u8],
+    pub version: &'a str,
     pub host: &'a str,
     pub referer: Option<&'a [u8]>,
     pub agent: Option<&'a [u8]>,
@@ -1187,7 +1187,13 @@ impl Brief<'_> {
                 Var::Uri => Some(self.uri.as_bytes()),
                 Var::RequestMethod => Some(self.method.as_bytes()),
                 Var::RequestUri => Some(self.target),
-                Var::Request => Some(self.line),
+                Var::Request => {
+                    out.extend_from_slice(self.method.as_bytes());
+                    out.push(b' ');
+                    escaped(self.target, escape, out);
+                    out.push(b' ');
+                    Some(self.version.as_bytes())
+                }
                 Var::Host => Some(self.host.as_bytes()),
                 Var::Http(name) => if name.eq_ignore_ascii_case("referer") { self.referer } else { self.agent },
                 Var::RemoteUser => None,

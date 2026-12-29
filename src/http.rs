@@ -1,4 +1,4 @@
-mod short;
+pub(crate) mod short;
 pub use short::Short;
 
 use std::borrow::Cow;
@@ -1068,7 +1068,7 @@ async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (S
     if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
     let (went, size) = short.send(level, &asked, stream).await?;
     let whole = size.head + size.body;
-    let log = |sent: usize| asked.log(level, short, (sent, &size), (addrs.2, requests, started, buf.len()), |severity, msg| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg)));
+    let log = |sent: usize| asked.log(level, short, (sent, &size), (addrs.2, requests, started, buf.len()), |severity, msg| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg)));
     if let short::Went::Whole = went { crate::shm::count(Stat::Requests); log(whole); return Some((level, true)) }
     let (mut phase, _busy) = (Phase::default(), Busy::new());
     phase.writing();
@@ -1079,7 +1079,7 @@ async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (S
             let written = send_watched(stream, &[&left], &mut pace, send_timeout(level)).await;
             (written, if short.counts_unsent() { whole } else { whole - left.len() + pace.sent })
         }
-        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, addrs, buf, |r| log_at(level, r, severity, msg, "")))).await,
+        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_at(level, r, severity, msg, "")))).await,
     };
     log(sent);
     Some((level, written))
