@@ -1064,25 +1064,42 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant), (phase, timer): (&mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
-    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, crate::clock::Stamp), (fresh, phase, timer): (&mut Option<Busy>, &mut Phase, &mut crate::stream::Timer)) -> Option<Result<(&'a Level, bool), Box<Ahead>>> {
+    let (level, short, asked) = short::found(config, addrs.0, config.servers[at].level.header_buffer, buf)?;
     let stays = || requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
     if !stays() { return None }
-    let left = match short {
-        Short::Text(text) => {
-            let left = text.send(stream).await?;
-            if left.is_empty() { crate::shm::count(Stat::Requests); return Some(Ok((level, true))) }
-            left
+    let proxied = matches!(short, Short::Proxy(_));
+    let (went, size) = match short {
+        Short::Proxy(direct) => {
+            let begin = || { fresh.get_or_insert_with(Busy::new); phase.writing(); };
+            direct.pass(level, buf, stream, timer, begin, stays).await?
         }
-        Short::Proxy(direct) => match direct.pass(level, buf, stream, timer, || phase.writing(), stays).await? {
-            short::Went::Left(left) if left.is_empty() => return Some(Ok((level, true))),
-            short::Went::Left(left) => left,
-            short::Went::Ahead(ahead) => return Some(Err(ahead)),
-        },
+        _ => short.send(level, &asked, stream).await?,
     };
-    let _busy = Busy::new();
+    let whole = size.head + size.body;
+    let log = |status: u16, sent: usize| asked.log(level, status, (sent, &size), (addrs.2, requests, started, buf.len()), |severity, msg| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg)));
+    if let short::Went::Ahead(ahead) = went { return Some(Err(ahead)) }
+    if let short::Went::Whole = went {
+        if !proxied { crate::shm::count(Stat::Requests); }
+        log(short.code(), whole);
+        return Some(Ok((level, true)))
+    }
+    fresh.get_or_insert_with(Busy::new);
     phase.writing();
-    Some(Ok((level, write_all(stream, &left, send_timeout(level)).await)))
+    let mut status = short.code();
+    let (written, sent) = match went {
+        short::Went::Whole | short::Went::Ahead(_) => (true, whole),
+        short::Went::Left(left) => {
+            let mut pace = Pace::new(0, 0, crate::clock::seconds());
+            let written = if proxied { Box::pin(send_the_rest(stream, &[&left], &mut pace, send_timeout(level))).await } else { Some(send_watched(stream, &[&left], &mut pace, send_timeout(level)).await) };
+            let sent = whole - left.len() + pace.sent;
+            if written.is_none() && sent == 0 { status = 499; }
+            (written.unwrap_or(false), if short.counts_unsent() { whole } else { sent })
+        }
+        short::Went::File(head, file) => Box::pin(short::send_large(stream, (&head, file), level, |severity, msg| short::told(config, addrs, buf, |r| log_at(level, r, severity, msg, "")))).await,
+    };
+    log(status, sent);
+    Some(Ok((level, written)))
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1128,8 +1145,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
             let short = if shortens && read_on && !in_pieces {
-                if fresh.is_none() { fresh = Some(Busy::new()) }
-                short_answer(config, listen, at, &mut stream, (&buf, requests, connected), (&mut phase, &mut timer)).await
+                short_answer(config, (listen, local, peer), at, &mut stream, (&buf, requests, connected, started), (&mut fresh, &mut phase, &mut timer)).await
             } else { None };
             if let Some(Err(begun)) = short { ahead = Some(begun); } else if let Some(Ok((level, sent))) = short {
                 recycle(std::mem::take(&mut buf));
@@ -2138,11 +2154,12 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
 
 async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &mut FileBody, mut parts: std::slice::Iter<'_, (Vec<u8>, u64, u64)>, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
     let (tcp, ssl) = match stream { Stream::Tcp(tcp) => (tcp, ""), Stream::Ktls(k) => (k.tcp(), "SSL_"), _ => return false };
+    let told = |severity: &str, msg: &str| log_at(level, r, severity, msg, "");
     let sent = async {
-        if !send_part((tcp, ssl), (before, if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
+        if !send_part((tcp, ssl), (before, if parts.len() == 0 { after } else { &[] }), file, pace, (&told, level)).await { return false }
         while let Some((lead, start, len)) = parts.next() {
             (file.start, file.len) = (*start, *len);
-            if !send_part((tcp, ssl), (&[lead, &[], &[]], if parts.len() == 0 { after } else { &[] }), file, pace, (r, level)).await { return false }
+            if !send_part((tcp, ssl), (&[lead, &[], &[]], if parts.len() == 0 { after } else { &[] }), file, pace, (&told, level)).await { return false }
         }
         true
     };
@@ -2154,7 +2171,7 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), fil
     sent
 }
 
-async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
+async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3], &[u8]), file: &FileBody, pace: &mut Pace, (told, level): (&dyn Fn(&str, &str), &Level)) -> bool {
     let lead = before.iter().map(|b| b.len()).sum::<usize>();
     let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
     let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
@@ -2194,10 +2211,10 @@ async fn send_part((tcp, ssl): (&TcpStream, &str), (before, after): (&[&[u8]; 3]
             Some(e) => {
                 let path = path_text(&file.path);
                 match (e.raw_os_error(), ssl) {
-                    (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
+                    (None, _) => told("alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64)),
                     (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
-                    (Some(_), "") => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
-                    (Some(n), _) => log_at(level, r, ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                    (Some(_), "") => told("alert", &format!("sendfile() failed {} while sending response to client", os_error(&e))),
+                    (Some(n), _) => told(ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e))),
                 }
                 return false
             }
@@ -7102,11 +7119,9 @@ fn asked_ahead(r: &Request, tag: usize, up: &Arc<Upstream>) -> Option<Conn> {
     r.shared.ahead.take().filter(|a| a.tag == tag && Arc::ptr_eq(&a.up, up)).map(|a| a.conn)
 }
 
-fn went_ahead((got, went, _, at): (Vec<u8>, usize, Instant, Instant), answer: &mut Vec<u8>, (whole, came): (usize, &mut u64), begun: &std::cell::OnceCell<Instant>) -> Option<usize> {
-    (*came, *answer) = (got.len() as u64, got);
-    if went < whole { return Some(went) }
-    let _ = begun.set(at);
-    None
+fn went_ahead((got, went, ..): &mut (Vec<u8>, usize, Instant, Instant), answer: &mut Vec<u8>, whole: usize, came: &mut u64) -> Option<usize> {
+    (*came, *answer) = (got.len() as u64, std::mem::take(got));
+    Some(*went).filter(|went| *went < whole)
 }
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
@@ -7289,8 +7304,10 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake) = {
-            let mut taken = asked_ahead(r, tag, up);
-            if taken.is_none() && pooled(level) { taken = up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await; }
+            let taken = match asked_ahead(r, tag, up) {
+                None if pooled(level) => up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await,
+                taken => taken,
+            };
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             (taken, cached, handshake)
         };
@@ -7864,9 +7881,8 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
         let ended = conn.slot.as_ref().filter(|_| unread.is_some()).map(|slot| slot.lock().unwrap().ended());
         let piece = (level.body_buffer, client.as_deref().is_some_and(|c| c.tcp().is_none()));
-        let begun = std::cell::OnceCell::new();
         let mut answer = Vec::new();
-        let early = conn.ahead.take().map(|a| went_ahead(*a, &mut answer, (req.len(), &mut bytes[1]), &begun));
+        let early = conn.ahead.as_mut().map(|a| went_ahead(a, &mut answer, req.len(), &mut bytes[1]));
         let s = &mut conn.stream;
         let handed = conn.slot.as_ref().and_then(|slot| slot.lock().unwrap().asked.as_ref().map(|h| (h.head_method, h.length)));
         let head_method = handed.map_or_else(|| req.starts_with(b"HEAD "), |h| h.0);
@@ -7898,6 +7914,8 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
                 bytes[1] = answer.len() as u64;
             }
         }
+        let begun = std::cell::OnceCell::new();
+        if let Some(a) = conn.ahead.take().filter(|a| a.1 >= req.len()) { let _ = begun.set(a.3); }
         let passed = || *begun.get_or_init(Instant::now);
         if conn.slot.is_some() { passed(); }
         let timer = || {
