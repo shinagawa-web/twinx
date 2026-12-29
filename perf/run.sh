@@ -138,7 +138,7 @@ build() {
   tar -xzmf "$1" -C "$src" --strip-components 1
   docker build -q -t twinx-rust-cmake - >/dev/null <<EOF
 FROM $rust_image
-RUN apt-get update -q && apt-get install -y -q --no-install-recommends cmake make
+RUN apt-get update -q && apt-get install -y -q --no-install-recommends cmake make g++
 EOF
   "$src/packaging/pgo/build.sh" twinx-rust-cmake "$src" "$2"
   echo "$settings:$3" > "$2.built"
