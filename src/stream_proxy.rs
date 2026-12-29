@@ -1135,7 +1135,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
         return (Some(client), End::Done)
     }
     if let Some(tcp) = client.tcp().filter(|_| server.nodelay) { let _ = tcp.set_nodelay(true); }
-    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
+    let rate = |pieces: &[Piece]| if pieces.is_empty() { 0 } else { crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0) };
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     let head = (server.proxy_protocol && !matches!(up, Up::Tls(_))).then(|| crate::proxy_protocol::header(session.remote, session.local));
@@ -1565,7 +1565,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     first.extend_from_slice(&d.first);
     if d.pass(&up, &first, (buffer, server.timeout)).await { t.upstream_sent.set(first.len() as u64) }
     let (client, to) = (d.socket.clone(), (session.peer, d.source));
-    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
+    let rate = |pieces: &[Piece]| if pieces.is_empty() { 0 } else { crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0) };
     let mut download = Pace::new(rate(&server.download_rate));
     d.inbox.limit(rate(&server.upload_rate));
     let mut waiting: Option<Vec<u8>> = None;
