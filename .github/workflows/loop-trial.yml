@@ -2,7 +2,7 @@ name: loop-trial
 
 on:
   push:
-    branches: [k4-trial-c]
+    branches: [k6-trial]
 
 permissions:
   contents: read
@@ -11,6 +11,13 @@ jobs:
   measure:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [0, 1, 2]
+        machine: [1, 2]
+    env:
+      LOAD: ${{ matrix.load }}
     steps:
       - name: Go on only on the wanted CPU model
         run: |
@@ -48,13 +55,13 @@ jobs:
         run: |
           sudo sysctl -w net.ipv4.tcp_tw_reuse=1
           sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7140
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7180
           sudo sysctl -w net.ipv4.tcp_max_tw_buckets=1000
-          time python3 -u run.py quiet 20 | tee target/quiet.txt
+          time python3 -u run.py parts 16 | tee target/parts.txt
           uptime
 
       - uses: actions/upload-artifact@v7
-        if: always() && hashFiles('trials/loop/target/quiet.txt') != ''
+        if: always() && hashFiles('trials/loop/target/parts.txt') != ''
         with:
-          name: loop-trial
-          path: trials/loop/target/quiet.txt
+          name: loop-trial-${{ matrix.load }}-${{ matrix.machine }}
+          path: trials/loop/target/parts.txt

@@ -65,6 +65,10 @@ pub fn add_commands(count: u64) {
     COMMANDS.set(COMMANDS.get() + count);
 }
 
+pub fn add_first() {
+    POLLS.set(POLLS.get() + 1);
+}
+
 pub async fn lateness() {
     loop {
         let due = Instant::now() + Duration::from_millis(10);

@@ -9,6 +9,9 @@ LOADS = [(1, 1, 60000), (1, 16, 600000), (32, 1, 150000), (32, 16, 1500000)]
 ALL = {"tokio": ("on_tokio", 7101), "loop": ("on_loop", 7111), "tokio again": ("on_tokio", 7121), "mixed": ("on_mixed", 7131)}
 SERVERS = [(n, *ALL[n]) for n in ("tokio", FIRST, "tokio again")]
 EVERY = [(n, *v) for n, v in ALL.items()]
+PARTS = [("tokio", "on_tokio", 7101), ("no part", "on_parts", 7111, "none"), ("a buffers", "on_parts", 7121, "a"),
+         ("tokio again", "on_tokio", 7131), ("b sweep", "on_parts", 7141, "b"), ("c first", "on_parts", 7151, "c"),
+         ("mixed", "on_mixed", 7161), ("d all", "on_parts", 7171, "abc")]
 PING = ["-t", "ping_mbulk"]
 FULL = [("c=192 P=1", 3, 64, 1, PING), ("c=192 P=16", 3, 64, 16, PING)]
 NEW = ("PING c=32 new connections", 2, 16, 1, PING + ["-k", "0"])
@@ -138,23 +141,24 @@ def window(port, size, seconds=0.5):
     for c in children: c.kill(); c.wait()
     time.sleep(0.05)
     d = [y - x for x, y in zip(a[:5], b[:5])]
-    return (d[1] + d[2]) / d[0], d[0] / wall, 100 * (d[1] + d[2]) / wall / 1e6, b[5:]
+    return (d[1] + d[2]) / d[0], d[0] / wall, 100 * (d[1] + d[2]) / wall / 1e6, b[5:], d[3] / d[0]
 
 
 def windows(sizes, servers, measure=window):
-    children = [start(b, p) for _, b, p in servers]
+    children = [start(*s[1:]) for s in servers]
     for size in sizes:
         rows = {}
         for r in range(ROUNDS + 1):
             for i in range(len(servers)):
-                name, _, port = servers[(r + i) % len(servers)]
+                name, _, port = servers[(r + i) % len(servers)][:3]
                 got = measure(port, size)
                 if r: rows.setdefault(name, []).append(got)
         print(f"-- {size[0]}")
         print(json.dumps({k: [x[:3] for x in v] for k, v in rows.items()}))
-        for name, _, _ in servers:
+        for name in [s[0] for s in servers]:
             v = rows[name]
             print(f"{name:12} cpu {spread([x[0] for x in v])} rps {spread([x[1] for x in v])} busy {spread([x[2] for x in v])}")
+            if len(v[0]) > 4: print(f"   answered before a task, share of commands {spread([x[4] for x in v])}")
             if name == "tokio": continue
             for i, what in enumerate(("cpu", "rps")):
                 print(f"   {what} against tokio, per round, %: "
@@ -188,8 +192,13 @@ def quiet():
     windows([NEW, *FULL], EVERY)
 
 
+def parts():
+    sizes = [NEW, *FULL]
+    windows([sizes[int(os.environ["LOAD"])]] if "LOAD" in os.environ else sizes, PARTS)
+
+
 def echo():
     windows([ECHO], [(n, b, p + 400) for n, b, p in EVERY if n != "loop"], fresh)
 
 
-{"polls": polls, "calls": calls, "cpu": cpu, "full": full, "quiet": quiet, "echo": echo, "late": late, "echo_calls": echo_calls}[PART]()
+{"polls": polls, "calls": calls, "cpu": cpu, "full": full, "quiet": quiet, "parts": parts, "echo": echo, "late": late, "echo_calls": echo_calls}[PART]()
