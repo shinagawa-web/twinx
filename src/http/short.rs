@@ -74,7 +74,7 @@ pub struct Files {
 
 const CLOSE: &str = "Connection: close\r\n";
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool }
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
 
