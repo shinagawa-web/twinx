@@ -7425,6 +7425,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             (listed(&mut statuses, "502"), times.push([None, None, Some(0)]), bytes.push([0; 3]));
         };
         let mut ahead = asked_ahead(r, tag, up);
+        waited |= ahead.as_ref().is_some_and(|a| a.waited);
         let i = match &ahead {
             Some(ahead) => { tried[ahead.at] = true; ahead.at }
             None => { let Ok(i) = choose_server(up, (&mut *tried, &mut hashed), (true, false), (level, r), || unmarked(&host, &uri), list) else { break None }; i }
