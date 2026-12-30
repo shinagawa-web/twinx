@@ -3,21 +3,31 @@ use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use super::*;
+use crate::vars::{Part, Var};
 
-const MOST_HEADERS: usize = 32;
+const MOST_HEADERS: usize = 64;
 
-const NAMES: &[&str] = &[
-    "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
-    "referer", "cookie", "dnt", "priority", "origin", "upgrade-insecure-requests",
+const WATCHED: &[&str] = &[
+    "host", "connection", "user-agent", "referer", "authorization", "range", "if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since",
+    "expect", "upgrade", "transfer-encoding", "content-length", "content-range", "proxy-authorization", "keep-alive",
 ];
 
-const PASSED_ONCE: &[&str] = &["content-type", "content-length", "last-modified", "etag", "cache-control", "connection", "keep-alive", "date", "server"];
+const WATCHED_LENGTHS: u64 = {
+    let (mut bits, mut i) = (0, 0);
+    while i < WATCHED.len() { bits |= length_bit(WATCHED[i].len()); i += 1; }
+    bits
+};
+
+const PASSED_ONCE: &[&str] = &["content-type", "content-length", "last-modified", "etag", "expires", "connection", "keep-alive", "date", "server", "x-pad"];
 
 #[derive(Debug)]
 pub enum Short { Text(Text), Proxy(Direct) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, host: Vec<u8>, server: &'static [u8], after: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
+
+#[derive(Debug)]
+enum Bit { Text(Vec<u8>), Host, Addr, Forwarded }
 
 pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Conn, pub phase: Phase, _held: crate::upstream::Held }
 
@@ -63,16 +73,53 @@ fn server_line(level: &Level) -> &'static str {
 
 fn named_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
     let colon = line.iter().position(|&c| c == b':')?;
-    Some((&line[..colon], line[colon + 1..].trim_ascii()))
+    Some((&line[..colon], spaces_off(&line[colon + 1..])))
+}
+
+fn spaces_off(value: &[u8]) -> &[u8] {
+    let from = value.iter().position(|&c| c != b' ').unwrap_or(value.len());
+    let to = value.iter().rposition(|&c| c != b' ').map_or(from, |at| at + 1);
+    &value[from..to]
 }
 
 fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        let end = rest.windows(2).position(|w| w == b"\r\n").filter(|&at| at > 0)?;
+        let end = stop(rest).filter(|&at| at > 0)?;
         let line = &rest[..end];
         rest = &rest[end + 2..];
         Some(line)
     })
+}
+
+fn stop(text: &[u8]) -> Option<usize> {
+    let (words, _) = text.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let mut low = !(((word & 0x7f7f_7f7f_7f7f_7f7f) + 0x7272_7272_7272_7272) | word) & 0x8080_8080_8080_8080;
+        while low != 0 {
+            let at = i * 8 + low.trailing_zeros() as usize / 8;
+            if matches!(text[at], 0 | b'\r' | b'\n') { return Some(at) }
+            low &= low - 1;
+        }
+    }
+    let done = words.len() * 8;
+    text[done..].iter().position(|c| matches!(c, 0 | b'\r' | b'\n')).map(|at| done + at)
+}
+
+const fn length_bit(length: usize) -> u64 { 1 << if length < 63 { length } else { 63 } }
+
+fn among(names: &[impl AsRef<[u8]>], name: &[u8]) -> bool {
+    names.iter().any(|n| n.as_ref().eq_ignore_ascii_case(name))
+}
+
+fn forwarded(name: &[u8]) -> bool {
+    const NAME: &[u8] = b"x-forwarded-for";
+    name.len() == NAME.len() && name.iter().zip(NAME).all(|(a, b)| a.eq_ignore_ascii_case(b) || *a == b'_' && *b == b'-')
+}
+
+fn text_on(set: &mut Vec<Bit>, text: &str) {
+    let text = crate::vars::bytes(text);
+    if let Some(Bit::Text(before)) = set.last_mut() { before.extend(text) } else { set.push(Bit::Text(text)) }
 }
 
 fn put(to: &mut Vec<u8>, parts: &[&[u8]]) {
@@ -84,39 +131,81 @@ impl Direct {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
         let ours = level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
-            && level.proxy_set_header.iter().all(|h| h.0.eq_ignore_ascii_case("connection") && h.1.fixed() == Some("")) && level.proxy_method.is_none() && level.proxy_set_body.is_none()
-            && level.proxy_pass_request_headers && level.proxy_hide_header.is_empty() && level.proxy_pass_header.is_empty() && level.proxy_cache.is_none() && level.proxy_store.is_none()
+            && level.proxy_method.is_none() && level.proxy_set_body.is_none()
+            && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
+            && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
             && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
         let to = !p.ssl && !p.unix && !p.grpc && p.uri.is_none() && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
         if !plain(level) || !ours || !to { return None }
         let host = format!("Host: {}\r\n", ProxyHost::new(p.host.clone(), false, false).host);
+        let mut set = Vec::new();
+        for (name, value, _) in &level.proxy_set_header {
+            if value.fixed() == Some("") { continue }
+            if among(PROXY_DROPPED, name.as_bytes()) && !name.eq_ignore_ascii_case("host") { return None }
+            text_on(&mut set, &format!("{name}: "));
+            for part in &value.0 {
+                match part {
+                    Part::Text(text) => text_on(&mut set, text),
+                    Part::Var(Var::Scheme) => text_on(&mut set, "http"),
+                    Part::Var(Var::Host) => set.push(Bit::Host),
+                    Part::Var(Var::RemoteAddr) => set.push(Bit::Addr),
+                    Part::Var(Var::ProxyAddXForwardedFor) => set.push(Bit::Forwarded),
+                    Part::Var(_) => return None,
+                }
+            }
+            text_on(&mut set, "\r\n");
+        }
+        let named = || level.proxy_set_header.iter().map(|h| h.0.clone());
+        if !named().any(|name| name.eq_ignore_ascii_case("host")) { text_on(&mut set, &host); }
+        let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
+        let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
         let mut after = b"Connection: keep-alive\r\n".to_vec();
         if let Some(t) = level.keepalive_header { put(&mut after, &[format!("Keep-Alive: timeout={t}\r\n").as_bytes()]); }
-        Some(Direct { up: up.clone(), host: crate::vars::bytes(&host), server: server_line(level).as_bytes(), after })
+        Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after })
     }
 
-    fn asking(&self, buf: &[u8], to: &mut Vec<u8>) {
-        let mut head = lines(buf);
-        put(to, &[head.next().unwrap_or_default(), b"\r\n", &self.host]);
-        for (name, value) in head.filter_map(named_line) {
-            if name.eq_ignore_ascii_case(b"host") || name.eq_ignore_ascii_case(b"connection") { continue }
-            put(to, &[name, b": ", value, b"\r\n"]);
+    fn asking(&self, buf: &[u8], (host, peer): (&str, &SocketAddr), to: &mut Vec<u8>) -> Option<()> {
+        let first = stop(buf)? + 2;
+        put(to, &[&buf[..first]]);
+        for bit in &self.set {
+            match bit {
+                Bit::Text(text) => put(to, &[text]),
+                Bit::Host => put(to, &[host.as_bytes()]),
+                Bit::Addr => { let _ = write!(to, "{}", peer.ip()); }
+                Bit::Forwarded => {
+                    lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| put(to, &[value, b", "]));
+                    let _ = write!(to, "{}", peer.ip());
+                }
+            }
         }
-        put(to, &[b"\r\n"]);
+        let (mut same, mut at) = (first, first);
+        for line in lines(&buf[first..]) {
+            let colon = line.iter().position(|&c| c == b':')?;
+            let (name, value, after) = (&line[..colon], &line[colon + 1..], at + line.len() + 2);
+            let leaves = self.own_lengths & length_bit(colon) != 0 && among(&self.own, name);
+            if leaves || !matches!(value, [b' ', from, ..] if *from != b' ' && !value.ends_with(b" ")) {
+                put(to, &[&buf[same..at]]);
+                if !leaves { put(to, &[name, b": ", spaces_off(value), b"\r\n"]); }
+                same = after;
+            }
+            at = after;
+        }
+        put(to, &[&buf[same..at], b"\r\n"]);
+        Some(())
     }
 
     fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> {
         let head = answer.strip_prefix(b"HTTP/1.1 200 OK\r\n")?;
         let (mut rest, mut seen, mut ctype, mut length) = (head, 0u32, None, None);
         while !rest.starts_with(b"\r\n") {
-            let end = rest.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
+            let end = stop(rest).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
             let line = &rest[..end];
             rest = &rest[end + 2..];
-            let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))?;
+            let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|&c| c > b' ' && c != 0x7f && c != b'/'))?;
             let Some(known) = PASSED_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else {
-                let own = name.len() > 2 && name[..2].eq_ignore_ascii_case(b"x-") && !name.eq_ignore_ascii_case(b"x-pad") && !(name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"));
-                if own { continue }
-                return None
+                let leaves = among(&["transfer-encoding", "location", "refresh"], name) || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-");
+                if leaves { return None }
+                continue
             };
             if seen & 1 << known != 0 { return None }
             seen |= 1 << known;
@@ -134,7 +223,7 @@ impl Direct {
         put(to, &[b"Content-Type: ", ctype, b"\r\nContent-Length: ", length, b"\r\n", &self.after]);
         for (name, value) in lines(head).filter_map(named_line) {
             let known = PASSED_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name));
-            if known.is_none_or(|k| (2..5).contains(&k)) { put(to, &[name, b": ", value, b"\r\n"]); }
+            if known.is_none_or(|k| (2..5).contains(&k)) && !among(&self.hide, name) { put(to, &[name, b": ", value, b"\r\n"]); }
         }
         put(to, &[b"\r\n"]);
         Some(answer.len() - body)
@@ -145,18 +234,18 @@ impl Direct {
         self.up.take_for(&self.up.peers[0].addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_)))
     }
 
-    pub fn pass<'f>(&'f self, level: &'f Level, buf: &'f [u8], stream: &'f mut Stream, stays: impl Fn() -> bool + 'f) -> Option<Pin<Box<dyn Future<Output = Went> + 'f>>> {
+    pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], &str, &SocketAddr), stream: &'f mut Stream, stays: impl Fn() -> bool + 'f) -> Option<Pin<Box<dyn Future<Output = Went> + 'f>>> {
         let tag = level as *const Level as usize;
         let conn = self.kept(tag)?;
-        Some(Box::pin(self.passed((conn, tag), level, buf, stream, stays)))
+        let mut text = crate::stream::buffer();
+        self.asking(buf, (host, peer), &mut text)?;
+        Some(Box::pin(self.passed((conn, tag), level, text, stream, stays)))
     }
 
-    async fn passed(&self, (mut conn, tag): (Conn, usize), level: &Level, buf: &[u8], stream: &mut Stream, stays: impl Fn() -> bool) -> Went {
+    async fn passed(&self, (mut conn, tag): (Conn, usize), level: &Level, mut text: Vec<u8>, stream: &mut Stream, stays: impl Fn() -> bool) -> Went {
         let (up, _busy, mut phase) = (&self.up, Busy::new(), Phase::default());
         let held = up.held(0);
         phase.writing();
-        let mut text = crate::stream::buffer();
-        self.asking(buf, &mut text);
         let (start, mut failed) = (crate::clock::tick_instant(), None);
         let went = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) {
             Poll::Ready(Ok(n)) => n,
@@ -243,41 +332,45 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
+pub fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, &'b str)> {
     if buf.len() > header_buffer { return None }
-    let (path, host) = asked(buf)?;
+    let (path, host) = asked(buf, || route::on_address(config, &listen, false)?.name_flags)?;
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
-    Some((level, level.short.as_deref()?))
+    Some((level, level.short.as_deref()?, host))
 }
 
-fn asked(buf: &[u8]) -> Option<(&str, &str)> {
+fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<(&str, &str)> {
     let rest = buf.strip_prefix(b"GET ")?;
     let (path, mut rest) = target(rest)?;
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
     let (mut host, mut seen, mut count) = (None, 0u32, 0);
     loop {
         if rest == b"\r\n" { return Some((path, host?)) }
-        let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
+        let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+        let mut colon = rest.iter().position(|&c| !plain(c))?;
+        if rest[colon] != b':' {
+            colon = rest.iter().position(|&c| c == b':' || c <= b' ' || c == 0x7f).filter(|&at| rest[at] == b':')?;
+            let flags = flags_for()?;
+            if flags.ignore_invalid && !rest[..colon].iter().all(|&c| plain(c) || c == b'_' && flags.underscores) { return None }
+        }
+        if colon == 0 { return None }
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
-        let end = after.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| after[at..].starts_with(b"\r\n"))?;
+        let end = stop(after).filter(|&at| after[at..].starts_with(b"\r\n"))?;
         let value = &after[..end];
         rest = &after[end + 2..];
         count += 1;
-        if count > MOST_HEADERS { return None }
-        if name.len() > 4 && name[..4].eq_ignore_ascii_case(b"sec-") {
-            if name[4..].len() >= 9 && name[4..13].eq_ignore_ascii_case(b"websocket") { return None }
-            continue
-        }
-        let known = NAMES.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name))?;
-        if seen & 1 << known != 0 { return None }
+        if count > MOST_HEADERS || name.len() >= 13 && name[..13].eq_ignore_ascii_case(b"sec-websocket") { return None }
+        if WATCHED_LENGTHS & length_bit(colon) == 0 { continue }
+        let Some(known) = WATCHED.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else { continue };
+        if known > 4 || seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         match known {
-            0 => host = Some(plain_host(value.trim_ascii())?),
-            1 if !value.trim_ascii().eq_ignore_ascii_case(b"keep-alive") => return None,
+            0 => host = Some(plain_host(spaces_off(value))?),
+            1 if !spaces_off(value).eq_ignore_ascii_case(b"keep-alive") => return None,
             _ => {}
         }
     }
@@ -379,6 +472,7 @@ mod tests {
         for (line, headers) in [
             ("GET / HTTP/1.1", ""), ("GET /a/b_c-d~?a=1&b=%20 HTTP/1.1", ""), ("GET /? HTTP/1.1", "Connection: Keep-Alive\r\n"), ("GET /a.b/c HTTP/1.1", "Sec-Fetch-Mode: cors\r\nSEC-FETCH-DEST: x\r\n"),
             ("GET / HTTP/1.1", "user-agent: x\r\nAccept:*/*\r\nCookie: a=b\r\n"),
+            ("GET / HTTP/1.1", "X-Any: 1\r\nCookie: a\r\nCookie: b\r\nAccept: \t\r\nX-B: \u{e9}\r\nAuthorization: x\r\nTE: trailers\r\n"),
         ] {
             assert!(taken(http, &format!("{line}\r\nHost: a:8080\r\n{headers}\r\n")), "{line} {headers}");
         }
@@ -389,11 +483,17 @@ mod tests {
             assert!(!taken(http, &format!("{line}\r\nHost: a\r\n\r\n")), "{line}");
         }
         for header in [
-            "Connection: close", "Connection: keep-alive, x", "Connection: upgrade", "Host: a", "Cookie: a\r\nCookie: b", "Range: bytes=0-0", "If-None-Match: *", "Content-Length: 0", "Transfer-Encoding: chunked",
-            "Expect: 100-continue", "Upgrade: websocket", "Sec-WebSocket-Key: x", "X-Any: 1", "X_Under: 1", "Accept : x", "Accept", ": x", " folded", "Accept: \t", "Accept: \u{e9}", "Accept: a\nPragma: b",
+            "Connection: close", "Connection: keep-alive, x", "Connection: upgrade", "Host: a", "User-Agent: a\r\nUser-Agent: b", "If-Range: x", "Keep-Alive: 1", "Range: bytes=0-0", "If-None-Match: *", "Content-Length: 0", "Transfer-Encoding: chunked",
+            "Expect: 100-continue", "Upgrade: websocket", "Sec-WebSocket-Key: x", "X_Under: 1", "X.Dot: 1", "Accept : x", "Accept", ": x", " folded", "Accept: a\nPragma: b", "Accept: a\0", "Accept: a\rb",
         ] {
             assert!(!taken(http, &format!("GET / HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n")), "{header}");
         }
+        for (line, takes) in [("underscores_in_headers on;", [true, false]), ("ignore_invalid_headers off;", [true, true])] {
+            let http = http.replace("server {", &format!("server {{ {line}"));
+            assert_eq!(["X_Under", "X.Dot"].map(|name| taken(&http, &format!("GET / HTTP/1.1\r\nHost: a\r\n{name}: 1\r\n\r\n"))), takes, "{line}");
+        }
+        let many = |n: usize| "X-A: 1\r\n".repeat(n);
+        assert_eq!([63, 64].map(|n| taken(http, &format!("GET / HTTP/1.1\r\nHost: a\r\n{}\r\n", many(n)))), [true, false]);
         for host in ["", "A", "a.", "a..b", ".a", "a_b", "a:", "a:0", "a:080", "a:65536", "[::1]", "a b"] {
             assert!(!taken(http, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")), "{host}");
         }
@@ -441,12 +541,13 @@ mod tests {
 
     #[test]
     fn a_location_that_only_passes_the_request_on_is_short() {
-        for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;"] {
+        for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;", "proxy_hide_header X-A;",
+            "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Upgrade '';", "proxy_set_header X-A '$remote_addr $scheme'; proxy_set_header X-B $proxy_add_x_forwarded_for;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
         for lines in [
-            "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Connection close;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
-            "proxy_hide_header X-A;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
+            "proxy_set_header X-A $http_a;", "proxy_set_header Host $http_host;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
+            "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
             "proxy_buffering off;", "add_header X-A 1;", "access_log /dev/null;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
         ] {
             assert!(!taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
@@ -463,10 +564,30 @@ mod tests {
 
     #[test]
     fn a_backend_gets_the_request_with_its_own_host_and_no_connection() {
-        let config = built(&PASSES.replace("LINES", ""));
-        let mut sent = Vec::new();
-        direct(&config).asking(b"GET /a?b HTTP/1.1\r\nHost: h\r\nConnection: keep-alive\r\naccept:*/*\r\nCookie:  a=b \r\nPragma:\r\n\r\n", &mut sent);
-        assert_eq!(String::from_utf8(sent).unwrap(), "GET /a?b HTTP/1.1\r\nHost: b\r\naccept: */*\r\nCookie: a=b\r\nPragma: \r\n\r\n");
+        for (lines, headers, want) in [
+            ("", "Host: h\r\nConnection: keep-alive\r\naccept:*/*\r\nCookie:  a=b \r\nPragma:\r\n", "Host: b\r\naccept: */*\r\nCookie: a=b\r\nPragma: \r\n"),
+            ("", "X-A: 1\r\nTe: x\r\nHost: h\r\nX-B: \t2\r\nx-a: 3\r\n", "Host: b\r\nX-A: 1\r\nX-B: \t2\r\nx-a: 3\r\n"),
+            ("proxy_set_header X-A 'a $scheme $host'; proxy_set_header host $host; proxy_set_header X-R $remote_addr;", "x-a: 1\r\nHost: h:81\r\nX-B: 2\r\nX-R: 3\r\n", "X-A: a http h\r\nhost: h\r\nX-R: 1.2.3.4\r\nX-B: 2\r\n"),
+            ("proxy_set_header Accept ''; proxy_set_header Host '';", "Host: h\r\naccept: x\r\nX-B: 2\r\n", "X-B: 2\r\n"),
+            ("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", "Host: h\r\n", "X-Forwarded-For: 1.2.3.4\r\nHost: b\r\n"),
+            ("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", "x-forwarded-for: a\r\nHost: h\r\nX_Forwarded_For: b\r\n", "X-Forwarded-For: a, b, 1.2.3.4\r\nHost: b\r\nX_Forwarded_For: b\r\n"),
+        ] {
+            let (config, mut sent) = (built(&PASSES.replace("LINES", lines)), Vec::new());
+            direct(&config).asking(format!("GET /a?b HTTP/1.1\r\n{headers}\r\n").as_bytes(), ("h", &"1.2.3.4:5".parse().unwrap()), &mut sent).unwrap();
+            assert_eq!(String::from_utf8(sent).unwrap(), format!("GET /a?b HTTP/1.1\r\n{want}\r\n"), "{lines}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_line_is_found_at_any_place() {
+        for at in 0..20 {
+            for end in [0, b'\r', b'\n'] {
+                let mut line = [b'\t', 0xff, 0x80, 0x8d, 14, b' ', 1].repeat(4);
+                assert_eq!(stop(&line), None);
+                line[at] = end;
+                assert_eq!(stop(&line), Some(at));
+            }
+        }
     }
 
     #[test]
@@ -480,10 +601,16 @@ mod tests {
         for (from, to) in [
             ("200 OK", "204 No Content"), ("200 OK", "200 Fine"), ("HTTP/1.1", "HTTP/1.0"), ("HTTP/1.1 200", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), ("Length: 2", "Length: 3"), ("Length: 2", "Length: 1"), ("Length: 2", "Length: 02"),
             ("Content-Length: 2", "Transfer-Encoding: chunked"), ("Content-Length: 2", "X-A: 2"), ("Content-Type: text/plain", "Content-Type:"), ("Connection: keep-alive", "Connection: close"), ("ETag", "Last-Modified: a\r\nLast-Modified"),
-            ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad"), ("X-One", "Set-Cookie"), ("X-One", "Location"), ("X-One", "Expires"), ("X-One", "X_One"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \u{e9}"), ("X-One: 1\r", "X-One: 1"), ("\r\n\r\nok", "\r\n"),
+            ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad: 1\r\nX-Pad"), ("X-One", "Refresh"), ("X-One", "Location"), ("X-One", "Expires: 1\r\nExpires"), ("X-One", "X One"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \0"), ("X-One: 1\r", "X-One: 1"), ("\r\n\r\nok", "\r\n"),
         ] {
             assert_eq!(direct(&config).answered(ANSWER.replacen(from, to, 1).as_bytes(), &mut Vec::new()), None, "{to}");
         }
+        let config = built(&PASSES.replace("LINES", "proxy_hide_header X-One; proxy_hide_header Etag;"));
+        let more = "Set-Cookie: a\r\nVary: b\r\nX-Pad: c\r\nset-cookie: \u{e9}\r\nExpires: 0\r\nCache-Control: d\r\ncache-control: e\r\nX_One: 3\r\n";
+        let mut to = Vec::new();
+        direct(&config).answered(ANSWER.replace("X-One: 1\r\n", more).as_bytes(), &mut to).unwrap();
+        let got = String::from_utf8(to).unwrap();
+        assert!(got.ends_with(&format!("Connection: keep-alive\r\n{}\r\n", more.replace("X-Pad: c\r\n", ""))), "{got}");
     }
 
     #[test]

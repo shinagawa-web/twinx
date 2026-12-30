@@ -1077,12 +1077,12 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
     requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, short::Went)> {
-    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
+async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, peer, requests, connected): (&[u8], &SocketAddr, u64, Instant)) -> Option<(&'a Level, short::Went)> {
+    let (level, short, host) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
     if !stays(level, requests, connected) { return None }
     let text = match short {
         Short::Text(text) => text,
-        Short::Proxy(direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
+        Short::Proxy(direct) => return Some((level, direct.pass(level, (buf, host, peer), stream, move || stays(level, requests, connected))?.await)),
     };
     let left = text.send(stream).await?;
     if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, short::Went::Sent(true))) }
@@ -1149,7 +1149,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let (ahead, answered) = if shortens && read_on && !in_pieces {
                 lend_timer(&mut timer);
-                let went = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await;
+                let went = short_answer(config, listen, at, &mut stream, (&buf, &peer.0, requests, connected)).await;
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
