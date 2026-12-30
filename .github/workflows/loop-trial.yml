@@ -16,7 +16,7 @@ jobs:
         run: |
           part=$(sed -n 's/^CPU part[[:space:]]*: //p' /proc/cpuinfo | sort -u)
           if [ "$part" != 0xd84 ]; then
-            echo "::error::CPU part $part, not 0xd84: run the job again to get another machine"
+            echo "::error::CPU part $part, not 0xd84: push again or run the job again to get another machine"
             exit 1
           fi
 
@@ -54,6 +54,7 @@ jobs:
           uptime
 
       - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('trials/loop/target/quiet.txt') != ''
         with:
           name: loop-trial
           path: trials/loop/target/quiet.txt
