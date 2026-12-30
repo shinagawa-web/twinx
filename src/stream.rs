@@ -25,7 +25,7 @@ pub enum Stream {
     Shared(Box<Shared>),
 }
 
-pub struct Fresh { socket: Cell<Option<std::net::TcpStream>>, waits: OnceCell<TcpStream>, emptied: (bool, u16) }
+pub struct Fresh { socket: Cell<Option<std::net::TcpStream>>, waits: OnceCell<Box<TcpStream>>, emptied: (bool, u16) }
 
 impl std::fmt::Debug for Fresh {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.debug_struct("Fresh").field("waits", &self.waits).finish_non_exhaustive() }
@@ -36,27 +36,27 @@ impl From<std::net::TcpStream> for Fresh {
 }
 
 impl From<TcpStream> for Fresh {
-    fn from(tcp: TcpStream) -> Self { Fresh { socket: None.into(), waits: tcp.into(), emptied: (false, 0) } }
+    fn from(tcp: TcpStream) -> Self { Fresh { socket: None.into(), waits: Box::new(tcp).into(), emptied: (false, 0) } }
 }
 
 impl Fresh {
     pub fn into_tcp(self) -> std::io::Result<TcpStream> {
         self.tcp()?;
-        self.waits.into_inner().ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+        self.waits.into_inner().map(|tcp| *tcp).ok_or_else(|| std::io::ErrorKind::NotConnected.into())
     }
 
     pub fn into_stream(self) -> Stream {
-        match self.waits.into_inner() { Some(tcp) => Stream::Tcp(tcp), None => Stream::Fresh(Fresh { socket: self.socket, waits: OnceCell::new(), emptied: self.emptied }) }
+        match self.waits.into_inner() { Some(tcp) => Stream::Tcp(*tcp), None => Stream::Fresh(Fresh { socket: self.socket, waits: OnceCell::new(), emptied: self.emptied }) }
     }
 
     fn tcp(&self) -> std::io::Result<&TcpStream> {
         if let Some(tcp) = self.waits.get() { return Ok(tcp) }
-        let tcp = TcpStream::from_std(self.socket.take().ok_or(std::io::ErrorKind::NotConnected)?)?;
+        let tcp = Box::new(TcpStream::from_std(self.socket.take().ok_or(std::io::ErrorKind::NotConnected)?)?);
         Ok(self.waits.get_or_init(|| tcp))
     }
 
     fn socket<T>(&self, f: impl FnOnce(socket2::SockRef) -> T) -> Option<T> {
-        if let Some(tcp) = self.waits.get() { return Some(f(tcp.into())) }
+        if let Some(tcp) = self.waits.get() { return Some(f((&**tcp).into())) }
         let socket = self.socket.take()?;
         let done = f((&socket).into());
         self.socket.set(Some(socket));
@@ -74,7 +74,7 @@ impl Fresh {
 
     fn waiting(&mut self) -> std::io::Result<Pin<&mut TcpStream>> {
         self.tcp()?;
-        self.waits.get_mut().map(Pin::new).ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+        self.waits.get_mut().map(|tcp| Pin::new(&mut **tcp)).ok_or_else(|| std::io::ErrorKind::NotConnected.into())
     }
 }
 
