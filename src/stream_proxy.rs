@@ -29,6 +29,7 @@ use crate::vars::Escape;
 const BUFFER: usize = 16384;
 const THRESHOLD: u64 = 256 * 1024;
 const PIPE_SIZE: usize = 256 * 1024;
+const PIECE: usize = 64 * 1024;
 const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -1712,7 +1713,7 @@ impl Conduit {
     }
 
     fn fill(&mut self, from: &TcpStream) -> std::io::Result<usize> {
-        let n = from.try_io(Interest::READABLE, || Ok(rustix::pipe::splice(from, None, &self.into, None, PIPE_SIZE, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
+        let n = from.try_io(Interest::READABLE, || Ok(rustix::pipe::splice(from, None, &self.into, None, PIECE, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
         self.held += n;
         Ok(n)
     }
