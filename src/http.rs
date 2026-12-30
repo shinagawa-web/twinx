@@ -2029,6 +2029,7 @@ impl Response {
 }
 
 pub(crate) const PIECE: u64 = 32768;
+const LARGE: u64 = 256 << 10;
 
 #[derive(Debug)]
 struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
@@ -2166,7 +2167,9 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
     if stream.takes_plain() && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && file.len > 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 {
         return send_plain(stream, file, head, pace, asked).await
     }
-    let direct = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0 && sends_files(stream);
+    let whole = asked.1.sendfile && through.is_none() && file.coder.is_none() && file.directio == 0;
+    if whole && file.len + resp.parts.iter().map(|p| p.2).sum::<u64>() >= LARGE { crate::tls::hand_over(stream, send_timeout(asked.1), &crate::ktls::KERNEL).await; }
+    let direct = whole && sends_files(stream);
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
     let (mut parts, none) = (resp.parts.iter(), &[][..]);
