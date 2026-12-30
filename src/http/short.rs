@@ -49,6 +49,7 @@ pub struct Ahead {
     pub(super) at: usize,
     pub(super) conn: Option<Result<Conn, NoAnswer>>,
     pub(super) kept: bool,
+    pub(super) waited: bool,
     pub(super) start: Instant,
     pub(super) held: Option<crate::upstream::Held>,
 }
@@ -429,16 +430,20 @@ impl Direct {
     pub(super) async fn pass(&self, level: &Level, (buf, asked, (local, peer)): (&[u8], &Asked<'_>, (SocketAddr, SocketAddr)), stream: &mut Stream, timer: &mut crate::stream::Timer, begin: impl FnOnce(), stays: impl Fn() -> bool) -> Option<(Went, Size)> {
         let up = &self.up;
         let tls = over_tls(stream)?;
-        let mut text = crate::stream::buffer();
-        self.asking((buf, asked, (local, peer, tls)), &mut text)?;
         let i = up.pick(&mut [false; MOST_PEERS][..up.peers.len()])?;
         let (held, addr, tag) = (up.held(i), &up.peers[i].addr, level as *const Level as usize);
-        let ahead = |conn: Option<Conn>, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, kept: conn.is_some(), conn: conn.map(Ok), start: crate::clock::tick_instant(), held: Some(held) })), Size { head: 0, body: 0 }));
-        let Some(mut conn) = up.take_for(addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_))) else {
-            recycle(text);
-            return if up.uncounted() { None } else { ahead(None, held) }
-        };
+        let ahead = |conn: Option<Conn>, held, waited| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: i, kept: conn.is_some(), waited, conn: conn.map(Ok), start: crate::clock::tick_instant(), held: Some(held) })), Size { head: 0, body: 0 }));
         begin();
+        let mut waited = false;
+        let taken = match up.take_for(addr, tag, false) {
+            None if up.crowded() => Box::pin(up.take_in_turn(addr, tag, false, &mut waited)).await,
+            taken => taken,
+        };
+        let Some(mut conn) = taken.filter(|c| matches!(c.stream, Stream::Tcp(_))) else {
+            return if up.uncounted() && !waited { None } else { ahead(None, held, waited) }
+        };
+        let mut text = crate::stream::buffer();
+        if self.asking((buf, asked, (local, peer, tls)), &mut text).is_none() { return ahead(Some(conn), held, waited) }
         let start = crate::clock::tick_instant();
         let mut failed = None;
         let went = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) { Poll::Ready(Ok(n)) => n, Poll::Ready(Err(e)) => { failed = Some(e); 0 } Poll::Pending => 0 })).await;
@@ -452,7 +457,7 @@ impl Direct {
         let Some((end, length)) = self.answered(&answer, &mut text).filter(|_| stays()) else {
             recycle(text);
             conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
-            return ahead(Some(conn), held)
+            return ahead(Some(conn), held, waited)
         };
         up.done(i, false);
         let size = Size { head: text.len(), body: length };
@@ -590,7 +595,7 @@ impl Records {
         let (held, kept) = (up.held(0), taken.is_some());
         begin();
         let start = crate::clock::tick_instant();
-        let ahead = |conn, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: 0, conn: Some(conn), kept, start, held: Some(held) })), Size { head: 0, body: 0 }, 200));
+        let ahead = |conn, held| Some((Went::Ahead(Box::new(Ahead { up: up.clone(), tag, at: 0, conn: Some(conn), kept, waited: false, start, held: Some(held) })), Size { head: 0, body: 0 }, 200));
         let mut conn = match taken {
             Some(conn) => conn,
             None => match Box::pin(connect_within(addr, None, level, level.fastcgi_connect_timeout)).await {
