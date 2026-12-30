@@ -143,7 +143,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -151,7 +151,83 @@ struct Held(Arc<Mutex<Hold>>);
 #[derive(Debug)]
 pub struct Reads(Held);
 
-pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
+pub enum Came { Head(crate::h2::Answered), Bytes(usize), Plain(Plain) }
+
+#[derive(Debug, Default)]
+struct Course { sent: usize, passed: usize, end: Option<Result<(), (std::io::Result<usize>, usize)>>, over: bool, waker: Option<Waker> }
+
+#[derive(Debug)]
+pub struct Plain { file: crate::ofc::Handle, start: u64, len: u64, at: u64, course: Arc<Mutex<Course>> }
+
+impl PartialEq for Plain {
+    fn eq(&self, other: &Plain) -> bool { Arc::ptr_eq(&self.course, &other.course) }
+}
+
+pub struct Following(Arc<Mutex<Course>>);
+
+impl Plain {
+    pub fn new(file: crate::ofc::Handle, start: u64, len: u64) -> (Plain, Following) {
+        let course = Arc::new(Mutex::new(Course::default()));
+        (Plain { file, start, len, at: 0, course: course.clone() }, Following(course))
+    }
+
+    pub fn left(&self) -> u64 { self.len - self.at }
+
+    pub fn gone(&self) -> bool { Arc::strong_count(&self.course) == 1 }
+
+    pub fn read(&mut self, buf: &mut Vec<u8>, most: usize) -> usize {
+        let (want, before, piece) = (self.left().min(most as u64) as usize, buf.len(), crate::http::PIECE as usize);
+        buf.reserve(want);
+        let got = crate::http::read_behind(&self.file, buf, want, self.start + self.at);
+        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
+        buf.truncate(before + whole);
+        self.at += whole as u64;
+        if whole == 0 {
+            let asked = self.left().min(piece as u64) as usize;
+            self.course.lock().unwrap().end = Some(Err((got, asked)));
+        }
+        whole
+    }
+
+    pub fn sent(&self, n: usize, buffer: usize) {
+        let mut course = self.course.lock().unwrap();
+        course.sent += n;
+        course.passed = crate::h2::passed_on(course.sent, buffer).min(self.len as usize);
+        if self.at < self.len || course.passed < self.len as usize || course.end.is_some() { return }
+        course.end = Some(Ok(()));
+        let waker = course.waker.take();
+        drop(course);
+        if let Some(waker) = waker { waker.wake(); }
+    }
+
+    pub fn finish(self) {
+        let mut course = self.course.lock().unwrap();
+        course.passed = self.len as usize;
+        course.end.get_or_insert(Ok(()));
+    }
+}
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        let waker = { let mut course = self.course.lock().unwrap(); course.over = true; course.waker.take() };
+        if let Some(waker) = waker { waker.wake(); }
+    }
+}
+
+impl Following {
+    pub fn sent(&self) -> usize { self.0.lock().unwrap().sent }
+
+    pub fn passed(&self) -> usize { self.0.lock().unwrap().passed }
+
+    pub fn end(&mut self) -> impl Future<Output = Option<Result<(), (std::io::Result<usize>, usize)>>> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut course = self.0.lock().unwrap();
+            if course.over || matches!(course.end, Some(Ok(()))) { return Poll::Ready(course.end.take()) }
+            listen(&mut course.waker, cx);
+            Poll::Pending
+        })
+    }
+}
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
@@ -171,6 +247,7 @@ impl Reads {
     fn poll_next(&mut self, cx: &mut Context, buf: &mut Vec<u8>, room: usize) -> Poll<Came> {
         let mut hold = self.0.0.lock().unwrap();
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
+        if hold.bytes.is_empty() && let Some(plain) = hold.plain.take() { return Poll::Ready(Came::Plain(plain)) }
         let n = hold.bytes.len().min(room);
         if n == 0 {
             if hold.ended && room > 0 {
@@ -190,7 +267,8 @@ impl Reads {
 
 impl Drop for Reads {
     fn drop(&mut self) {
-        let (writer, waiting) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting)) };
+        let (writer, waiting, plain) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting), hold.plain.take()) };
+        drop(plain);
         writer.into_iter().chain(waiting).for_each(Waker::wake);
     }
 }
@@ -350,6 +428,20 @@ impl Stream {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
     }
 
+    pub fn takes_plain(&self) -> bool {
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+    }
+
+    pub fn give(&self, plain: Plain) {
+        let Stream::Pipe(Pipe::Answer(a)) = self else { return };
+        let mut hold = a.to.0.lock().unwrap();
+        if hold.gone || hold.ended { return }
+        hold.plain = Some(plain);
+        let reader = hold.reader.take();
+        drop(hold);
+        if let Some(reader) = reader { reader.wake(); }
+    }
+
     pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {
         if let Stream::Pipe(Pipe::Answer(a)) = self { a.sending = to; }
     }
@@ -496,7 +588,7 @@ pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize
 pub fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
-        if lent { *buf = buffer(); }
+        if lent { *buf = buffer_of(max.min(4096)); }
         buf.reserve(max.min(4096));
         let spare = buf.spare_capacity_mut();
         let room = spare.len().min(max);
@@ -535,6 +627,7 @@ thread_local! {
 
 const BODY: usize = 68 << 10;
 const SPARE_BODIES: usize = 8;
+const SPARE_BUFFERS: usize = 16;
 
 pub fn body_buffer() -> Vec<u8> {
     BODIES.with_borrow_mut(Vec::pop).unwrap_or_else(buffer)
@@ -554,9 +647,18 @@ pub fn buffer() -> Vec<u8> {
     SPARE.with_borrow_mut(Vec::pop).unwrap_or_default()
 }
 
+fn buffer_of(room: usize) -> Vec<u8> {
+    let large = SPARE.with_borrow_mut(|spare| {
+        let at = spare.iter().rposition(|b| b.capacity() >= room);
+        if at.is_none() && spare.len() == SPARE_BUFFERS { spare.pop(); }
+        at.map(|i| spare.swap_remove(i))
+    });
+    large.unwrap_or_else(|| Vec::with_capacity(room))
+}
+
 pub fn recycle(mut buf: Vec<u8>) {
     buf.clear();
-    SPARE.with_borrow_mut(|spare| if (1..=16384).contains(&buf.capacity()) && spare.len() < 16 { spare.push(buf) });
+    SPARE.with_borrow_mut(|spare| if (1..=16384).contains(&buf.capacity()) && spare.len() < SPARE_BUFFERS { spare.push(buf) });
 }
 
 pub async fn write_all<S: AsyncWrite + Unpin>(s: &mut S, data: &[u8], time: Option<Duration>) -> bool {
@@ -690,6 +792,20 @@ mod tests {
 
     async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> usize {
         super::read_until(s, buf, max, timer, deadline).await.unwrap_or(0)
+    }
+
+    #[test]
+    fn a_read_takes_a_spare_buffer_that_is_large_enough() {
+        let spare = || SPARE.with_borrow(|s| s.iter().map(Vec::capacity).collect::<Vec<_>>());
+        SPARE.with_borrow_mut(Vec::clear);
+        for size in [100, 5000, 200] { recycle(Vec::with_capacity(size)); }
+        assert_eq!((buffer_of(4096).capacity(), spare()), (5000, vec![100, 200]));
+        assert_eq!((buffer_of(4096).capacity(), spare()), (4096, vec![100, 200]));
+        for _ in 0..SPARE_BUFFERS { recycle(Vec::with_capacity(100)); }
+        let read = buffer_of(4096);
+        recycle(read);
+        assert_eq!((buffer_of(4096).capacity(), spare().len()), (4096, SPARE_BUFFERS - 1));
+        SPARE.with_borrow_mut(Vec::clear);
     }
 
     #[test]

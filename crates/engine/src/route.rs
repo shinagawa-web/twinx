@@ -4,6 +4,7 @@ use crate::backtrack::{Spans, Steps};
 use crate::by_name::{ByName, OnAddress, names_of};
 use crate::conf::kind::Kind;
 use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
+use crate::first_look::FirstLook;
 use crate::loc_tree::{self, Kind as Tree, Loc, Node};
 use crate::location::Match;
 use crate::pattern::Failed;
@@ -87,9 +88,11 @@ impl Search<'_> {
             if step != Ended::Other { return step; }
         }
         if noregex { return Ended::Other; }
-        for &i in inside.iter() {
+        let subject = if inside.regexes.is_empty() { Default::default() } else { raw(uri) };
+        for at in inside.first_look.left(&subject) {
+            let i = inside.regexes[at];
             let Match::Regex(re) = &locs[i].kind else { continue };
-            let spans = match re.search(&raw(uri), self.steps) {
+            let spans = match re.search(&subject, self.steps) {
                 Ok(None) => continue,
                 Ok(Some(spans)) => spans,
                 Err(failed) => { self.failed = Some(failed); return if crate::nginx_version::since("1.31") { Ended::Error } else { Ended::Other } }
@@ -98,7 +101,7 @@ impl Search<'_> {
             let step = self.level(locs, &locs[i].children, uri);
             return if step == Ended::Error { step } else if self.failed.is_some() { Ended::Other } else { Ended::Exact };
         }
-        for &i in inside.iter() {
+        for &i in &inside.predicates {
             let Match::Predicate(t) = &locs[i].kind else { continue };
             match (self.test)(i, t, self.regex.as_ref()) {
                 Some(false) => continue,
@@ -118,6 +121,9 @@ enum Static { Exact(usize), Redirect(usize), Inclusive(usize), None }
 #[derive(Debug, Default)]
 pub struct Children {
     inside: Vec<usize>,
+    regexes: Vec<usize>,
+    first_look: FirstLook,
+    predicates: Vec<usize>,
     tree: Option<Box<Node>>,
 }
 
@@ -128,7 +134,10 @@ impl Children {
             Loc::new(kind, &locs[i].path)
         }).collect();
         let tree = loc_tree::build(&names).unwrap_or(None);
-        Children { inside, tree }
+        let regexes: Vec<usize> = inside.iter().copied().filter(|&i| matches!(locs[i].kind, Match::Regex(_))).collect();
+        let first_look = FirstLook::new(regexes.iter().map(|&i| match &locs[i].kind { Match::Regex(re) => re.plain_pattern(), _ => None }));
+        let predicates = inside.iter().copied().filter(|&i| matches!(locs[i].kind, Match::Predicate(_))).collect();
+        Children { inside, regexes, first_look, predicates, tree }
     }
 }
 
@@ -306,5 +315,54 @@ mod tests {
                 assert_eq!(found(1, "/b"), if cut { wrap.as_str() } else { "/" }, "{minor}");
             });
         }
+    }
+
+    #[test]
+    fn generated_locations_and_names_are_chosen_as_when_each_is_tried_in_order() {
+        use crate::first_look::tests::Random;
+        use crate::pattern::{Regex, bytes_regex};
+        use crate::vars::text;
+        let (mut random, mut seen) = (Random::new(), [0; 3]);
+        let places: String = (0..150).map(|i| format!("location ~ x{i} {{ }}\n")).collect();
+        let mut config = read(&format!("server {{\nlisten 127.0.0.1:80;\n{places}}}"));
+        for round in 0..60 {
+            let (count, s) = ([1, 20, 64, 65, 150][round % 5], &mut config.servers[0]);
+            let mut names = Vec::new();
+            while names.len() < count {
+                let (pattern, caseless) = (random.pattern(), random.below(2) == 0);
+                let (Ok(re), Ok(name)) = (bytes_regex(&pattern, caseless), Regex::new(&pattern, caseless)) else { continue };
+                s.locations[names.len()].kind = Match::Regex(re);
+                names.push(ServerName::Regex(name));
+            }
+            s.children = Children::new(&s.locations, (0..count).collect());
+            let by_name = ByName::new([(0, &names[..])].into_iter());
+            for _ in 0..60 {
+                let subject = text(&random.subject());
+                let (steps, looked) = (Random::steps(), Random::steps());
+                let tried = s.locations[..count].iter().enumerate().find_map(|(i, l)| {
+                    let Match::Regex(re) = &l.kind else { return None };
+                    re.captures(&raw(&subject), &steps).map(|c| c.map(|c| (i, c.named(re)))).transpose()
+                });
+                let (_, found, hit, failed) = search(s, &subject, &looked);
+                let chosen = hit.map(|(i, spans)| {
+                    let Match::Regex(re) = &s.locations[i].kind else { panic!() };
+                    assert_eq!(found, Some(i));
+                    (i, re.found(&raw(&subject), spans).unwrap().named(re))
+                });
+                assert_eq!((failed.map_or(Ok(chosen), Err), looked.left()), (tried.transpose(), steps.left()), "{subject:?}");
+
+                let (steps, looked) = (Random::steps(), Random::steps());
+                let tried = names.iter().filter(|_| !subject.is_empty()).enumerate().find_map(|(i, n)| {
+                    let ServerName::Regex(re) = n else { return None };
+                    re.captures(&subject, &steps).map(|c| c.map(|c| (i, (0..c.count()).map(|g| c.get(g).to_string()).collect::<Vec<_>>()))).transpose()
+                });
+                seen[match &tried { None => 0, Some(Ok(_)) => 1, Some(Err(_)) => 2 }] += 1;
+                let chosen = by_name.search(|_| &names, Some(&subject), &looked).map(|found| found.map(|(_, name, captures)| {
+                    (names.iter().position(|n| std::ptr::eq(n, name)).unwrap(), captures.into_iter().filter(|c| c.0.parse::<usize>().is_ok()).map(|c| c.1).collect())
+                }));
+                assert_eq!((chosen, looked.left()), (tried.transpose(), steps.left()), "{subject:?}");
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 10), "{seen:?}");
     }
 }

@@ -159,6 +159,11 @@ pub fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, notes: &m
     out
 }
 
+pub fn param(name: &str, value: Template, if_not_empty: bool) -> (String, Template, bool) {
+    let only_hides = name.strip_prefix("HTTP_").is_some_and(|n| !n.is_empty()) && value.fixed() == Some("");
+    (name.to_string(), value, if_not_empty || only_hides)
+}
+
 impl Builder<'_> {
     pub fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, own_proxy, .. } = p;
@@ -188,7 +193,7 @@ impl Builder<'_> {
             }
             "scgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                scgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                scgi_params.get_or_insert_default().push(param(&d.args[0], self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "scgi_pass_request_headers" => level.scgi_pass_request_headers = flag(d).map_err(at)?,
             "scgi_pass_request_body" => level.scgi_pass_request_body = flag(d).map_err(at)?,
@@ -196,7 +201,7 @@ impl Builder<'_> {
             "scgi_request_buffering" => level.scgi_request_buffering = flag(d).map_err(at)?,
             "uwsgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                uwsgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                uwsgi_params.get_or_insert_default().push(param(&d.args[0], self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
             "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
@@ -248,7 +253,7 @@ impl Builder<'_> {
             "fastcgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                 if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
-                fastcgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                fastcgi_params.get_or_insert_default().push(param(&d.args[0], self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());

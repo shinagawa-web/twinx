@@ -81,6 +81,7 @@ pub mod kind {
         type CacheZone = Option<super::CacheZone>;
         type Proxy = Option<Arc<super::Proxy>>;
         type Passed = Option<Arc<super::Passed>>;
+        type Short = Option<Arc<crate::http::Short>>;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
         type ClientTls = Option<super::ssl_build::ClientSlot>;
         type ServerTls = Option<crate::tls::ServerTls>;
