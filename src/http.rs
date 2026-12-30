@@ -655,9 +655,15 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
 struct Listening {
     epoll: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     sockets: Vec<(mio::net::TcpListener, u64, bool)>,
+    events: [libc::epoll_event; 16],
+    ready: std::ops::Range<usize>,
+    taken: usize,
+    accepted: bool,
 }
 
 impl Listening {
+    const IN_A_ROW: usize = 8;
+
     fn new(listeners: Vec<Listener>) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -666,27 +672,42 @@ impl Listening {
         let sockets = listeners.into_iter().map(|(l, a, _)| l.set_nonblocking(true).map(|()| (mio::net::TcpListener::from_std(l), 0, crate::unix::is(&a)))).collect::<std::io::Result<Vec<_>>>()?;
         for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
-        Ok(Self { epoll, sockets })
+        Ok(Self { epoll, sockets, events: [libc::epoll_event { events: 0, u64: 0 }; 16], ready: 0..0, taken: 0, accepted: false })
     }
 
     async fn next(&mut self) -> (usize, std::io::Result<(std::net::TcpStream, SocketAddr)>) {
         use std::os::fd::AsRawFd;
         loop {
-            let Ok(mut ready) = self.epoll.readable().await else { return std::future::pending().await };
-            let mut event = libc::epoll_event { events: 0, u64: 0 };
-            if unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, 0) } < 1 { ready.clear_ready(); continue }
-            let i = event.u64 as usize;
+            if self.taken == Self::IN_A_ROW { self.pass() }
+            if self.ready.is_empty() {
+                if std::mem::take(&mut self.accepted) { tokio::task::yield_now().await }
+                let Ok(mut ready) = self.epoll.readable().await else { return std::future::pending().await };
+                let (events, max) = (self.events.as_mut_ptr(), self.events.len() as i32);
+                let n = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), events, max, 0) };
+                if n < 1 { ready.clear_ready(); continue }
+                self.ready = 0..n as usize;
+            }
+            let i = self.events[self.ready.start].u64 as usize;
             let (listener, accepts, unix) = &mut self.sockets[i];
             match if *unix { crate::unix::accept(listener).and_then(|(s, peer)| s.set_nonblocking(true).map(|()| (s, peer))) } else { listener.accept().map(|(s, peer)| (s.into(), peer)) } {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return (i, Err(e)),
+                Err(e) => {
+                    self.pass();
+                    if e.kind() != std::io::ErrorKind::WouldBlock { return (i, Err(e)) }
+                }
                 Ok(got) => {
                     *accepts += 1;
                     if *accepts % 16 == 1 && watch(self.epoll.get_ref(), listener, i, libc::EPOLL_CTL_DEL).is_ok() { let _ = watch(self.epoll.get_ref(), listener, i, libc::EPOLL_CTL_ADD); }
+                    self.taken += 1;
+                    self.accepted = true;
                     return (i, Ok(got))
                 }
             }
         }
+    }
+
+    fn pass(&mut self) {
+        self.ready.start += 1;
+        self.taken = 0;
     }
 }
 
@@ -9220,6 +9241,32 @@ pub(crate) mod tests {
                 assert_eq!((i, peer), (0, client.local_addr().unwrap()));
                 assert!(socket2::SockRef::from(&accepted).nonblocking().unwrap());
             }
+        });
+    }
+
+    #[test]
+    fn accepts_in_turn_from_each_ready_socket() {
+        let (a, b) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+        let addrs = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+        block_on(async {
+            let mut listening = Listening::new(vec![(a, addrs[0], Module::Http), (b, addrs[1], Module::Http)]).unwrap();
+            let _clients = [0; 20].map(|i: usize| TcpStream::connect(addrs[i]).unwrap());
+            let _client = TcpStream::connect(addrs[1]).unwrap();
+            let turns = Rc::new(Cell::new(0));
+            let counted = turns.clone();
+            let other = crate::clock::spawn_local(async move { loop { counted.set(counted.get() + 1); tokio::task::yield_now().await } });
+            let (mut from, mut seen) = (Vec::new(), Vec::new());
+            for _ in 0..21 {
+                let (i, got) = listening.next().await;
+                got.unwrap();
+                from.push(i);
+                seen.push(turns.get());
+            }
+            other.abort();
+            let second = from.iter().position(|i| *i == 1).unwrap();
+            assert!(second <= 8, "{from:?}");
+            assert_eq!(from.iter().filter(|i| **i == 0).count(), 20);
+            assert!(seen[8] == seen[0] && seen[9] > seen[8] && seen[17] > seen[16], "{seen:?}");
         });
     }
 
