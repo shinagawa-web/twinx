@@ -40,8 +40,8 @@ pub struct Text {
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
     text_at: usize,
-    over_h2: bool,
-    over_h3: bool,
+    length: usize,
+    plain: bool,
     block: Mutex<(i64, (Vec<u8>, Vec<u8>))>,
     streamed: Mutex<(i64, crate::h3::Ready)>,
 }
@@ -54,7 +54,7 @@ pub struct Files {
     before: Vec<u8>,
     kept: Vec<u8>,
     after: Vec<u8>,
-    over_h2: bool,
+    plain: bool,
 }
 
 const CLOSE: &str = "Connection: close\r\n";
@@ -77,6 +77,13 @@ impl Asked<'_> {
             peer: peer.0, number: peer.1, requests, started, length, status: size.status, bytes: size.head + size.body, body: size.body,
         };
         level.access_log.iter().for_each(|log| log.write_brief(&brief, &tell));
+    }
+
+    fn log_framed(&self, config: &Config, (server, level): (&Server, &Level), addrs: &crate::h2::Addrs, fields: &crate::h2::Block, (started, (requests, length), size): (crate::clock::Stamp, (u64, usize), &Size)) {
+        self.log((server, level), (size, None), (addrs.1, addrs.2, requests, started, length), |severity, msg| {
+            let Some(text) = crate::h2::request_text(fields) else { return };
+            told(config, (&addrs.0, &addrs.1, &addrs.2), (&text, self.version), |r| log_lost(level, r, severity, msg));
+        });
     }
 }
 
@@ -101,17 +108,20 @@ impl Short {
     }
 
     fn over_h2(&self) -> bool {
-        match self { Short::Text(text) => text.over_h2, Short::Files(files) => files.over_h2, Short::Proxy(_) => false }
+        match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(_) => false }
     }
 
-    fn part(&self, level: &Level, asked: &Asked) -> Option<((Vec<u8>, Vec<u8>), Size)> {
+    fn over_h3(&self) -> bool {
+        matches!(self, Short::Text(_) | Short::Files(_))
+    }
+
+    fn part<T>(&self, level: &Level, asked: &Asked, most: u64, (text_of, file_of): (impl FnOnce(&Text) -> T, impl FnOnce(&[u8], &[u8]) -> Option<T>)) -> Option<(T, Size)> {
         match self {
             Short::Text(text) => {
-                let (block, data) = text.block_and_text();
-                let size = Size { status: text.code, head: text.text_at - kept_alive(level).len() + CLOSE.len(), body: data.len() };
-                Some(((block, data), size))
+                let size = Size { status: text.code, head: text.text_at - kept_alive(level).len() + CLOSE.len(), body: text.length };
+                Some((text_of(text), size))
             }
-            Short::Files(files) => files.part(level, asked),
+            Short::Files(files) => files.part(level, asked, most, file_of),
             Short::Proxy(_) => None,
         }
     }
@@ -321,7 +331,7 @@ impl Text {
         let mut answer = crate::vars::bytes(&head);
         let text_at = answer.len();
         answer.extend(crate::vars::bytes(text));
-        Some(Text { code, date_at, answer: Mutex::new((i64::MIN, answer)), text_at, over_h2: simple(level), over_h3: level.access_log.is_empty(), block: Mutex::new((i64::MIN, Default::default())), streamed: Mutex::new((i64::MIN, Default::default())) })
+        Some(Text { code, date_at, answer: Mutex::new((i64::MIN, answer)), text_at, length: crate::vars::bytes(text).len(), plain: simple(level), block: Mutex::new((i64::MIN, Default::default())), streamed: Mutex::new((i64::MIN, Default::default())) })
     }
 
     fn dated(&self) -> MutexGuard<'_, (i64, Vec<u8>)> {
@@ -385,7 +395,7 @@ impl Files {
         let after = format!("Accept-Ranges: bytes\r\n{}", added(level, 200)?);
         Some(Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
-            before: started(level, 200).into(), kept: kept_alive(level).into(), after: crate::vars::bytes(&after), over_h2: simple(level),
+            before: started(level, 200).into(), kept: kept_alive(level).into(), after: crate::vars::bytes(&after), plain: simple(level),
         })
     }
 
@@ -414,12 +424,12 @@ impl Files {
         })
     }
 
-    fn part(&self, level: &Level, asked: &Asked) -> Option<((Vec<u8>, Vec<u8>), Size)> {
+    fn part<T>(&self, level: &Level, asked: &Asked, most: u64, of: impl FnOnce(&[u8], &[u8]) -> Option<T>) -> Option<(T, Size)> {
         ROOM.with_borrow_mut(|room| {
-            let head = self.read(level, asked, self.most.min(crate::h2::PIPE as u64), room)?;
+            let head = self.read(level, asked, self.most.min(most), room)?;
             let (head, data) = room.split_at(head);
             let size = Size { status: 200, head: head.len() - self.kept.len() + CLOSE.len(), body: data.len() };
-            Some(((crate::h2::fixed_block(&head[..head.len() - 4])?, data.to_vec()), size))
+            Some((of(&head[..head.len() - 4], data)?, size))
         })
     }
 
@@ -457,6 +467,7 @@ pub fn told(config: &Config, (listen, local, peer): (&SocketAddr, &SocketAddr, &
     let Ok((_, _, mut r)) = route(config, listen, *local, &crate::vars::text(buf)) else { return };
     r.line.truncate(r.line.len() - version.len());
     r.line.push_str(version);
+    if version == "HTTP/3.0" { r.server_name = server(config, *listen, true, r.host.as_deref(), &Steps::default()).0.name.clone(); }
     r.peer.set(peer.0);
     r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
     tell(&r);
@@ -484,19 +495,33 @@ pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
 }
 
 pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
-    any(config, (listen, true), |short| matches!(short, Short::Text(text) if text.over_h3))
+    any(config, (listen, true), Short::over_h3)
 }
 
-pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, (requests, length): (u64, usize)) -> Option<(usize, (Vec<u8>, Vec<u8>))> {
+pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<(usize, (Vec<u8>, Vec<u8>))> {
     let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
     let asked = Asked { tls: addrs.3.is_some(), ..asked };
-    let (answer, size) = short.part(level, &asked)?;
-    asked.log((server, level), (&size, None), (addrs.1, addrs.2, requests, started, length), |severity, msg| {
-        let Some(text) = crate::h2::request_text(fields) else { return };
-        told(config, (&addrs.0, &addrs.1, &addrs.2), (&text, asked.version), |r| log_lost(level, r, severity, msg));
-    });
+    let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
+    let (answer, size) = short.part(level, &asked, crate::h2::PIPE as u64, (Text::block_and_text, file))?;
+    asked.log_framed(config, (server, level), addrs, fields, (started, counted, &size));
     Some((level.http2_chunk_size, answer))
+}
+
+pub(crate) struct Streamed<'a, 'b> { pub ready: crate::h3::Ready, started: crate::clock::Stamp, server: &'a Server, level: &'a Level, asked: Asked<'b>, size: Size }
+
+impl Streamed<'_, '_> {
+    pub(crate) fn log(&self, config: &Config, addrs: &crate::h2::Addrs, fields: &crate::h2::Block, counted: (u64, usize)) {
+        self.asked.log_framed(config, (self.server, self.level), addrs, fields, (self.started, counted, &self.size));
+    }
+}
+
+pub(crate) fn answer_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, fields: &'b crate::h2::Block, most: u64) -> Option<Streamed<'a, 'b>> {
+    let started = crate::clock::Stamp::now();
+    let (server, level, short, asked) = found_h3(config, listen, header_buffer, (fields.fields(), fields.bytes.len()))?;
+    let file = |head: &[u8], data: &[u8]| Some(crate::h3::Ready::of(head, data));
+    let (ready, size) = short.part(level, &asked, most.min(crate::h2::PIPE as u64), (Text::streamed, file))?;
+    Some(Streamed { ready, started, server, level, asked, size })
 }
 
 fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usize, usize), asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
@@ -504,8 +529,9 @@ fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usi
     (http2(config, listen, server) && short.over_h2()).then_some((server, level, short, asked))
 }
 
-pub fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Arc<Text>> {
-    match found_fields(config, (listen, true), (header_buffer, 0), asked)? { (_, _, Short::Text(text), _) if text.over_h3 => Some(text), _ => None }
+fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
+    let (server, level, short, asked) = found_fields(config, (listen, true), (header_buffer, 0), asked)?;
+    short.over_h3().then_some((server, level, short, asked))
 }
 
 fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
@@ -530,7 +556,7 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
     let (path, dot, rest) = target(whole)?;
     if !rest.is_empty() { return None }
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path, dot, host: plain_host(host)?, host_line: host, target: whole, version: "HTTP/2.0", referer, agent, tls: false };
+    let asked = Asked { head: method == b"HEAD", path, dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1 };
     let (server, level, short) = placed(config, socket, &asked)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
@@ -763,12 +789,13 @@ mod tests {
     }
 
     #[test]
-    fn a_text_is_looked_for_over_h3_only_on_an_address_that_has_one() {
+    fn a_text_or_a_file_is_looked_for_over_h3_only_on_an_address_that_has_one() {
         for (http, any, taken) in [
             ("server { listen 80 quic; location / { return 200 ok; } }", true, true), ("server { listen 80 quic; location / { add_header Server x; return 200 ok; } }", true, true),
-            ("server { listen 80 quic; location / { } location /t { return 200 ok; } }", true, false), ("server { listen 80 quic; location / { } }", false, false),
-            ("server { listen 80 quic; location / { access_log /dev/null; return 200 ok; } }", false, false), ("server { listen 80 quic; location / { access_log /dev/null; return 200 ok; } location /t { return 200 ok; } }", true, false),
-            ("server { listen 80; location / { return 200 ok; } }", false, false), ("server { listen 80 quic; location / { } } server { listen 81 quic; listen 80; location / { return 200 ok; } }", false, false),
+            ("server { listen 80 quic; location / { } location /t { return 200 ok; } }", true, true), ("server { listen 80 quic; location / { } }", true, true), ("server { listen 80 quic; location / { add_header X-A $uri; } }", false, false),
+            ("log_format p '$http3 $ssl_protocol'; server { listen 80 quic; location / { access_log /dev/null p; } }", false, false),
+            ("server { listen 80 quic; location / { access_log /dev/null; return 200 ok; } }", true, true), ("server { listen 80 quic; location / { access_log /dev/null; } }", true, true),
+            ("server { listen 80; location / { return 200 ok; } }", false, false), ("server { listen 80 quic; location / { add_header X-A $uri; } } server { listen 81 quic; listen 80; location / { return 200 ok; } }", false, false),
         ] {
             let config = built(&format!("ssl_reject_handshake on; {http}"));
             assert_eq!(over_h3(&config, address()), any, "{http}");
