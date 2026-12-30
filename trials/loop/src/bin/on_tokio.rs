@@ -1,20 +1,6 @@
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
-use loop_trial::{counted, idle_deadline, refresh, report, serve, setup};
+use loop_trial::{Ticking, counted, idle_deadline, lateness, report, serve, setup};
 use tokio::net::TcpListener;
 use tokio::task::{LocalSet, spawn_local};
-
-struct Ticking<F>(Pin<Box<F>>);
-
-impl<F: Future> Future for Ticking<F> {
-    type Output = F::Output;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<F::Output> {
-        refresh();
-        self.0.as_mut().poll(cx)
-    }
-}
 
 fn main() -> std::io::Result<()> {
     let setup = setup();
@@ -25,6 +11,7 @@ fn main() -> std::io::Result<()> {
         spawn_local(async move {
             while let Ok((stream, _)) = reports.accept().await { report(stream).await; }
         });
+        if setup.timer { spawn_local(lateness()); }
         let listener = TcpListener::bind(("127.0.0.1", setup.port)).await?;
         loop {
             let (stream, _) = listener.accept().await?;
