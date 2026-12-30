@@ -223,7 +223,7 @@ impl Params<'_> {
 }
 
 #[derive(Debug)]
-enum Bit { Text(Vec<u8>), Path, Index(Vec<u8>), Line, Target, Args, IsArgs, Host, ServerName, RemoteAddr, RemotePort, ServerAddr, ServerPort, Header(String) }
+enum Bit { Text(Vec<u8>), Path, Index(Vec<u8>), Line, Target, Args, IsArgs, Host, ServerName, RemoteAddr, RemotePort, ServerAddr, ServerPort, Scheme, Https, Header(String) }
 
 #[derive(Debug)]
 enum Piece { Fixed(Vec<u8>), Pair(String, bool, Vec<Bit>) }
@@ -241,6 +241,7 @@ pub struct Line<'a> {
     pub local: SocketAddr,
     pub peer: SocketAddr,
     pub texts: &'a crate::vars::Texts,
+    pub tls: bool,
 }
 
 fn same_name(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && upper(a).eq(upper(b)) }
@@ -273,6 +274,8 @@ impl Line<'_> {
             Bit::IsArgs => if self.args().is_empty() { b"" } else { b"?" },
             Bit::Host => self.host.as_bytes(),
             Bit::ServerName => return push_text(self.server_name, out),
+            Bit::Scheme => if self.tls { b"https" } else { b"http" },
+            Bit::Https => if self.tls { b"on" } else { b"" },
             Bit::Header(name) => return self.header(name, out),
             Bit::RemotePort => { let _ = write!(out, "{}", self.peer.port()); return }
             Bit::ServerPort => { let _ = write!(out, "{}", self.local.port()); return }
@@ -300,8 +303,9 @@ fn bits(value: &Template, files: &Files, out: &mut Vec<Bit>) -> Option<()> {
                 Var::Host => Bit::Host,
                 Var::ServerName => Bit::ServerName,
                 Var::ServerProtocol => text("HTTP/1.1"),
-                Var::Scheme => text("http"),
-                Var::Https | Var::ContentLength => continue,
+                Var::Scheme => Bit::Scheme,
+                Var::Https => Bit::Https,
+                Var::ContentLength => continue,
                 Var::RemoteAddr => Bit::RemoteAddr,
                 Var::RemotePort => Bit::RemotePort,
                 Var::ServerAddr => Bit::ServerAddr,
