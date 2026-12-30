@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 #[derive(Debug)]
 pub enum Stream {
     Tcp(TcpStream),
-    Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
+    Server(Box<tokio_rustls::server::TlsStream<crate::ktls::Wire>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Unbuffered(Box<crate::unbuffered::Client>),
     Pipe(Pipe),
@@ -464,7 +464,7 @@ impl Stream {
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Unbuffered(s) => Some(s.tcp()), Stream::Shared(s) => Some(&s.tcp), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0.tcp()), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Unbuffered(s) => Some(s.tcp()), Stream::Shared(s) => Some(&s.tcp), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
     }
 
     pub fn buffered(&self) -> bool {

@@ -37,6 +37,7 @@ http {
     ssl_certificate localhost.crt;
     ssl_certificate_key localhost.key;
     ssl_protocols TLSv1.3;
+    sendfile on;
 
     server {
         listen       127.0.0.1:8443 ssl;
@@ -64,6 +65,7 @@ system('openssl req -x509 -new '
 	or die "Can't create certificate for localhost: $!\n";
 
 $t->write_file('index.html', 'SEE-THIS');
+$t->write_file('big.html', 'x' x (300 << 10) . 'SEE-THIS');
 
 my @cases = (
 	['TLS_AES_128_GCM_SHA256', 'k', 'AES-128-GCM KeyUpdate'],
@@ -122,11 +124,11 @@ sub exchange {
 		'-connect', "127.0.0.1:$port", '-tls1_3', '-msg',
 		'-ciphersuites', $suite, '-servername', 'localhost');
 
-	my $request = "GET /index.html HTTP/1.1\r\nHost: localhost\r\n";
+	my $host = "HTTP/1.1\r\nHost: localhost\r\n";
 	my @steps = (
-		[qr/^<<< .*, Finished$/m, "$request\r\n"],
+		[qr/^<<< .*, Finished$/m, "GET /big.html $host\r\n"],
 		[qr/SEE-THIS/, "$command\n"],
-		[qr/KEYUPDATE/, "${request}Connection: close\r\n\r\n"],
+		[qr/KEYUPDATE/, "GET /index.html ${host}Connection: close\r\n\r\n"],
 	);
 
 	local $SIG{PIPE} = 'IGNORE';

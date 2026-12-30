@@ -323,6 +323,170 @@ pub fn traffic(version: ProtocolVersion, secrets: &ExtractedSecrets) -> Option<T
     })
 }
 
+#[derive(Debug, Default)]
+pub struct OwnLog(std::sync::Mutex<[Option<Vec<u8>>; 2]>);
+
+impl rustls::KeyLog for OwnLog {
+    fn log(&self, label: &str, _: &[u8], secret: &[u8]) {
+        let side = match label {
+            "CLIENT_TRAFFIC_SECRET_0" => 0,
+            "SERVER_TRAFFIC_SECRET_0" => 1,
+            _ => return,
+        };
+        self.0.lock().unwrap()[side] = Some(secret.to_vec());
+    }
+
+    fn will_log(&self, label: &str) -> bool {
+        TrafficLog.will_log(label)
+    }
+}
+
+const UPDATES_MOST: usize = 64;
+
+fn reached(mut secret: Vec<u8>, iv: &[u8]) -> Option<Vec<u8>> {
+    for _ in 0..=UPDATES_MOST {
+        if expand_label(&secret, b"iv", NONCE_LEN)? == iv {
+            return Some(secret);
+        }
+        secret = expand_label(&secret, b"traffic upd", secret.len())?;
+    }
+    None
+}
+
+fn cipher_and_iv(secrets: &ConnectionTrafficSecrets) -> Option<(Cipher, &[u8])> {
+    match secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { iv, .. } => Some((Cipher::Aes128Gcm, iv.as_ref())),
+        ConnectionTrafficSecrets::Aes256Gcm { iv, .. } => Some((Cipher::Aes256Gcm, iv.as_ref())),
+        ConnectionTrafficSecrets::Chacha20Poly1305 { iv, .. } => Some((Cipher::Chacha20Poly1305, iv.as_ref())),
+        _ => None,
+    }
+}
+
+impl OwnLog {
+    pub fn traffic(&self, version: ProtocolVersion, secrets: &ExtractedSecrets) -> Option<Traffic> {
+        if version != ProtocolVersion::TLSv1_3 {
+            return None;
+        }
+        let ((cipher, tx), (_, rx)) = (cipher_and_iv(&secrets.tx.1)?, cipher_and_iv(&secrets.rx.1)?);
+        let [client, server] = std::mem::take(&mut *self.0.lock().unwrap());
+        Some(Traffic { cipher, tx: reached(server?, tx)?, rx: reached(client?, rx)? })
+    }
+}
+
+#[derive(Debug, Default)]
+struct Borders {
+    head: [u8; 5],
+    had: usize,
+    left: usize,
+}
+
+impl Borders {
+    fn pass(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = data.len().min(if self.left > 0 { self.left } else { 5 - self.had });
+            let (part, rest) = data.split_at(n);
+            data = rest;
+            if self.left > 0 {
+                self.left -= n;
+                continue;
+            }
+            self.head[self.had..self.had + n].copy_from_slice(part);
+            self.had += n;
+            if self.had == 5 {
+                (self.had, self.left) = (0, usize::from(u16::from_be_bytes([self.head[3], self.head[4]])));
+            }
+        }
+    }
+
+    fn whole(&self) -> bool {
+        self.had == 0 && self.left == 0
+    }
+}
+
+#[derive(Debug)]
+struct Late {
+    borders: Borders,
+    log: std::sync::Arc<OwnLog>,
+}
+
+#[derive(Debug)]
+pub struct Wire {
+    tcp: TcpStream,
+    late: Option<Late>,
+}
+
+impl Wire {
+    pub fn new(tcp: TcpStream, log: Option<std::sync::Arc<OwnLog>>) -> Wire {
+        Wire { tcp, late: log.map(|log| Late { borders: Borders::default(), log }) }
+    }
+
+    pub fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+
+    pub fn is_late(&self) -> bool {
+        self.late.is_some()
+    }
+
+    pub fn forget(&mut self) {
+        self.late = None;
+    }
+
+    pub fn whole(&self) -> bool {
+        self.late.as_ref().is_some_and(|l| l.borders.whole())
+    }
+
+    pub fn traffic(&self, version: ProtocolVersion, secrets: &ExtractedSecrets) -> Option<Traffic> {
+        self.late.as_ref().map_or_else(|| traffic(version, secrets), |l| l.log.traffic(version, secrets))
+    }
+
+    pub fn into_tcp(self) -> TcpStream {
+        self.tcp
+    }
+}
+
+impl AsyncRead for Wire {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.tcp).poll_read(cx, buf);
+        if let Some(late) = &mut this.late {
+            late.borders.pass(&buf.filled()[before..]);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Wire {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
+    }
+}
+
+pub struct Kernel<'a> {
+    pub takes: &'a dyn Fn(ProtocolVersion, CipherSuite) -> bool,
+    pub ulp: &'a dyn Fn(RawFd) -> io::Result<()>,
+    pub start: &'a dyn Fn(RawFd, ProtocolVersion, &ExtractedSecrets) -> io::Result<()>,
+}
+
+pub const KERNEL: Kernel<'static> = Kernel { takes: &|version, suite| answers().supported(version, suite), ulp: &ulp, start: &start };
+
 enum Keys {
     Client(KernelConnection<ClientConnectionData>),
     Server(Traffic),
@@ -610,6 +774,39 @@ impl AsyncWrite for Ktls {
 mod tests {
     use super::*;
     use rustls::crypto::cipher::{AeadKey, Iv};
+
+    #[test]
+    fn borders_of_records_are_found_however_the_bytes_come() {
+        let records = [&[23, 3, 3, 0, 3, 1, 2, 3][..], &[23, 3, 3, 0, 0], &[21, 3, 3, 1, 0], &[9; 256]].concat();
+        for step in [1, 2, 3, 5, 7, 300] {
+            let (mut borders, mut at) = (Borders::default(), 0);
+            for part in records.chunks(step) {
+                borders.pass(part);
+                at += part.len();
+                assert_eq!(borders.whole(), [8, 13, records.len()].contains(&at), "{step} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_traffic_secrets_of_a_connection_follow_its_key_updates() {
+        use rustls::KeyLog;
+        let next = |secret: &[u8]| expand_label(secret, b"traffic upd", 32).unwrap();
+        let of = |secret: &[u8]| {
+            let (key, iv) = (expand_label(secret, b"key", 32).unwrap(), expand_label(secret, b"iv", 12).unwrap());
+            let (key, iv): ([u8; 32], [u8; 12]) = (key.try_into().unwrap(), iv.try_into().unwrap());
+            (3, ConnectionTrafficSecrets::Chacha20Poly1305 { key: AeadKey::from(key), iv: Iv::from(iv) })
+        };
+        let (client, server) = ([1; 32], [2; 32]);
+        let twice = next(&next(&client));
+        for (tx, rx, found) in [(server.to_vec(), twice, true), (vec![3; 32], client.to_vec(), false)] {
+            let log = OwnLog::default();
+            log.log("CLIENT_TRAFFIC_SECRET_0", &[], &client);
+            log.log("SERVER_TRAFFIC_SECRET_0", &[], &server);
+            let traffic = log.traffic(ProtocolVersion::TLSv1_3, &ExtractedSecrets { tx: of(&tx), rx: of(&rx) });
+            assert_eq!(traffic.map(|t| (t.tx, t.rx)), found.then_some((tx, rx)));
+        }
+    }
 
     #[repr(C)]
     struct TlsCryptoInfo {
