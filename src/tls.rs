@@ -20,6 +20,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 use crate::conf::Config;
+use crate::ktls::{Kernel, OwnLog, Wire, KERNEL};
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
 use crate::vars::Render;
@@ -1321,6 +1322,10 @@ pub async fn plain(tcp: &TcpStream) -> std::io::Result<bool> {
 }
 
 pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client: (SocketAddr, u64), left: Duration) -> Option<(Stream, Session)> {
+    accept_on(tcp, config, listen, client, left, &KERNEL).await
+}
+
+async fn accept_on(tcp: TcpStream, config: &Config, listen: SocketAddr, client: (SocketAddr, u64), left: Duration, system: &Kernel<'_>) -> Option<(Stream, Session)> {
     let addrs = (tcp.peer_addr().ok()?, tcp.local_addr().ok()?);
     let named = std::cell::Cell::new(None);
     let accepted = async {
@@ -1332,7 +1337,8 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client:
         let server = named.get().unwrap_or_else(|| crate::http::default_server(config, listen));
         let owner = if server.tls.is_some() { server } else { crate::http::default_server(config, listen) };
         peer(&mut session, chain, tls, owner.level.resolver.as_ref().map(|r| (r, owner.level.resolver_timeout)), (&server.level.error_log, client.1)).await?;
-        Some((kernel(stream, tls.ktls, most)?, session))
+        let late = stream.get_ref().0.is_late() && session.alpn != "h2";
+        Some((kernel(stream, (tls.ktls, late), most, system)?, session))
     };
     let accepted = tokio::time::timeout(left, accepted).await;
     accepted.unwrap_or_else(|_| { timed_out(named.get().unwrap_or_else(|| crate::http::default_server(config, listen)), client, listen); None })
@@ -1377,41 +1383,79 @@ fn hello_failed(server: &crate::conf::Server, read: std::io::Result<usize>, begu
 
 pub fn to_kernel(stream: Stream, on: bool) -> Option<Stream> {
     match stream {
-        Stream::Server(s, most) if on => kernel(*s, true, most),
+        Stream::Server(s, most) if on => kernel(*s, (true, false), most, &KERNEL),
         other => Some(other),
     }
 }
 
-fn kernel(stream: tokio_rustls::server::TlsStream<TcpStream>, on: bool, most: Option<usize>) -> Option<Stream> {
+fn kernel(mut stream: tokio_rustls::server::TlsStream<Wire>, (on, late): (bool, bool), most: Option<usize>, system: &Kernel<'_>) -> Option<Stream> {
     use std::os::fd::AsRawFd;
-    let conn = stream.get_ref().1;
-    let chosen = conn.protocol_version().filter(|_| on).zip(conn.negotiated_cipher_suite().map(|s| s.suite()));
-    let Some((version, _)) = chosen.filter(|(v, s)| crate::ktls::answers().supported(*v, *s) && crate::ktls::ulp(stream.get_ref().0.as_raw_fd()).is_ok()) else {
-        return Some(Stream::Server(Box::new(stream), most))
-    };
-    let (tcp, mut conn) = stream.into_inner();
+    let taken = chosen(stream.get_ref().1).filter(|(v, s)| on && (system.takes)(*v, *s));
+    match taken {
+        Some(_) if late => {}
+        Some((version, _)) if (system.ulp)(stream.get_ref().0.tcp().as_raw_fd()).is_ok() => return switched(stream, version, system),
+        _ => stream.get_mut().0.forget(),
+    }
+    Some(Stream::Server(Box::new(stream), most))
+}
+
+fn chosen(conn: &rustls::ServerConnection) -> Option<(rustls::ProtocolVersion, rustls::CipherSuite)> {
+    conn.protocol_version().zip(conn.negotiated_cipher_suite().map(|s| s.suite()))
+}
+
+fn switched(stream: tokio_rustls::server::TlsStream<Wire>, version: rustls::ProtocolVersion, system: &Kernel<'_>) -> Option<Stream> {
+    use std::os::fd::AsRawFd;
+    let (wire, mut conn) = stream.into_inner();
     let mut early = Vec::new();
     let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut early);
     let secrets = conn.dangerous_extract_secrets().ok()?;
-    crate::ktls::start(tcp.as_raw_fd(), version, &secrets).ok()?;
-    let traffic = crate::ktls::traffic(version, &secrets);
-    Some(Stream::Ktls(Box::new(crate::ktls::Ktls::server(tcp, early, traffic))))
+    (system.start)(wire.tcp().as_raw_fd(), version, &secrets).ok()?;
+    let traffic = wire.traffic(version, &secrets);
+    Some(Stream::Ktls(Box::new(crate::ktls::Ktls::server(wire.into_tcp(), early, traffic))))
+}
+
+pub async fn hand_over(stream: &mut Stream, time: Option<Duration>, system: &Kernel<'_>) -> bool {
+    let Stream::Server(s, _) = &mut *stream else { return true };
+    let version = match ready_to_switch(s, time, system).await {
+        Ok(Some(version)) => version,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    let gone = || Stream::Pipe(tokio::io::duplex(1).0.into());
+    let Stream::Server(s, _) = std::mem::replace(stream, gone()) else { return false };
+    let Some(switched) = switched(*s, version, system) else { return false };
+    *stream = switched;
+    true
+}
+
+async fn ready_to_switch(s: &mut tokio_rustls::server::TlsStream<Wire>, time: Option<Duration>, system: &Kernel<'_>) -> std::io::Result<Option<rustls::ProtocolVersion>> {
+    use std::os::fd::AsRawFd;
+    let Some((version, _)) = chosen(s.get_ref().1).filter(|_| s.get_ref().0.whole()) else { return Ok(None) };
+    std::io::Write::write(&mut s.get_mut().1.writer(), &[])?;
+    crate::stream::within(time, s.flush()).await.ok_or(std::io::ErrorKind::TimedOut)??;
+    let (wire, conn) = s.get_mut();
+    if conn.wants_write() || !conn.process_new_packets().is_ok_and(|state| !state.peer_has_closed()) { return Ok(None) }
+    if (system.ulp)(wire.tcp().as_raw_fd()).is_err() {
+        wire.forget();
+        return Ok(None)
+    }
+    Ok(Some(version))
 }
 
 fn issues_tickets(config: &ServerConfig) -> bool {
     config.ticketer.enabled() || config.session_storage.can_cache()
 }
 
-fn acknowledge(stream: &tokio_rustls::server::TlsStream<TcpStream>, tickets: bool) {
+fn acknowledge(stream: &tokio_rustls::server::TlsStream<Wire>, tickets: bool) {
     let (tcp, conn) = stream.get_ref();
     let answered = match conn.protocol_version() {
         Some(rustls::ProtocolVersion::TLSv1_3) => tickets,
         _ => conn.handshake_kind() != Some(rustls::HandshakeKind::Resumed),
     };
-    if !answered { let _ = tcp.set_quickack(true); }
+    if !answered { let _ = tcp.tcp().set_quickack(true); }
 }
 
-async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>) -> std::io::Result<tokio_rustls::server::TlsStream<TcpStream>> {
+async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut tcp: TcpStream, config: Arc<ServerConfig>, log: Option<Arc<OwnLog>>) -> std::io::Result<tokio_rustls::server::TlsStream<Wire>> {
     let mut conn = match accepted.into_connection(config.clone()) {
         Ok(conn) => conn,
         Err((e, mut alert)) => {
@@ -1422,7 +1466,7 @@ async fn record_exact((accepted, cut): (rustls::server::Accepted, Vec<u8>), mut 
         }
     };
     handshake_records(&mut tcp, &mut conn, cut).await?;
-    tokio_rustls::TlsAcceptor::from(config).accept_with(tcp, |c| *c = conn).await
+    tokio_rustls::TlsAcceptor::from(config).accept_with(Wire::new(tcp, log), |c| *c = conn).await
 }
 
 pub async fn peer(session: &mut Session, chain: Vec<CertificateDer<'static>>, tls: &ServerTls, names: crate::ocsp::Names<'_>, logs: crate::ocsp::Logs<'_>) -> Option<()> {
@@ -1464,11 +1508,11 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     let stream = if tls.ktls {
         let exact = async {
             let (accepted, came) = read_hello(&mut tcp, |_| {}).await?;
-            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, tls.config.clone())).await.ok()
+            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, tls.config.clone(), None)).await.ok()
         };
         tokio::time::timeout(timeout, exact).await.ok()??
     } else {
-        tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?
+        tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(Wire::new(tcp, None))).await.ok()?.ok()?
     };
     acknowledge(&stream, issues_tickets(&tls.config));
     let conn = stream.get_ref().1;
@@ -1478,7 +1522,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     let verify = verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None);
     let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), reused, ..Session::default() };
-    Some((kernel(stream, tls.ktls, None)?, session))
+    Some((kernel(stream, (tls.ktls, false), None, &KERNEL)?, session))
 }
 
 #[derive(Debug, Default)]
@@ -1796,9 +1840,9 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: i
         let id = SessionId::of(&came, &mut config);
         let tickets = issues_tickets(&config);
         let stream = if config.enable_secret_extraction {
-            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(config))).await
+            Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(config), None)).await
         } else {
-            tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream(Arc::new(config)).await
+            tokio_rustls::StartHandshake::from_parts(accepted, Wire::new(tcp, None)).into_stream(Arc::new(config)).await
         };
         let stream = stream.inspect_err(|e| failed(&handshake_error(e))).ok()?;
         acknowledge(&stream, tickets);
@@ -1808,7 +1852,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: i
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
 
-async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client): (SocketAddr, (SocketAddr, u64)), addrs: (SocketAddr, SocketAddr), named: &std::cell::Cell<Option<&'a crate::conf::Server>>) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session, Option<usize>)> {
+async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client): (SocketAddr, (SocketAddr, u64)), addrs: (SocketAddr, SocketAddr), named: &std::cell::Cell<Option<&'a crate::conf::Server>>) -> Option<(tokio_rustls::server::TlsStream<Wire>, &'a ServerTls, Session, Option<usize>)> {
     let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
     let mut came = Vec::new();
     let first = || crate::http::default_server(config, listen);
@@ -1867,9 +1911,11 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let id = SessionId::of(&came, &mut for_connection);
     let tickets = issues_tickets(&for_connection);
     let stream = if tls.ktls {
-        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection))).await
+        let log = Arc::new(OwnLog::default());
+        for_connection.key_log = log.clone();
+        Box::pin(record_exact((accepted, cut_record(&came).to_vec()), tcp, Arc::new(for_connection), Some(log))).await
     } else {
-        let start = tokio_rustls::StartHandshake::from_parts(accepted, tcp);
+        let start = tokio_rustls::StartHandshake::from_parts(accepted, Wire::new(tcp, None));
         start.into_stream(Arc::new(for_connection)).await
     };
     let stream = match stream {
@@ -3857,6 +3903,142 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 stream.flush().await.unwrap();
                 assert_eq!(accepted.await.unwrap(), (false, 0x17, true), "{protocols}");
                 drop(stream);
+            }
+        });
+    }
+
+    async fn late_pair(dir: &Path, protocols: &str, option: &str, (h2, takes): (bool, bool)) -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
+        let (l, addr) = listener().await;
+        let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; http2 on; {option} }} }}");
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap());
+        let accepted = crate::clock::spawn_local(async move { accept_on(l.accept().await.unwrap().0, &config, addr, (addr, 0), Duration::from_secs(5), &Kernel { takes: &|_, _| takes, ulp: &|_| Ok(()), start: &|_, _, _| Ok(()) }).await.unwrap().0 });
+        let mut c = (*client((true, false, [true, true]), None, None).unwrap()).clone();
+        c.enable_secret_extraction = true;
+        if h2 { c.alpn_protocols = vec![b"h2".to_vec()]; }
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let client = tokio_rustls::TlsConnector::from(Arc::new(c)).connect(ServerName::from(addr.ip()), tcp).await.unwrap();
+        (accepted.await.unwrap(), client)
+    }
+
+    #[test]
+    fn a_late_switch_takes_the_record_numbers_the_keys_and_what_was_read() {
+        use tokio::io::AsyncReadExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for (protocols, version, updates) in [("TLSv1.2", 0x0303, 0), ("TLSv1.3", 0x0304, 0), ("TLSv1.3", 0x0304, 1), ("TLSv1.3", 0x0304, 2)] {
+                let (mut server, mut client) = late_pair(&dir, protocols, "ssl_conf_command Options KTLS;", (false, true)).await;
+                assert!(matches!(server, Stream::Server(..)));
+                let mut buf = [0; 4];
+                for _ in 0..3 {
+                    assert!(crate::stream::write_all(&mut server, b"pong", None).await);
+                    client.read_exact(&mut buf).await.unwrap();
+                }
+                for n in 0..updates {
+                    if n > 0 {
+                        assert!(crate::stream::write_all(&mut server, b"pong", None).await);
+                        client.read_exact(&mut buf).await.unwrap();
+                    }
+                    client.get_mut().1.refresh_traffic_keys().unwrap();
+                    assert!(crate::stream::write_all(&mut client, b"ping", None).await);
+                    server.read_exact(&mut buf).await.unwrap();
+                }
+                assert!(crate::stream::write_all(&mut client, b"ping", None).await);
+                server.read_exact(&mut buf[..2]).await.unwrap();
+                let given = std::cell::RefCell::new(Vec::new());
+                let start = |_, _, secrets: &rustls::ExtractedSecrets| {
+                    given.borrow_mut().extend([&secrets.tx, &secrets.rx].map(|s| crate::ktls::secret_info(version, s).unwrap()));
+                    Ok(())
+                };
+                hand_over(&mut server, Some(Duration::from_secs(5)), &Kernel { takes: &|_, _| true, ulp: &|_| Ok(()), start: &start }).await;
+                assert!(format!("{server:?}").contains(&format!("keys: {}", version == 0x0304)) && matches!(server, Stream::Ktls(_)), "{server:?}");
+                server.read_exact(&mut buf[..2]).await.unwrap();
+                assert_eq!(&buf[..2], b"ng");
+                if updates > 0 {
+                    client.get_ref().0.readable().await.unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(20), client.read(&mut buf)).await.is_err());
+                }
+                let secrets = client.into_inner().1.dangerous_extract_secrets().unwrap();
+                assert_eq!(*given.borrow(), [&secrets.rx, &secrets.tx].map(|s| crate::ktls::secret_info(version, s).unwrap()), "{protocols} {updates}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_late_switch_waits_for_a_whole_record_and_a_kernel_that_takes_it() {
+        use std::io::Read;
+        use tokio::io::AsyncReadExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for protocols in ["TLSv1.2", "TLSv1.3"] {
+                let refused = || std::io::Error::from(std::io::ErrorKind::Unsupported);
+                let good = Kernel { takes: &|_, _| true, ulp: &|_| Ok(()), start: &|_, _, _| Ok(()) };
+                let (mut server, client) = late_pair(&dir, protocols, "ssl_conf_command Options KTLS;", (false, true)).await;
+                let (mut tcp, mut conn) = client.into_inner();
+                let mut records = Vec::new();
+                for data in [b"ping", b"more"] {
+                    std::io::Write::write_all(&mut conn.writer(), data).unwrap();
+                    while conn.wants_write() { conn.write_tls(&mut records).unwrap(); }
+                }
+                let (first, rest) = records.split_at(records.len() - 6);
+                tcp.write_all(first).await.unwrap();
+                let mut buf = [0; 4];
+                server.read_exact(&mut buf).await.unwrap();
+                assert!(hand_over(&mut server, None, &good).await);
+                assert!(matches!(server, Stream::Server(..)), "{protocols}");
+                tcp.write_all(rest).await.unwrap();
+                server.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"more");
+                assert!(hand_over(&mut server, None, &Kernel { ulp: &|_| Err(refused()), ..good }).await);
+                assert!(matches!(&server, Stream::Server(s, _) if !s.get_ref().0.is_late()), "{protocols}");
+                assert!(crate::stream::write_all(&mut server, b"pong", None).await);
+                let mut client = Vec::new();
+                while conn.reader().read_to_end(&mut client).is_err() && client.len() < 4 {
+                    tcp.readable().await.unwrap();
+                    let mut came = [0; 4096];
+                    let n = tcp.read(&mut came).await.unwrap();
+                    conn.read_tls(&mut &came[..n]).unwrap();
+                    conn.process_new_packets().unwrap();
+                }
+                assert_eq!(client, b"pong", "{protocols}");
+                assert!(hand_over(&mut server, None, &good).await && matches!(server, Stream::Server(..)), "{protocols}");
+                let (mut server, _client) = late_pair(&dir, protocols, "ssl_conf_command Options KTLS;", (false, true)).await;
+                assert!(!hand_over(&mut server, None, &Kernel { start: &|_, _, _| Err(refused()), ..good }).await);
+                assert!(!crate::stream::write_all(&mut server, b"plain", None).await, "{protocols}");
+                let (mut server, _client) = late_pair(&dir, protocols, "", (false, true)).await;
+                assert!(hand_over(&mut server, None, &good).await);
+                assert!(matches!(server, Stream::Server(..)), "{protocols}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_late_switch_leaves_a_closed_connection_in_rustls() {
+        use tokio::io::AsyncReadExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for protocols in ["TLSv1.2", "TLSv1.3"] {
+                let (mut server, mut client) = late_pair(&dir, protocols, "ssl_conf_command Options KTLS;", (false, true)).await;
+                assert!(crate::stream::write_all(&mut client, b"ping", None).await);
+                client.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                server.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, b"ping");
+                let good = Kernel { takes: &|_, _| true, ulp: &|_| Ok(()), start: &|_, _, _| Ok(()) };
+                assert!(hand_over(&mut server, None, &good).await && matches!(server, Stream::Server(..)), "{protocols}");
+            }
+        });
+    }
+
+    #[test]
+    fn only_http_1_waits_for_a_large_file_and_only_if_the_kernel_takes_the_cipher() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            for protocols in ["TLSv1.2", "TLSv1.3"] {
+                for (h2, takes, option, late) in [(false, true, "KTLS", Some(true)), (true, true, "KTLS", None), (false, false, "KTLS", Some(false)), (true, false, "KTLS", Some(false)), (false, true, "-KTLS", Some(false))] {
+                    let (server, _client) = late_pair(&dir, protocols, &format!("ssl_conf_command Options {option};"), (h2, takes)).await;
+                    let found = match &server { Stream::Server(s, _) => Some(s.get_ref().0.is_late()), _ => None };
+                    assert_eq!(found, late, "{protocols} {h2} {takes} {option}");
+                }
             }
         });
     }

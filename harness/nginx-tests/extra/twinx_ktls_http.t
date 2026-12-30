@@ -65,7 +65,7 @@ system('openssl req -x509 -new '
 	. ">>$d/openssl.out 2>&1") == 0
 	or die "Can't create certificate for localhost: $!\n";
 
-my $big = join('', map { sprintf('%07d', $_) } 1 .. 30000);
+my $big = join('', map { sprintf('%07d', $_) } 1 .. 40000);
 $t->write_file('big.html', $big);
 $t->write_file('index.html', 'SEE-THIS');
 
