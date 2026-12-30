@@ -1092,7 +1092,7 @@ async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, 
 
 fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started): ShortAsked<'f>) -> Option<(&'a Level, Option<short::Going<'f>>)> {
     let from = (*addrs.1, *addrs.2, requests, *started, buf.len());
-    let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg));
     let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
         short::Found::Proxied(server, level, direct, asked) => {

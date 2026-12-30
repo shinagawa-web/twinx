@@ -1168,7 +1168,7 @@ pub struct Brief<'a> {
     pub method: &'a str,
     pub uri: &'a str,
     pub target: &'a [u8],
-    pub line: &'a [u8],
+    pub version: &'a str,
     pub host: &'a str,
     pub host_line: &'a [u8],
     pub server_name: &'a str,
@@ -1206,14 +1206,20 @@ impl Brief<'_> {
                 Var::Uri => Some(self.uri.as_bytes()),
                 Var::RequestMethod => Some(self.method.as_bytes()),
                 Var::RequestUri => Some(self.target),
-                Var::Request => Some(self.line),
+                Var::Request => {
+                    out.extend_from_slice(self.method.as_bytes());
+                    out.push(b' ');
+                    escaped(self.target, escape, out);
+                    out.push(b' ');
+                    Some(self.version.as_bytes())
+                }
                 Var::Host => Some(self.host.as_bytes()),
                 Var::Http(name) if name.eq_ignore_ascii_case("referer") => self.referer,
                 Var::Http(name) if name.eq_ignore_ascii_case("user-agent") => self.agent,
                 Var::Http(name) if name.eq_ignore_ascii_case("host") => Some(self.host_line),
                 Var::RemoteUser | Var::Http(_) => None,
                 Var::ServerName => Some(self.server_name.as_bytes()),
-                Var::ServerProtocol => Some(&b"HTTP/1.1"[..]),
+                Var::ServerProtocol => Some(self.version.as_bytes()),
                 Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
                 Var::UpstreamAddr => self.passed.map(|p| p.addr.as_bytes()),
                 Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_) if self.passed.is_none() => None,
