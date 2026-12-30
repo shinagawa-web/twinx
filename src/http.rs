@@ -1,4 +1,4 @@
-mod short;
+pub(crate) mod short;
 pub use short::{Ahead, Short};
 
 use std::borrow::Cow;
@@ -1077,19 +1077,26 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
     requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, short::Went)> {
-    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
-    if !stays(level, requests, connected) { return None }
-    let text = match short {
-        Short::Text(text) => text,
-        Short::Proxy(direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
+async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, &crate::clock::Stamp)) -> Option<(&'a Level, short::Went)> {
+    let keeps = |level: &Level| stays(level, requests, connected);
+    let found = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
+    let short::Answered { level, asked, left, size } = match found {
+        short::Found::Answered(answered) => answered,
+        short::Found::Proxied(level, direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
     };
-    let left = text.send(stream).await?;
-    if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, short::Went::Sent(true))) }
-    let rest = async {
+    let from = (*addrs.2, requests, *started, buf.len());
+    let tell = |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    if left.is_empty() {
+        crate::shm::count(Stat::Requests);
+        asked.log(level, &size, from, tell);
+        return Some((level, short::Went::Sent(true)))
+    }
+    let rest = async move {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
         phase.writing();
-        write_all(stream, &left, send_timeout(level)).await
+        let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
+        asked.log(level, &size, from, tell);
+        written
     };
     Some((level, short::Went::Sent(Box::pin(rest).await)))
 }
@@ -1149,7 +1156,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let (ahead, answered) = if shortens && read_on && !in_pieces {
                 lend_timer(&mut timer);
-                let went = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await;
+                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started)).await;
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
