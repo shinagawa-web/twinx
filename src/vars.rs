@@ -76,7 +76,10 @@ pub struct Shared {
     pub cycled: Cell<bool>,
     pub cycle_values: RefCell<Vec<(Var, Option<Vec<u8>>)>>,
     pub tables: Kept<Tables>,
+    pub texts: Lent<Texts>,
 }
+
+pub type Texts = [RefCell<Option<(std::net::IpAddr, String)>>; 2];
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Vars {
@@ -159,7 +162,7 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, moves, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard, texts: _,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
