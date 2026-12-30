@@ -4128,7 +4128,7 @@ mod tests {
     #[test]
     fn a_plain_file_over_http2_is_handed_on_after_its_first_piece() {
         let _busy = serving_on();
-        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-on-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x"), vec![b'x'; 100_000]).unwrap();
         let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -4244,7 +4244,7 @@ mod tests {
                 let log = dir.join("log");
                 let _ = std::fs::remove_file(&log);
                 let usual = if usual { "allow all;" } else { "" };
-                let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent'; access_log {0}/log f; error_log {0}/errors; server {{ listen 80; http2 on; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; server {{ listen 80; http2 on; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                 assert_eq!(config.servers[0].locations.iter().any(|l| l.level.short.is_some()), usual.is_empty());
                 let (ours, mut client) = tokio::io::duplex(1 << 18);

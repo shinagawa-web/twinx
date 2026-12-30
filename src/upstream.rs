@@ -768,7 +768,7 @@ impl Upstream {
         Some(conn)
     }
 
-    fn crowded(&self) -> bool {
+    pub fn crowded(&self) -> bool {
         let Some(keepalive) = &self.keepalive else { return false };
         let others = (self.out.load(Ordering::Relaxed) as u64).saturating_sub(1);
         others >= keepalive.max
