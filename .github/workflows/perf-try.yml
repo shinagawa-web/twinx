@@ -50,6 +50,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Load the kernel's TLS
+        if: steps.cpu.outputs.measured == 'true'
+        run: sudo modprobe tls && test -r /proc/net/tls_stat
+
       - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
         if: steps.cpu.outputs.measured == 'true' && env.PROFILE != ''
         run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
