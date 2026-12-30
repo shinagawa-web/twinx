@@ -588,7 +588,7 @@ pub fn read_ready<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize
 pub fn lend<'a, S: AsyncRead + Unpin>(s: &'a mut S, buf: &'a mut Vec<u8>, max: usize) -> impl Future<Output = std::io::Result<usize>> + 'a {
     std::future::poll_fn(move |cx| {
         let lent = buf.capacity() == 0;
-        if lent { *buf = buffer(); }
+        if lent { *buf = buffer_of(max.min(4096)); }
         buf.reserve(max.min(4096));
         let spare = buf.spare_capacity_mut();
         let room = spare.len().min(max);
@@ -627,6 +627,7 @@ thread_local! {
 
 const BODY: usize = 68 << 10;
 const SPARE_BODIES: usize = 8;
+const SPARE_BUFFERS: usize = 16;
 
 pub fn body_buffer() -> Vec<u8> {
     BODIES.with_borrow_mut(Vec::pop).unwrap_or_else(buffer)
@@ -646,9 +647,18 @@ pub fn buffer() -> Vec<u8> {
     SPARE.with_borrow_mut(Vec::pop).unwrap_or_default()
 }
 
+fn buffer_of(room: usize) -> Vec<u8> {
+    let large = SPARE.with_borrow_mut(|spare| {
+        let at = spare.iter().rposition(|b| b.capacity() >= room);
+        if at.is_none() && spare.len() == SPARE_BUFFERS { spare.pop(); }
+        at.map(|i| spare.swap_remove(i))
+    });
+    large.unwrap_or_else(|| Vec::with_capacity(room))
+}
+
 pub fn recycle(mut buf: Vec<u8>) {
     buf.clear();
-    SPARE.with_borrow_mut(|spare| if (1..=16384).contains(&buf.capacity()) && spare.len() < 16 { spare.push(buf) });
+    SPARE.with_borrow_mut(|spare| if (1..=16384).contains(&buf.capacity()) && spare.len() < SPARE_BUFFERS { spare.push(buf) });
 }
 
 pub async fn write_all<S: AsyncWrite + Unpin>(s: &mut S, data: &[u8], time: Option<Duration>) -> bool {
@@ -782,6 +792,20 @@ mod tests {
 
     async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> usize {
         super::read_until(s, buf, max, timer, deadline).await.unwrap_or(0)
+    }
+
+    #[test]
+    fn a_read_takes_a_spare_buffer_that_is_large_enough() {
+        let spare = || SPARE.with_borrow(|s| s.iter().map(Vec::capacity).collect::<Vec<_>>());
+        SPARE.with_borrow_mut(Vec::clear);
+        for size in [100, 5000, 200] { recycle(Vec::with_capacity(size)); }
+        assert_eq!((buffer_of(4096).capacity(), spare()), (5000, vec![100, 200]));
+        assert_eq!((buffer_of(4096).capacity(), spare()), (4096, vec![100, 200]));
+        for _ in 0..SPARE_BUFFERS { recycle(Vec::with_capacity(100)); }
+        let read = buffer_of(4096);
+        recycle(read);
+        assert_eq!((buffer_of(4096).capacity(), spare().len()), (4096, SPARE_BUFFERS - 1));
+        SPARE.with_borrow_mut(Vec::clear);
     }
 
     #[test]
