@@ -148,7 +148,7 @@ impl Files {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
         let (file, meta) = match &level.open_file_cache {
-            None => nonblocking(&path, None).map(|(file, meta)| (file.into(), meta)),
+            None => kept::open(&path, self.most).map(|(file, meta)| (crate::ofc::Handle::Shared(file), meta)),
             Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
         }.ok()?;
         if !meta.is_file() || !asked.head && meta.len() > self.most { return None }
