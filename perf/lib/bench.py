@@ -1012,9 +1012,10 @@ def main():
         sc["definition"] = definition(q)
         if q.get("direct"):
             # The same load straight to the upstream, as what the proxy adds to.
-            straight = {**q, "path": "/"}
+            straight = {**q, "path": q.get("direct_path", "/")}
             load(q["direct"], straight, warmup, load_cpu)
             sc["direct_load"] = load(q["direct"], straight, seconds, load_cpu)
+            sc["direct_p99"] = [load(q["direct"], straight, seconds, load_cpu)["p99_ms"] for _ in range(8)] if q.get("direct_path") else []
         runs, state, measuring = {n: [] for n in names}, {}, names
         scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
