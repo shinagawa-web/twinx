@@ -1094,6 +1094,14 @@ async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, str
     Some((level, short::Went::Sent(Box::pin(rest).await)))
 }
 
+fn parted(went: Option<(&Level, short::Went)>) -> (Option<Box<Ahead>>, Option<(&Level, bool)>) {
+    match went {
+        Some((_, short::Went::Ahead(begun))) => (Some(begun), None),
+        Some((level, short::Went::Sent(sent))) => (None, Some((level, sent))),
+        None => (None, None),
+    }
+}
+
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
     let (mut stream, mut ssl) = (stream, ssl);
     let mut fresh = Some(fresh);
@@ -1118,7 +1126,6 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
-        let default = &config.servers[at];
         let known = Cell::new(None::<Box<(String, (usize, usize))>>);
         let h3 = ssl.as_ref().is_some_and(|s| s.alpn == "h3");
         let sni = ssl.as_deref().filter(|_| h3 || !matches!(stream, Stream::Pipe(_)));
@@ -1137,39 +1144,34 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (mut came, mut read_on, mut in_pieces, mut ends) = (false, false, false, Ends::default());
         scan = Scan::default();
         if let Some(f) = origin.as_mut().and_then(|o| o.fields.take()) { buf = f.text() }
-        let (end, overflowed, room, gone, ahead) = loop {
+        let (end, overflowed, room, gone, mut ahead) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            let ahead = match if shortens && read_on && !in_pieces {
+            let (ahead, answered) = if shortens && read_on && !in_pieces {
                 lend_timer(&mut timer);
                 let went = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await;
                 borrow_timer(&mut timer);
-                went
-            } else { None } {
-                Some((_, short::Went::Ahead(mut begun))) => {
-                    phase = std::mem::take(&mut begun.phase);
-                    Some(begun)
+                parted(went)
+            } else { (None, None) };
+            if let Some((level, sent)) = answered {
+                drop(ahead);
+                recycle(std::mem::take(&mut buf));
+                fresh = None;
+                if !sent || shutting() {
+                    let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
+                    return Box::pin(close(&mut stream, lingers.then(|| lingering(level)))).await;
                 }
-                Some((level, short::Went::Sent(sent))) => {
-                    recycle(std::mem::take(&mut buf));
-                    fresh = None;
-                    if !sent || shutting() {
-                        let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
-                        return Box::pin(close(&mut stream, lingers.then(|| lingering(level)))).await;
-                    }
-                    if level.tcp_nodelay && !nodelay { nodelay = stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
-                    (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
-                    continue 'requests;
-                }
-                None => None,
-            };
+                if level.tcp_nodelay && !nodelay { nodelay = stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
+                (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
+                continue 'requests;
+            }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             if empty > 0 { scan = Scan::default() }
-            let preface = requests == 1 && ssl.is_none() && !to_https && !buf.is_empty() && buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && http2(config, listen, default) && !matches!(stream, Stream::Pipe(_));
+            let preface = requests == 1 && ssl.is_none() && !to_https && !buf.is_empty() && buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && http2(config, listen, &config.servers[at]) && !matches!(stream, Stream::Pipe(_));
             let end = if preface { None } else { noted_end(&buf, &mut ends) };
             if blank_first(&buf) || origin.is_none() && twinx_engine::request::absolute_refused(&buf, false) { break (end.unwrap_or(buf.len()), None, 0, None, ahead) }
-            let max = match (overflow(&buf[..end.unwrap_or(buf.len())], default.level.header_buffer, &mut scan, buffers), end) {
+            let max = match (overflow(&buf[..end.unwrap_or(buf.len())], config.servers[at].level.header_buffer, &mut scan, buffers), end) {
                 (Err((status, at)), _) => break (at, Some(status), 0, None, ahead),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX), None, ahead),
                 (Ok(_), None) if bad_method(&buf) => break (buf.len(), None, 0, None, ahead),
@@ -1192,7 +1194,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
-            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, arrived.unwrap_or(connected)) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, arrived.unwrap_or(connected)) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), &config.servers[at], requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let counted = first && !matches!(stream, Stream::Pipe(_));
                 let place = seat.as_ref().filter(|_| counted);
@@ -1219,10 +1221,10 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                     break (buf.len(), Some(408), 0, Some(Gone::TimedOut), None);
                 }
                 if (buf.is_empty() || preface) && head_by.is_some_and(|d| Instant::now() >= d) {
-                    log_connection(&default.level.error_log, "info", "client timed out (110: Connection timed out) while waiting for request", peer, listen);
+                    log_connection(&config.servers[at].level.error_log, "info", "client timed out (110: Connection timed out) while waiting for request", peer, listen);
                     return;
                 }
-                let Some(left) = left.filter(|_| !matches!(stream, Stream::Pipe(_))) else { return };
+                let Some(left) = left.filter(|_| !pipe) else { return };
                 if came && !preface {
                     break (buf.len(), Some(LEFT), 0, Some(left), None);
                 }
@@ -1232,10 +1234,12 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             read_on = true;
             if first { started = crate::clock::Stamp::now(); }
         };
-        if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
+        if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, &config.servers[at]) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
+            drop(ahead);
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
         drop(known);
+        if let Some(begun) = &mut ahead { phase = std::mem::take(&mut begun.phase); }
         if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between, texts };
         let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase, ahead };
