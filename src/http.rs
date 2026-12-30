@@ -1073,9 +1073,8 @@ async fn turns(steps: Handover) {
 }
 
 async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
-    let (level, short) = short::found(config, listen, config.servers[at].level.header_buffer, buf)?;
-    if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
-    let left = short.send(stream).await?;
+    let keeps = |level: &Level| requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
+    let (level, left) = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, listen, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
     if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
     let rest = async {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
