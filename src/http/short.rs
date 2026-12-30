@@ -11,10 +11,16 @@ const NAMES: &[&str] = &[
     "referer", "cookie", "dnt", "priority", "origin", "upgrade-insecure-requests",
 ];
 
+const OWN: &[&str] = &["connection", "keep-alive", "transfer-encoding", "server", "date", "content-type", "content-length", "location"];
+
 #[derive(Debug)]
 pub struct Short {
     date_at: usize,
     answer: Mutex<(i64, Vec<u8>)>,
+    text_at: usize,
+    pub(crate) chunk: usize,
+    over_h2: bool,
+    block: Mutex<(i64, Vec<u8>)>,
 }
 
 impl Short {
@@ -33,15 +39,34 @@ impl Short {
         crate::clock::date_line(|line| head += line);
         head += &format!("Content-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n", content_type(level, ""), crate::vars::bytes(text).len());
         if let Some(t) = level.keepalive_header { head += &format!("Keep-Alive: timeout={t}\r\n"); }
+        let mut over_h2 = true;
         for (name, value, always, _) in &level.add_header {
             if ["etag", "last-modified"].iter().any(|n| name.eq_ignore_ascii_case(n)) { return None }
             let value = value.fixed()?;
+            over_h2 &= name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') && !OWN.iter().any(|n| name.eq_ignore_ascii_case(n)) && !value.bytes().any(|c| c < b' ' || c == 0x7f);
             if (*always || ADDED.contains(&code)) && !value.is_empty() { head += &format!("{name}: {value}\r\n"); }
         }
         head += "\r\n";
         let mut answer = crate::vars::bytes(&head);
+        let text_at = answer.len();
         answer.extend(crate::vars::bytes(text));
-        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)) })
+        Some(Short { date_at, answer: Mutex::new((i64::MIN, answer)), text_at, chunk: level.http2_chunk_size, over_h2, block: Mutex::new((i64::MIN, Vec::new())) })
+    }
+
+    pub(crate) fn block_and_text(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut block = self.block.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::clock::seconds();
+        if block.0 != now {
+            crate::clock::date_line(|line| answer.1[self.date_at..self.date_at + line.len()].copy_from_slice(line.as_bytes()));
+            *block = (now, crate::h2::fixed_block(&answer.1[..self.text_at - 4]).unwrap_or_default());
+        }
+        (block.1.clone(), answer.1[self.text_at..].to_vec())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sent_over_h2(&self) -> bool {
+        self.block.lock().unwrap().0 != i64::MIN
     }
 
     fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(usize, Vec<u8>)> {
@@ -72,12 +97,44 @@ pub fn listens(config: &Config, listen: SocketAddr) -> bool {
 pub fn found<'a>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &[u8]) -> Option<(&'a Level, &'a Short)> {
     if buf.len() > header_buffer { return None }
     let (path, host) = asked(buf)?;
+    placed(config, listen, path, host).map(|(_, level, short)| (level, &**short))
+}
+
+pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
+    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.proxy_protocol)
+        && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+}
+
+pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<&'a Arc<Short>> {
+    let (mut own, mut seen, mut count) = ([None; 4], 0u32, 0);
+    for (name, value) in fields {
+        count += 1;
+        if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
+        if let Some(name) = name.strip_prefix(b":") {
+            let at = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)?;
+            if own[at].replace(value).is_some() { return None }
+            continue;
+        }
+        if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { continue }
+        let known = NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1)?;
+        if seen & 1 << known != 0 && name != b"cookie" { return None }
+        seen |= 1 << known;
+    }
+    let [Some(b"GET"), Some(b"http" | b"https"), Some(path), Some(host)] = own else { return None };
+    let (path, rest) = target(path)?;
+    if !rest.is_empty() { return None }
+    let size = size + 4 * count + 32;
+    let (server, _, short) = placed(config, listen, path, plain_host(host)?)?;
+    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0 && http2(config, listen, server) && short.over_h2).then_some(short)
+}
+
+fn placed<'a>(config: &'a Config, listen: SocketAddr, path: &str, host: &str) -> Option<(&'a Server, &'a Level, &'a Arc<Short>)> {
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, false, Some(host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < MOST_HEADERS { return None }
     let ((_, level, redirect), at, regex, failed) = route::search(server, path, &steps);
     if at.is_none() || redirect || regex.is_some() || failed.is_some() { return None }
-    Some((level, level.short.as_deref()?))
+    Some((server, level, level.short.as_ref()?))
 }
 
 fn asked(buf: &[u8]) -> Option<(&str, &str)> {
@@ -126,7 +183,7 @@ fn target(rest: &[u8]) -> Option<(&str, &[u8])> {
     let (path, after) = rest.split_at(end);
     if dot || path.first() != Some(&b'/') { return None }
     let args = match after.strip_prefix(b"?") {
-        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c)))?..],
+        Some(args) => &args[args.iter().position(|c| !(c.is_ascii_alphanumeric() || b"/.-_~=&%+".contains(c))).unwrap_or(args.len())..],
         None => after,
     };
     Some((std::str::from_utf8(path).ok()?, args))
@@ -225,6 +282,58 @@ mod tests {
         }
         for asked in ["GET / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n", "GET / HTTP/1.1\nHost: a\n\n", "", &format!("{ASKED}x"), &ASKED.repeat(2), &format!("\r\n{ASKED}"), &ASKED.replace("/ ", &format!("/{} ", "a".repeat(1024)))] {
             assert!(!taken(http, asked), "{asked}");
+        }
+    }
+
+    fn taken_over_h2(http: &str, change: &[(&str, Option<&str>)], more: &[(&str, &str)]) -> bool {
+        let config = built(http);
+        let mut fields = vec![(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")];
+        for (name, value) in change {
+            let at = fields.iter().position(|f| f.0 == *name).unwrap();
+            match value { Some(value) => fields[at].1 = value, None => { fields.remove(at); } }
+        }
+        fields.extend(more);
+        let size = fields.iter().map(|(n, v)| n.len() + v.len()).sum();
+        let fields = fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes()));
+        over_h2(&config, address()) && found_h2(&config, address(), config.servers[0].level.header_buffer, (fields, size)).is_some()
+    }
+
+    #[test]
+    fn only_a_plain_request_is_short_over_h2() {
+        let http = "server { http2 on; location / { return 200 ok; } }";
+        let (no, long) = ([], "a".repeat(1024));
+        for (change, more) in [
+            (&no[..], &[][..]), (&[(":path", Some("/a/b?c=1"))], &[]), (&[(":scheme", Some("https"))], &[]), (&[(":authority", Some("a:8080"))], &[]),
+            (&[], &[("cookie", "a=b"), ("cookie", "c=d"), ("user-agent", "x"), ("sec-fetch-mode", "cors")]),
+        ] {
+            assert!(taken_over_h2(http, change, more), "{change:?} {more:?}");
+        }
+        for change in [
+            (":method", Some("HEAD")), (":method", Some("POST")), (":scheme", Some("ftp")), (":path", Some("/a.html")), (":path", Some("//a")), (":path", Some("/a#b")), (":path", Some("*")), (":path", Some(&long)),
+            (":authority", Some("A")), (":authority", Some("a_b")), (":method", None), (":scheme", None), (":path", None), (":authority", None),
+        ] {
+            assert!(!taken_over_h2(http, &[change], &[]), "{change:?}");
+        }
+        for more in [
+            (":method", "GET"), (":x", "1"), ("host", "a"), ("connection", "keep-alive"), ("content-length", "0"), ("te", "trailers"), ("range", "bytes=0-0"), ("if-none-match", "*"), ("expect", "100-continue"),
+            ("x-any", "1"), ("sec-websocket-key", "x"), ("sec_a", "1"), ("Accept", "x"), ("accept", "\u{e9}"), ("accept", "a\nb"), ("referer", &long),
+        ] {
+            assert!(!taken_over_h2(http, &[], &[more]), "{more:?}");
+        }
+        assert!(!taken_over_h2(http, &[], &[("accept", "x"), ("accept", "y")]));
+        assert!(!taken_over_h2(http, &[], &[("sec-a", "1"); MOST_HEADERS - 3]));
+    }
+
+    #[test]
+    fn a_location_is_short_over_h2_only_with_headers_that_need_no_care() {
+        for (lines, short) in [
+            ("", true), ("add_header X-A 1;", true), ("add_header Set-Cookie a=1;", true), ("access_log /dev/null;", false), ("add_header Server x;", false), ("add_header Connection x;", false),
+            ("add_header Transfer-Encoding chunked;", false), ("add_header Content-Type x;", false), ("add_header X_A 1;", false), ("add_header X-A \"a\nb\";", false),
+        ] {
+            assert_eq!(taken_over_h2(&format!("server {{ http2 on; location / {{ {lines} return 200 ok; }} }}"), &[], &[]), short, "{lines}");
+        }
+        for server in ["location / { return 200 ok; }", "http2 on; ssl_verify_client optional_no_ca; location / { return 200 ok; }", "http2 on; listen 80 proxy_protocol; location / { return 200 ok; }"] {
+            assert!(!taken_over_h2(&format!("server {{ {server} }}"), &[], &[]), "{server}");
         }
     }
 
