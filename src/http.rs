@@ -724,26 +724,30 @@ fn serving(config: Arc<Config>, stream: crate::stream::Fresh, tls: bool, (addr, 
     async move {
         let _active = Counted::new(Stat::Active);
         let arrived = crate::clock::tick_instant();
-        let mut ahead = Vec::new();
         let proxies = config.servers.iter().any(|s| s.proxy_protocol.contains(&addr));
-        if !tls && !proxies { return connection(config, stream.into_stream(), (addr, local, peer, None), fresh, None, ahead, Some(arrived)).await }
-        let Ok(mut stream) = stream.into_tcp() else { return };
-        let proxied = if proxies {
-            let begun = Instant::now();
-            let level = &default_server(&config, addr).level;
-            let read = async { if tls { crate::proxy_protocol::read(&mut stream).await.map(|p| (p, Vec::new())) } else { crate::proxy_protocol::read_ahead(&mut stream, level.header_buffer).await } };
-            let read = tokio::time::timeout(level.client_header_timeout, read).await.map_err(|_| String::new()).and_then(|r| r);
-            match read {
-                Ok((p, rest)) => { ahead = rest; Some(crate::proxy_protocol::keep(peer.1, p, begun)) }
-                Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
-            }
-        } else { None };
-        let _proxied = proxied;
-        let left = || default_server(&config, addr).level.client_header_timeout.saturating_sub(arrived.elapsed());
-        let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Ok(true)) };
-        let Some(plain) = crate::tls::unread(plain, default_server(&config, addr), peer, addr) else { return };
-        if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true, false) { let _ = stream.set_nodelay(true); }
-        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer, left())).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) };
+        let _proxied;
+        let accepted = if !tls && !proxies {
+            _proxied = None;
+            Some((stream.into_stream(), Vec::new(), None))
+        } else {
+            let mut ahead = Vec::new();
+            let Ok(mut stream) = stream.into_tcp() else { return };
+            _proxied = if proxies {
+                let begun = Instant::now();
+                let level = &default_server(&config, addr).level;
+                let read = async { if tls { crate::proxy_protocol::read(&mut stream).await.map(|p| (p, Vec::new())) } else { crate::proxy_protocol::read_ahead(&mut stream, level.header_buffer).await } };
+                let read = tokio::time::timeout(level.client_header_timeout, read).await.map_err(|_| String::new()).and_then(|r| r);
+                match read {
+                    Ok((p, rest)) => { ahead = rest; Some(crate::proxy_protocol::keep(peer.1, p, begun)) }
+                    Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
+                }
+            } else { None };
+            let left = || default_server(&config, addr).level.client_header_timeout.saturating_sub(arrived.elapsed());
+            let plain = if tls { Box::pin(tokio::time::timeout(left(), crate::tls::plain(&stream))).await } else { Ok(Ok(true)) };
+            let Some(plain) = crate::tls::unread(plain, default_server(&config, addr), peer, addr) else { return };
+            if !plain && !crate::unix::is(&addr) && nodelay_settled(&config, addr, true, false) { let _ = stream.set_nodelay(true); }
+            if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer, left())).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), ahead, None)) }
+        };
         let Some((stream, early, ssl)) = accepted else { return };
         connection(config, stream, (addr, local, peer, ssl), fresh, None, early, Some(arrived)).await
     }
