@@ -18,3 +18,4 @@ unsafe_code = "forbid"
 opt-level = 3
 codegen-units = 1
 lto = "fat"
+debug = 1

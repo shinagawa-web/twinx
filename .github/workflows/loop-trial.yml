@@ -2,7 +2,7 @@ name: loop-trial
 
 on:
   push:
-    branches: [k6-trial]
+    branches: [k7-profile]
 
 permissions:
   contents: read
@@ -14,10 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [0]
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    env:
-      LOAD: ${{ matrix.load }}
+        machine: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Go on only on the wanted CPU model
         run: |
@@ -31,10 +28,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install redis-benchmark and Rust
+      - name: Install redis-benchmark, perf and Rust
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q redis-tools
+          sudo apt-get install -y -q redis-tools strace
+          sudo apt-get install -y -q "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-azure
+          perf=$(ls /usr/lib/linux-tools*/*/perf | sort -V | tail -1)
+          "$perf" --version
+          echo "PERF=$perf" >> "$GITHUB_ENV"
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
           rustup toolchain install --profile minimal
 
       - name: Build
@@ -53,15 +55,16 @@ jobs:
       - name: Measure
         working-directory: trials/loop
         run: |
+          set -o pipefail
           sudo sysctl -w net.ipv4.tcp_tw_reuse=1
           sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
           sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7190
           sudo sysctl -w net.ipv4.tcp_max_tw_buckets=1000
-          time python3 -u run.py parts 16 | tee target/parts.txt
+          time python3 -u run.py profile 4 | tee target/profile.txt
           uptime
 
       - uses: actions/upload-artifact@v7
-        if: always() && hashFiles('trials/loop/target/parts.txt') != ''
+        if: always() && hashFiles('trials/loop/target/profile.txt') != ''
         with:
-          name: loop-trial-${{ matrix.load }}-${{ matrix.machine }}
-          path: trials/loop/target/parts.txt
+          name: loop-trial-${{ matrix.machine }}
+          path: trials/loop/target/profile.txt
