@@ -153,6 +153,7 @@ mod tests {
     const ASKED: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 
     fn built(http: &str) -> Config {
+        let http = if http.contains("listen ") { http.to_string() } else { http.replace("server {", "server { listen 80;") };
         crate::conf::build(&crate::config::parse(&format!("events {{ }} http {{ access_log off; {http} }}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()
     }
 
