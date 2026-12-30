@@ -1779,6 +1779,7 @@ dependencies = [
  "libc",
  "libz-sys",
  "md-5 0.10.6",
+ "memchr",
  "mio",
  "pkcs8",
  "pwhash",
