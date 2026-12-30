@@ -1014,7 +1014,7 @@ mod tests {
         for (method, path, short) in [("GET", "/t", true), ("HEAD", "/t", false), ("GET", "/t.a", false), ("GET", "/a.b", true), ("HEAD", "/a.b", true), ("POST", "/a.b", false)] {
             assert_eq!(taken_over_h2(mixed, &[(":method", Some(method)), (":path", Some(path))], &[]), short, "{method} {path}");
         }
-        for (log, short) in [("$http2", false), ("$server_protocol", false), ("$ssl_protocol", false), ("$request $request_length", true)] {
+        for (log, short) in [("$http2", false), ("$server_protocol $scheme", true), ("$ssl_protocol", false), ("$request $request_length", true)] {
             assert_eq!(taken_over_h2(&format!("log_format f '{log}'; server {{ http2 on; location / {{ access_log /dev/null f; }} }}"), &[], &[]), short, "{log}");
         }
         for server in ["location / { return 200 ok; }", "http2 on; ssl_verify_client optional_no_ca; location / { return 200 ok; }", "http2 on; listen 80 proxy_protocol; location / { return 200 ok; }"] {
