@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [0, 1, 2]
-        machine: [1, 2, 3, 4]
+        load: [0]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       LOAD: ${{ matrix.load }}
     steps:

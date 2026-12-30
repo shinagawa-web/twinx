@@ -194,7 +194,7 @@ def quiet():
 
 def parts():
     sizes = [NEW, *FULL]
-    windows([sizes[int(os.environ["LOAD"])]] if "LOAD" in os.environ else sizes, PARTS)
+    windows([sizes[int(os.environ["LOAD"])]] if "LOAD" in os.environ else sizes, PARTS[:1] + PARTS[:0:-1])
 
 
 def echo():
