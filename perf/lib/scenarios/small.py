@@ -27,4 +27,8 @@ SCENARIOS = [
      "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
      "server": "location /proxy { access_log @prefix@/logs/access.log main; proxy_pass http://backend; }",
      "direct": BACKEND, "accepts": BACKEND, "expect": proxied(100), **LOG},
+    *({"feature": "stream", "name": f"stream, TCP proxy, answers of {size}, {connections} connections", "path": f"/{size}.bin", "stream": True,
+       "connections": connections, "before": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}", "server": "proxy_pass backend;",
+       "accepts": BACKEND, "expect": proxied(length)}
+      for size, length, connections in (("1m", 1 << 20, 64), ("10m", 10 << 20, 4))),
 ]
