@@ -1243,7 +1243,7 @@ struct Turns {
     sending: Arc<std::sync::OnceLock<crate::http::Answering>>,
 }
 
-const FILE_PIECE: usize = 65536;
+const FILE_PIECE: usize = 98304;
 
 enum Next { Part(Part), Reset(u32), Over }
 
@@ -1278,7 +1278,7 @@ impl Turns {
             let len = part.data.len();
             let mut plain = part.plain;
             let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum::<usize>();
-            let mut out = Vec::with_capacity(room + plain.as_ref().map_or(0, |f| framed(f.left() as usize).min(FILE_PIECE)));
+            let mut out = Vec::with_capacity(room + plain.as_ref().map_or(0, |f| { let left = f.left() as usize; framed(left) - left.saturating_sub(FILE_PIECE) }));
             let mut payload = len + part.hints.iter().map(Vec::len).sum::<usize>();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = part.head {
@@ -1306,10 +1306,10 @@ impl Turns {
             loop {
                 if let Some(plain) = &mut plain {
                     if let Some(code) = self.reset.take() { let _ = send.reset(code.into()); return }
-                    let room = out.capacity() - out.len();
-                    let read = if plain.gone() { None } else { plain.read(&mut out, room) };
-                    let Some(n) = read else { let _ = send.reset(INTERNAL_ERROR.into()); return };
+                    let n = if plain.gone() { 0 } else { plain.read(&mut out, FILE_PIECE) };
+                    if n == 0 { let _ = send.reset(INTERNAL_ERROR.into()); return }
                     count.add(n, n);
+                    plain.sent(0, buffer);
                 }
                 let unread = plain.as_ref().map_or(0, |f| f.left() as usize);
                 let (mut left, mut chunks) = (out.len(), [out.into()]);
@@ -1329,7 +1329,7 @@ impl Turns {
                     if told > 0 { taken.add(told); }
                     let head = wrote.min(ahead);
                     ahead -= head;
-                    if let Some(plain) = &plain { plain.sent(wrote - head); }
+                    if let Some(plain) = &plain { plain.sent(wrote - head, buffer); }
                 }
                 if unread == 0 { break }
                 out = Vec::with_capacity(unread.min(FILE_PIECE));

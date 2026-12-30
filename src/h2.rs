@@ -2002,10 +2002,7 @@ impl Reply {
                 None => part.ended = Some(Ended::Cut),
             },
             Some(Comes::Unframed) => {}
-            _ => {
-                plain.sent(plain.left() as usize);
-                return plain.finish()
-            }
+            _ => return plain.finish(),
         }
         part.plain = Some(plain);
     }
@@ -2051,6 +2048,10 @@ pub(crate) struct Taken(std::rc::Rc<Count>);
 
 #[derive(Clone)]
 pub(crate) struct Sent(std::rc::Rc<Count>);
+
+pub(crate) fn passed_on(sent: usize, buffer: usize) -> usize {
+    ((buffer.saturating_add(sent).saturating_add(1) / PIPE).saturating_add(2)).saturating_mul(PIPE)
+}
 
 pub(crate) fn sending(from: usize) -> (Taken, Sent) {
     let count = std::rc::Rc::new(Count { sent: from.into(), ..Count::default() });

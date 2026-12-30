@@ -1929,7 +1929,7 @@ impl Response {
     }
 }
 
-pub const PIECE: u64 = 32768;
+pub(crate) const PIECE: u64 = 32768;
 
 #[derive(Debug)]
 struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
@@ -2035,6 +2035,7 @@ pub(crate) fn read_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usi
 async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut pace: Pace, (r, level): (&Request, &Level)) -> (bool, (usize, usize), Vec<(String, String)>) {
     let FileBody { file, path, start, len, .. } = *file;
     let (plain, mut following) = crate::stream::Plain::new(file, start, len);
+    let mut failed = false;
     let written = async {
         if !send_watched(stream, &[head], &mut pace, send_timeout(level)).await { return false }
         stream.give(plain);
@@ -2042,6 +2043,7 @@ async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut p
             Some(Ok(())) => true,
             Some(Err((got, asked))) => {
                 could_not_read(&path, got, asked, (r, level));
+                failed = true;
                 if following.sent() == 0 { pace.sent = 0; }
                 false
             }
@@ -2049,7 +2051,7 @@ async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut p
         }
     };
     let written = tokio::select! { biased; written = written => written, () = halted() => false };
-    let passed = following.sent();
+    let passed = if failed { following.sent() } else { following.passed() };
     (written, (pace.sent + passed, passed), Vec::new())
 }
 
