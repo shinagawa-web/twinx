@@ -168,8 +168,8 @@ the ACK goes alone in that poll.
 bytes a stream holds that were written and not acknowledged. `Send::write`
 takes no more than the room left (`SendBuffer::unacked`) and otherwise returns
 `Blocked` and marks the stream (`window_blocked`); `StreamsState::received_ack_of`
-queues one `StreamEvent::Writable` for a marked stream as soon as an
-acknowledgement leaves room. A stream blocked this way sends no
+queues one `StreamEvent::Writable` for a marked stream once an acknowledgement
+leaves enough room (change 13). A stream blocked this way sends no
 STREAM_DATA_BLOCKED. Acknowledged bytes count as room in any order. No place
 carries a comment.
 
@@ -242,6 +242,20 @@ quinn closes a connection dropped in its handshake with the application code 0.
 Upstream sends that as APPLICATION_ERROR in Initial and Handshake packets, while
 nginx sends NO_ERROR when `client_header_timeout` ends a handshake.
 
+## Change 13: a blocked stream is woken when half of its window is free (#3630)
+
+`src/connection/streams/state.rs`, `StreamsState::received_ack_of`: a stream
+that `stream_send_window` blocked gets its `StreamEvent::Writable` when at most
+half of the window is unacknowledged, not at the first free byte. The line
+carries a comment naming #3630. A stream blocked by the peer's limits is woken
+as before.
+
+### Why
+
+With a wake at the first free byte, a long answer was written in pieces of one
+or two packets, each with a wake of its task. Everything sent is acknowledged
+in the end, so the wake always comes, with a window of one byte too.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -260,6 +274,8 @@ memory and cover the patches instead:
 - `frames_before_between_and_after_runs_of_padding_are_all_read` (change 9)
 - `a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts`
   (change 10)
+- `a_blocked_writer_is_woken_when_half_of_its_window_is_free` (change 13)
+- `no_answer_hangs_whatever_window_blocks_its_writer` (changes 8 and 13)
 - `a_request_received_with_its_reset_is_read_first_and_credited_once` (change 11)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
@@ -289,6 +305,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    commit of #2492) and the padding change (`git show` the patch commit of
    #2438 that changes `src/frame.rs`) and the close timer of a first packet
    (`git show` the patch commit of #2707) and the data before a reset
-   (`git show` the patch commit of #2802), each in its own commit,
+   (`git show` the patch commit of #2802) and the wake at half of the window
+   (`git show` the patch commit of #3630), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.
