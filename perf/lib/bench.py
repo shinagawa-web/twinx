@@ -986,7 +986,7 @@ def main():
         if q["kind"] in ("load", "slow", "beside"):
             load(s.port, q, warmup, load_cpu)
         data = f"{WORK}/perf.data"
-        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-o", data,
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "4999", "-o", data,
                                    "-p", ",".join(str(p) for p in s.pids())],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(0.5)
@@ -995,7 +995,7 @@ def main():
         recorded = record.communicate()[1]
         stop("twinx")
         report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "sym",
-                                 "--percent-limit", "1"], capture_output=True, text=True)
+                                 "--percent-limit", "0.03"], capture_output=True, text=True)
         # Debian's perf leaves Rust's v0 symbols mangled.
         report.stdout = subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
