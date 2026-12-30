@@ -44,7 +44,7 @@ pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_leng
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
 
 #[derive(Debug)]
-enum Bit { Text(Vec<u8>), Host, Addr, Forwarded }
+enum Bit { Text(Vec<u8>), Scheme, Host, Addr, Forwarded }
 
 pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bool, start: Instant, pub phase: Phase, _held: crate::upstream::Held }
 
@@ -287,7 +287,7 @@ impl Direct {
             for part in &value.0 {
                 match part {
                     Part::Text(text) => text_on(&mut set, text),
-                    Part::Var(Var::Scheme) => text_on(&mut set, "http"),
+                    Part::Var(Var::Scheme) => set.push(Bit::Scheme),
                     Part::Var(Var::Host) => set.push(Bit::Host),
                     Part::Var(Var::RemoteAddr) => set.push(Bit::Addr),
                     Part::Var(Var::ProxyAddXForwardedFor) => set.push(Bit::Forwarded),
@@ -303,12 +303,13 @@ impl Direct {
         Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
     }
 
-    fn asking(&self, buf: &[u8], (host, peer): (&str, &SocketAddr), to: &mut Vec<u8>) -> Option<()> {
+    fn asking(&self, buf: &[u8], (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
         let first = stop(buf)? + 2;
         join(to, &[&buf[..first]]);
         for bit in &self.set {
             match bit {
                 Bit::Text(text) => join(to, &[text]),
+                Bit::Scheme => join(to, &[if tls { b"https" } else { b"http" }]),
                 Bit::Host => join(to, &[host.as_bytes()]),
                 Bit::Addr => { let _ = write!(to, "{}", peer.ip()); }
                 Bit::Forwarded => {
@@ -375,7 +376,7 @@ impl Direct {
         let conn = up.take_for(&up.peers[0].addr, tag, false);
         if conn.is_none() && !up.crowded() { return None }
         let mut text = crate::stream::buffer();
-        self.asking(buf, (host, peer), &mut text)?;
+        self.asking(buf, (host, peer, matches!(stream, Stream::Server(..))), &mut text)?;
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
         Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size), text, stream, answered, (stays, || None, log))))
@@ -457,13 +458,13 @@ impl Records {
         Some(Records { up: up.clone(), params, server: server_line(level).as_bytes(), after: kept_alive(level).into(), first: level.fastcgi_buffer_size, most: level.fastcgi_buffers.0 * level.fastcgi_buffers.1, chunked: level.chunked, absolute: level.absolute_redirect })
     }
 
-    fn asking(&self, buf: &[u8], (path, host, server_name): (&str, &str, &str), (local, peer, texts): Sides<'_>, to: &mut Vec<u8>) -> Option<()> {
+    fn asking(&self, buf: &[u8], (path, host, server_name): (&str, &str, &str), ((local, peer, texts), tls): (Sides<'_>, bool), to: &mut Vec<u8>) -> Option<()> {
         let mut head = lines(buf);
         let line = head.next()?;
         let target = line.strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1")?;
         let mut headers: Vec<(&[u8], &[u8])> = Vec::with_capacity(16);
         for line in head { headers.push(named_line(line)?); }
-        self.params.write(&crate::params::Line { path, target, line, host, server_name, headers, local, peer, texts }, to)
+        self.params.write(&crate::params::Line { path, target, line, host, server_name, headers, local, peer, texts, tls }, to)
     }
 
     fn content(answer: &[u8], to: &mut Vec<u8>) -> Option<Came> {
@@ -555,7 +556,7 @@ impl Records {
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, found, sides): (&[u8], (&str, &str, &str), Sides<'_>), stream: &'f mut Stream, (stays, asked): (impl Fn() -> bool + 'f, impl Fn() -> Option<Request> + 'f), log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let tag = level as *const Level as usize;
         let mut text = crate::stream::buffer();
-        let Some(conn) = self.asking(buf, found, sides, &mut text).filter(|()| self.up.uncounted()).and_then(|()| self.up.take_for(&self.up.peers[0].addr, tag, false)) else {
+        let Some(conn) = self.asking(buf, found, (sides, matches!(stream, Stream::Server(..))), &mut text).filter(|()| self.up.uncounted()).and_then(|()| self.up.take_for(&self.up.peers[0].addr, tag, false)) else {
             recycle(text);
             return None
         };
@@ -756,7 +757,7 @@ fn found<'a, 'b>(config: &'a Config, (listen, tls): (SocketAddr, bool), header_b
     let (server, level, short) = placed(config, (listen, false), &asked, MOST_LINES)?;
     let fits = |server: &Server| { let (number, size) = server.level.large_header_buffers; number > 0 && buf.len() <= size };
     if buf.len() > header_buffer && !(fits(server) && fits(default_of(config, listen, false))) { return None }
-    if tls && (server.level.ssl_verify_client > 0 || matches!(short, Short::Proxy(_) | Short::Fastcgi(_))) || asked.unlogged && !level.access_log.is_empty() { return None }
+    if tls && server.level.ssl_verify_client > 0 || asked.unlogged && !level.access_log.is_empty() { return None }
     Some((server, level, short, asked))
 }
 
@@ -1174,16 +1175,16 @@ mod tests {
 
     #[test]
     fn a_backend_gets_the_request_with_its_own_host_and_no_connection() {
-        for (lines, headers, want) in [
+        for (tls, lines, headers, want) in [
             ("", "Host: h\r\nConnection: keep-alive\r\naccept:*/*\r\nCookie:  a=b \r\nPragma:\r\n", "Host: b\r\naccept: */*\r\nCookie: a=b\r\nPragma: \r\n"),
             ("", "X-A: 1\r\nTe: x\r\nHost: h\r\nX-B: \t2\r\nx-a: 3\r\n", "Host: b\r\nX-A: 1\r\nX-B: \t2\r\nx-a: 3\r\n"),
             ("proxy_set_header X-A 'a $scheme $host'; proxy_set_header host $host; proxy_set_header X-R $remote_addr;", "x-a: 1\r\nHost: h:81\r\nX-B: 2\r\nX-R: 3\r\n", "X-A: a http h\r\nhost: h\r\nX-R: 1.2.3.4\r\nX-B: 2\r\n"),
             ("proxy_set_header Accept ''; proxy_set_header Host '';", "Host: h\r\naccept: x\r\nX-B: 2\r\n", "X-B: 2\r\n"),
             ("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", "Host: h\r\n", "X-Forwarded-For: 1.2.3.4\r\nHost: b\r\n"),
             ("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", "x-forwarded-for: a\r\nHost: h\r\nX_Forwarded_For: b\r\n", "X-Forwarded-For: a, b, 1.2.3.4\r\nHost: b\r\nX_Forwarded_For: b\r\n"),
-        ] {
+        ].into_iter().flat_map(|case| [(false, case), (true, case)]).map(|(tls, (lines, headers, want))| (tls, lines, headers, if tls { want.replace("a http h", "a https h") } else { want.to_string() })) {
             let (config, mut sent) = (built(&PASSES.replace("LINES", lines)), Vec::new());
-            direct(&config).asking(format!("GET /a?b HTTP/1.1\r\n{headers}\r\n").as_bytes(), ("h", &"1.2.3.4:5".parse().unwrap()), &mut sent).unwrap();
+            direct(&config).asking(format!("GET /a?b HTTP/1.1\r\n{headers}\r\n").as_bytes(), ("h", &"1.2.3.4:5".parse().unwrap(), tls), &mut sent).unwrap();
             assert_eq!(String::from_utf8(sent).unwrap(), format!("GET /a?b HTTP/1.1\r\n{want}\r\n"), "{lines}");
         }
     }
@@ -1679,6 +1680,108 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    async fn asked_until(other: &mut TcpStream, end: &[u8]) -> Vec<u8> {
+        let mut asked = Vec::new();
+        while !asked.ends_with(end) { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
+        asked
+    }
+
+    #[test]
+    fn a_request_over_tls_is_passed_on_the_short_path_and_answered_in_one_record() {
+        let _busy = super::super::tests::serving_on();
+        let log = std::env::temp_dir().join(format!("twinx-short-tls-passed-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (protocol, sealing) in [("TLSv1.2", 5 + 8 + 16), ("TLSv1.3", 5 + 1 + 16)] {
+                for (http, lines, told_scheme, end, answer) in [
+                    (PASSES, "proxy_set_header X-S $scheme;", &b"X-S: https\r\n"[..], b"\r\n\r\n".to_vec(), ANSWER.as_bytes().to_vec()),
+                    (RECORDS, "fastcgi_param S $scheme; fastcgi_param HTTPS $https if_not_empty;", b"\x01\x05Shttps\x05\x02HTTPSon", record(5, &[]), told(SCRIPT)),
+                ] {
+                    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let http = http.replace("LINES", lines).replace("127.0.0.1:9", &backend.local_addr().unwrap().to_string()).replace("server { ", &format!("server {{ listen 80 ssl; access_log {} s; ", log.display()));
+                    let config = built_for_tls(protocol, &format!("log_format s '$scheme $status $body_bytes_sent'; {http}"));
+                    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                    let (mut client, _task) = over_tls(&config, "a", (client, listener.accept().await.unwrap().0)).await;
+                    PASSED.set((0, 0));
+                    let mut other = None;
+                    for at in 0..3 {
+                        client.write_all(ASKED.as_bytes()).await.unwrap();
+                        if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
+                        let other = other.as_mut().unwrap();
+                        let asked = asked_until(other, &end).await;
+                        assert!(asked.windows(told_scheme.len()).any(|w| w == told_scheme), "{protocol} {lines}");
+                        other.write_all(&answer).await.unwrap();
+                        let mut first = [0; 5];
+                        while client.tcp().unwrap().peek(&mut first).await.unwrap() < 5 {}
+                        let mut got = Vec::new();
+                        while !got.ends_with(b"\r\n\r\nok") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                        if at == 0 { continue }
+                        assert_eq!((first[0], usize::from(u16::from_be_bytes([first[3], first[4]])) + 5), (23, got.len() + sealing), "{protocol} {lines}");
+                    }
+                    assert_eq!(PASSED.get(), (2, 0), "{protocol} {lines}");
+                }
+            }
+        });
+        let logged = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(logged, "https 200 2\n".repeat(12));
+    }
+
+    #[test]
+    fn a_passed_answer_that_tls_took_but_could_not_send_goes_on_when_read_and_is_under_send_timeout() {
+        let _busy = super::super::tests::serving_on();
+        let log = std::env::temp_dir().join(format!("twinx-short-tls-stall-{}", std::process::id()));
+        let logged = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (protocol, time) in [("TLSv1.2", "10s"), ("TLSv1.3", "10s"), ("TLSv1.2", "300ms"), ("TLSv1.3", "300ms")] {
+                let _ = std::fs::remove_file(&log);
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let http = PASSES.replace("LINES", "").replace("127.0.0.1:9", &backend.local_addr().unwrap().to_string()).replace("server { ", &format!("server {{ listen 80 ssl; access_log {}; send_timeout {time}; ", log.display()));
+                let config = built_for_tls(protocol, &http);
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(2048).unwrap();
+                let client = socket.connect(listener.local_addr().unwrap()).await.unwrap();
+                let server = listener.accept().await.unwrap().0;
+                socket2::SockRef::from(&server).set_send_buffer_size(4096).unwrap();
+                let (mut client, task) = over_tls(&config, "a", (client, server)).await;
+                let body: String = (0..3000u32).map(|i| char::from(b'a' + (i % 23) as u8)).collect();
+                let answer = ANSWER.replace("Length: 2", "Length: 3000").replace("\r\n\r\nok", &format!("\r\n\r\n{body}"));
+                PASSED.set((0, 0));
+                let (mut other, mut asked, mut stalled) = (None, 0, None);
+                while stalled.is_none() {
+                    client.write_all(ASKED.as_bytes()).await.unwrap();
+                    asked += 1;
+                    if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
+                    asked_until(other.as_mut().unwrap(), b"\r\n\r\n").await;
+                    other.as_mut().unwrap().write_all(answer.as_bytes()).await.unwrap();
+                    let at = Instant::now();
+                    while logged() < asked && stalled.is_none() {
+                        if at.elapsed() >= Duration::from_millis(100) { stalled = Some(at); }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                assert!(asked > 1);
+                assert_eq!(PASSED.get(), (asked as u32 - 1, 0), "{protocol} {time}");
+                if time == "300ms" {
+                    while logged() < asked { assert!(stalled.unwrap().elapsed() < Duration::from_secs(10), "{protocol}"); tokio::time::sleep(Duration::from_millis(2)).await; }
+                    assert!(stalled.unwrap().elapsed() >= Duration::from_millis(250), "{protocol}");
+                    drop(client);
+                } else {
+                    client.shutdown().await.unwrap();
+                    let mut got = Vec::new();
+                    client.read_to_end(&mut got).await.unwrap();
+                    let got = String::from_utf8(got).unwrap();
+                    assert!(got.matches("HTTP/1.1 200 OK").count() == asked && got.matches(&format!("\r\n\r\n{body}")).count() == asked, "{protocol}");
+                    assert_eq!(logged(), asked);
+                }
+                task.await.unwrap();
+            }
+        });
+        std::fs::remove_file(&log).unwrap();
+    }
+
     const RECORDS: &str = "upstream b { server 127.0.0.1:9; keepalive 2; } server { server_name n; location / { fastcgi_keep_conn on; LINES fastcgi_pass b; } }";
     const SCRIPT: &str = "X-One: 1\r\nContent-type: text/html\r\nCache-Control: no-cache\r\nx-one:  2 \r\n\r\nok";
 
@@ -1715,7 +1818,7 @@ mod tests {
             assert_eq!([ASKED, &signed].map(|asked| taken(&RECORDS.replace("LINES", log), asked)), [plain, with], "{log}");
         }
         let config = built(&RECORDS.replace("LINES", ""));
-        assert_eq!([false, true].map(|tls| found(&config, (address(), tls), 1024, ASKED.as_bytes()).is_some()), [true, false]);
+        assert_eq!([false, true].map(|tls| found(&config, (address(), tls), 1024, ASKED.as_bytes()).is_some()), [true, true]);
         assert!(!over_h2(&config, address()) && !over_h3(&config, address()));
         assert!(!taken_over_h2(&RECORDS.replace("LINES", "").replace("server_name n;", "http2 on; server_name n;"), &[], &[]));
         let script = ASKED.replace("/ ", "/a.php ");
@@ -1729,13 +1832,13 @@ mod tests {
     }
 
     fn params(lines: &str, asked: &str) -> Option<Vec<(String, String)>> {
-        params_of(&built(&RECORDS.replace("LINES", lines)), asked)
+        params_of(&built(&RECORDS.replace("LINES", lines)), asked, false)
     }
 
-    fn params_of(config: &Config, asked: &str) -> Option<Vec<(String, String)>> {
-        let (server, _, _, found) = found(config, (address(), false), config.servers[0].level.large_header_buffers.1, asked.as_bytes()).unwrap();
+    fn params_of(config: &Config, asked: &str, tls: bool) -> Option<Vec<(String, String)>> {
+        let (server, _, _, found) = found(config, (address(), tls), config.servers[0].level.large_header_buffers.1, asked.as_bytes()).unwrap();
         let mut sent = Vec::new();
-        records(config).asking(asked.as_bytes(), (found.path, found.host, &server.name), ("127.0.0.1:80".parse().unwrap(), "127.0.0.2:99".parse().unwrap(), &Default::default()), &mut sent)?;
+        records(config).asking(asked.as_bytes(), (found.path, found.host, &server.name), (("127.0.0.1:80".parse().unwrap(), "127.0.0.2:99".parse().unwrap(), &Default::default()), tls), &mut sent)?;
         assert_eq!(sent[..16], record(1, &[0, 1, 1, 0, 0, 0, 0, 0]));
         assert!(sent.len() % 8 == 0 && sent.ends_with(&[record(4, &[]), record(5, &[])].concat()));
         let (_, content, total) = crate::fastcgi::whole(&sent[16..]).unwrap();
@@ -1766,6 +1869,15 @@ mod tests {
     }
 
     #[test]
+    fn a_fastcgi_server_is_told_whether_the_request_came_over_tls() {
+        let config = built(&RECORDS.replace("LINES", "fastcgi_pass_request_headers off; fastcgi_param REQUEST_SCHEME $scheme; fastcgi_param HTTPS $https if_not_empty; fastcgi_param H [$https];"));
+        let given = |tls| params_of(&config, "GET / HTTP/1.1\r\nHost: h\r\n\r\n", tls).unwrap();
+        let want = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(given(false), want(&[("REQUEST_SCHEME", "http"), ("H", "[]"), ("HTTP_HOST", "h")]));
+        assert_eq!(given(true), want(&[("REQUEST_SCHEME", "https"), ("HTTPS", "on"), ("H", "[on]"), ("HTTP_HOST", "h")]));
+    }
+
+    #[test]
     fn a_fastcgi_server_gets_a_repeated_header_once_with_all_its_values() {
         let long = "l".repeat(5000);
         let asked = format!("GET / HTTP/1.1\r\nHost: h\r\nX-Forwarded-For: 1.1.1.1\r\nCookie: a\r\nAuthorization: Basic x\r\nX_A.b: 1\r\nx-forwarded-for:  2.2.2.2 \r\nCOOKIE: b\r\nX-a.B: 2\r\nX-Long: {long}\r\nX-Tab: \ta\r\nX_Forwarded_For: 3\r\n\r\n");
@@ -1775,7 +1887,7 @@ mod tests {
             ("F", "1.1.1.1, 2.2.2.2, 3"), ("C", "a; b"), ("HTTP_X_TAB", "t"), ("HTTP_HOST", "h"), ("HTTP_X_FORWARDED_FOR", "1.1.1.1, 2.2.2.2, 3"), ("HTTP_COOKIE", "a; b"), ("HTTP_AUTHORIZATION", "Basic x"), ("HTTP_X_A.B", "1, 2"), ("HTTP_X_LONG", long.as_str()),
         ].map(|(n, v)| (n.to_string(), v.to_string()));
         let config = built(&RECORDS.replace("server_name n;", &format!("server_name n; {lines}")).replace("LINES", http));
-        assert_eq!(params_of(&config, &asked).unwrap(), want);
+        assert_eq!(params_of(&config, &asked, false).unwrap(), want);
         assert!(!taken(&RECORDS.replace("LINES", http), &asked));
     }
 
