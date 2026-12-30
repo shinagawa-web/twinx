@@ -9,9 +9,9 @@ LOADS = [(1, 1, 60000), (1, 16, 600000), (32, 1, 150000), (32, 16, 1500000)]
 ALL = {"tokio": ("on_tokio", 7101), "loop": ("on_loop", 7111), "tokio again": ("on_tokio", 7121), "mixed": ("on_mixed", 7131)}
 SERVERS = [(n, *ALL[n]) for n in ("tokio", FIRST, "tokio again")]
 EVERY = [(n, *v) for n, v in ALL.items()]
-PARTS = [("tokio", "on_tokio", 7101), ("no part", "on_parts", 7111, "none"), ("a buffers", "on_parts", 7121, "a"),
-         ("tokio again", "on_tokio", 7131), ("b sweep", "on_parts", 7141, "b"), ("c first", "on_parts", 7151, "c"),
-         ("mixed", "on_mixed", 7161), ("d all", "on_parts", 7171, "abc"), ("a and b", "on_parts", 7181, "ab")]
+PARTS = [("tokio", "on_tokio", 7101), ("all", "on_mixed", 7111, "all"), ("r buffers", "on_mixed", 7121, "r"),
+         ("x accept", "on_mixed", 7131, "x"), ("mixed", "on_mixed", 7141), ("t task", "on_mixed", 7151, "t"),
+         ("o out", "on_mixed", 7161, "o"), ("tokio again", "on_tokio", 7171)]
 PING = ["-t", "ping_mbulk"]
 FULL = [("c=192 P=1", 3, 64, 1, PING), ("c=192 P=16", 3, 64, 16, PING)]
 NEW = ("PING c=32 new connections", 2, 16, 1, PING + ["-k", "0"])
@@ -158,11 +158,11 @@ def windows(sizes, servers, measure=window):
         for name in [s[0] for s in servers]:
             v = rows[name]
             print(f"{name:12} cpu {spread([x[0] for x in v])} rps {spread([x[1] for x in v])} busy {spread([x[2] for x in v])}")
-            if len(v[0]) > 4: print(f"   answered before a task, share of commands {spread([x[4] for x in v])}")
-            if name == "tokio": continue
-            for i, what in enumerate(("cpu", "rps")):
-                print(f"   {what} against tokio, per round, %: "
-                      f"{paired([100 * (a[i] / b[i] - 1) for a, b in zip(v, rows['tokio'])])}")
+            for base in ("tokio", "mixed"):
+                if name == base or base not in rows: continue
+                for i, what in enumerate(("cpu", "rps")):
+                    print(f"   {what} against {base}, per round, %: "
+                          f"{paired([100 * (a[i] / b[i] - 1) for a, b in zip(v, rows[base])])}")
     for c in children: c.kill(); c.wait()
 
 
