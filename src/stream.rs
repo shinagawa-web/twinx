@@ -63,7 +63,7 @@ impl Drop for Reading {
 }
 
 #[derive(Debug)]
-pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>>, plain: bool }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -232,7 +232,7 @@ impl Following {
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, wide: most, ..Hold::default() })));
     let handing = hands.then(Handing::default);
-    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None }))))
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None, plain: false }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -430,7 +430,11 @@ impl Stream {
     }
 
     pub fn takes_plain(&self) -> bool {
-        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.plain || a.sending.is_some())
+    }
+
+    pub fn take_plain(&mut self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.plain = true; }
     }
 
     pub fn give(&self, plain: Plain) {
