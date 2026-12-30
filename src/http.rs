@@ -1093,11 +1093,10 @@ async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, 
         let keeps = |level: &Level| stays(level, came.1, came.2);
         Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, came.0), stream, keeps, cx))
     }).await?, stream, came)?;
-    let Some(going) = going else { return Some((level, short::Went::Sent(true))) };
-    Some((level, going.await))
+    Some((level, match going { Ok(going) => going.await, Err(stays) => short::Went::Sent(stays) }))
 }
 
-fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started, texts): ShortAsked<'f>) -> Option<(&'a Level, Option<short::Going<'f>>)> {
+fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started, texts): ShortAsked<'f>) -> Option<(&'a Level, Result<short::Going<'f>, bool>)> {
     let from = (*addrs.1, *addrs.2, requests, *started, buf.len());
     let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg));
     let short::Answered { server, level, asked, left, size } = match found {
@@ -1105,26 +1104,27 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
         short::Found::Scripted(server, level, records, asked) => {
             let named = (asked.path, asked.host, &server.name[..]);
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
+            return Some((level, Ok(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
         short::Found::Proxied(server, level, direct, asked) => {
             let host = asked.host;
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, Some(direct.pass(level, (buf, host, &addrs.2.0), stream, move || stays(level, requests, connected), log)?)))
+            return Some((level, Ok(direct.pass(level, (buf, host, &addrs.2.0), stream, move || stays(level, requests, connected), log)?)))
         }
     };
+    let stays = !asked.close;
     let log = move || asked.log((server, level), (&size, None), from, |severity, msg| tell(level, severity, msg));
     if left.is_empty() && !stream.buffered() {
         crate::shm::count(Stat::Requests);
         log();
-        return Some((level, None))
+        return Some((level, Err(stays)))
     }
-    Some((level, Some(Box::pin(async move {
+    Some((level, Ok(Box::pin(async move {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
         phase.writing();
         let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
         log();
-        short::Went::Sent(written)
+        short::Went::Sent(written && stays)
     }))))
 }
 
@@ -1187,14 +1187,17 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
-            if let Some((level, sent)) = answered {
+            if let Some((level, stays)) = answered {
                 drop(ahead);
                 recycle(std::mem::take(&mut buf));
-                fresh = None;
-                if !sent || shutting() {
+                let busy = fresh.take();
+                if !stays || shutting() {
                     let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
+                    if !lingers && stream.is_plain() { return }
+                    let _held = (busy.unwrap_or_else(Busy::new), Counted::new(Stat::Writing));
                     return Box::pin(close(&mut stream, lingers.then(|| lingering(level)))).await;
                 }
+                drop(busy);
                 if level.tcp_nodelay && !nodelay { nodelay = matches!(stream.socket(|s| s.set_tcp_nodelay(true)), Some(Ok(()))); }
                 (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
                 continue 'requests;
