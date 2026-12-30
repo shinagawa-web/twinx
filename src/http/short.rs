@@ -28,7 +28,9 @@ const WATCHED_LENGTHS: u64 = {
 
 const PASSED_ONCE: &[&str] = &["content-type", "content-length", "last-modified", "etag", "expires", "connection", "keep-alive", "date", "server", "x-pad"];
 
-const GIVEN_ONCE: &[&str] = &["content-type", "content-length", "cache-control"];
+const GIVEN_ONCE: &[&str] = &["content-type", "content-length", "status", "location", "cache-control", "last-modified", "etag", "expires"];
+
+const GIVEN_AWAY: &[&str] = &["transfer-encoding", "connection", "keep-alive", "date", "server", "x-pad"];
 
 thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) } }
 
@@ -39,7 +41,7 @@ pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) 
 pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
-pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8> }
+pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
 
 #[derive(Debug)]
 enum Bit { Text(Vec<u8>), Host, Addr, Forwarded }
@@ -89,7 +91,13 @@ pub enum Found<'a, 'b> { Answered(Answered<'a, 'b>), Proxied(&'a Server, &'a Lev
 
 pub type Sides<'a> = (SocketAddr, SocketAddr, &'a crate::vars::Texts);
 
-struct Made { rest: usize, body: usize, length: usize }
+struct Made { status: u16, rest: usize, body: usize, length: usize, more: Option<Box<More>> }
+
+struct Came { at: usize, owed: crate::fastcgi::Sizes, over: bool }
+
+struct Written { status: u16, at: usize, length: Option<usize> }
+
+struct More { content: Vec<u8>, came: Came, at: usize, length: Option<usize> }
 
 impl Asked<'_> {
     pub fn log(&self, (server, level): (&Server, &Level), (size, passed): (&Size, Option<Passed>), (local, peer, requests, started, length): (SocketAddr, (SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
@@ -199,10 +207,6 @@ impl Ahead {
     pub fn start(&self) -> Instant { self.start }
 }
 
-fn own(name: &[u8]) -> bool {
-    name.len() > 2 && name[..2].eq_ignore_ascii_case(b"x-") && !name.eq_ignore_ascii_case(b"x-pad") && !(name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-"))
-}
-
 fn named_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
     let colon = line.iter().position(|&c| c == b':')?;
     Some((&line[..colon], spaces_off(&line[colon + 1..])))
@@ -221,6 +225,11 @@ fn lines(mut rest: &[u8]) -> impl Iterator<Item = &[u8]> {
         rest = &rest[end + 2..];
         Some(line)
     })
+}
+
+fn number(text: &[u8]) -> Option<usize> {
+    let plain = (1..=15).contains(&text.len()) && text.iter().all(u8::is_ascii_digit) && (text.len() == 1 || text[0] != b'0');
+    plain.then(|| text.iter().fold(0, |n, c| n * 10 + usize::from(c - b'0')))
 }
 
 fn stop(text: &[u8]) -> Option<usize> {
@@ -368,12 +377,12 @@ impl Direct {
         let mut text = crate::stream::buffer();
         self.asking(buf, (host, peer), &mut text)?;
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
-        let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { rest, body: answer.len() - rest, length: answer.len() - rest });
-        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size), text, stream, answered, (stays, log))))
+        let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
+        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size), text, stream, answered, (stays, || None, log))))
     }
 }
 
-async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), mut text: Vec<u8>, stream: &mut Stream, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, log): (impl Fn() -> bool, impl Fn(&Size, Passed))) -> Went {
+async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), mut text: Vec<u8>, stream: &mut Stream, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
     let (_busy, mut phase, begun, mut waited) = (Busy::new(), Phase::default(), crate::clock::tick_instant(), false);
     phase.writing();
     let taken = match conn {
@@ -400,7 +409,11 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     }
     let took = crate::clock::since(start);
     text.clear();
-    let Some(made) = answered(&answer, &mut text).filter(|_| stays()) else {
+    let ready = answered(&answer, &mut text).filter(|_| stays()).and_then(|made| {
+        let r = match made.more { Some(_) => Some(Box::new(asked()?)), None => None };
+        Some((made, r))
+    });
+    let Some((mut made, r)) = ready else {
         #[cfg(test)]
         PASSED.set((PASSED.get().0, PASSED.get().1 + 1));
         recycle(text);
@@ -409,6 +422,12 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     };
     #[cfg(test)]
     PASSED.set((PASSED.get().0 + 1, PASSED.get().1));
+    if let Some((more, r)) = made.more.take().zip(r) {
+        drop(held);
+        let sent = Box::pin(more.pass((up, conn, tag), (level, &r), (&text, answer, made.status), stream, (start, took, [made.length, went]), log)).await;
+        recycle(text);
+        return Went::Sent(sent)
+    }
     up.put(conn, up.peers[0].addr.clone(), tag);
     drop(held);
     let parts = [&text[..], &answer[made.rest..]];
@@ -418,8 +437,8 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
         written => written,
     };
     let head = pace.sent.min(text.len() + answer.len() - made.rest - made.body);
-    let size = Size { status: if written.is_none() && pace.sent == 0 { LEFT } else { 200 }, head, body: pace.sent - head };
-    log(&size, Passed { addr: up.addr_text(0), status: 200, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] });
+    let size = Size { status: if written.is_none() && pace.sent == 0 { LEFT } else { made.status }, head, body: pace.sent - head };
+    log(&size, Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] });
     recycle(text);
     recycle(answer);
     Went::Sent(written == Some(true))
@@ -435,7 +454,7 @@ impl Records {
         let to = !p.unix && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
         if !ours || !to { return None }
         let params = crate::params::Ready::of(&level.fastcgi_param, &crate::vars::Files::of(level, ""), level.fastcgi_pass_request_headers)?;
-        Some(Records { up: up.clone(), params, server: server_line(level).as_bytes(), after: kept_alive(level).into() })
+        Some(Records { up: up.clone(), params, server: server_line(level).as_bytes(), after: kept_alive(level).into(), first: level.fastcgi_buffer_size, most: level.fastcgi_buffers.0 * level.fastcgi_buffers.1, chunked: level.chunked, absolute: level.absolute_redirect })
     }
 
     fn asking(&self, buf: &[u8], (path, host, server_name): (&str, &str, &str), (local, peer, texts): Sides<'_>, to: &mut Vec<u8>) -> Option<()> {
@@ -447,76 +466,120 @@ impl Records {
         self.params.write(&crate::params::Line { path, target, line, host, server_name, headers, local, peer, texts }, to)
     }
 
-    fn content(answer: &[u8], to: &mut Vec<u8>) -> Option<()> {
-        let mut rest = answer;
-        loop {
-            let (kind, content, total) = crate::fastcgi::next(rest).ok()??;
-            match kind {
-                crate::fastcgi::STDOUT => to.extend_from_slice(&rest[content]),
-                crate::fastcgi::END_REQUEST => return (total == rest.len()).then_some(()),
-                _ => return None,
+    fn content(answer: &[u8], to: &mut Vec<u8>) -> Option<Came> {
+        let mut came = Came { at: 0, owed: (0, 0), over: false };
+        while came.owed == (0, 0) {
+            let rest = &answer[came.at..];
+            let record = crate::fastcgi::next(rest).ok()?;
+            if let Some((len, pad)) = crate::fastcgi::stdout(rest) {
+                let end = 8 + len.min(rest.len() - 8);
+                let next = end + pad.min(rest.len() - end);
+                to.extend_from_slice(&rest[8..end]);
+                came.owed = (len + 8 - end, pad + end - next);
+                came.at += next;
+                continue
             }
-            rest = &rest[total..];
+            if rest.get(1) == Some(&crate::fastcgi::STDERR) { return None }
+            let Some((_, _, total)) = record else { break };
+            if total != rest.len() { return None }
+            came.over = true;
+            break
         }
+        Some(came)
     }
 
     fn length(answer: &[u8], at: usize) -> Option<usize> {
         let (mut rest, mut out, mut length) = (answer, 0, 0);
-        while let Some((crate::fastcgi::STDOUT, content, total)) = crate::fastcgi::next(rest).ok()? {
-            if out < at { length = rest.len().checked_sub(content.start + at - out)?; }
-            out += content.len();
-            rest = &rest[total..];
+        while let Some((len, pad)) = crate::fastcgi::stdout(rest) {
+            if out < at { length = rest.len().checked_sub(8 + at - out)?; }
+            out += len;
+            rest = rest.get(8 + len + pad..).unwrap_or_default();
         }
         Some(length)
     }
 
     fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<Made> {
         let mut content = crate::stream::buffer();
-        let body = Records::content(answer, &mut content).and_then(|()| self.written(&content, to));
-        let at = content.len();
-        recycle(content);
-        let body = body?;
-        Some(Made { rest: answer.len(), body, length: Records::length(answer, at - body)? })
+        let written = Records::content(answer, &mut content).and_then(|came| self.written(&content, came.over, to).map(|w| (came, w)));
+        let Some((came, w)) = written else { recycle(content); return None };
+        let (status, body, length) = (w.status, content.len() - w.at, Records::length(answer, w.at)?);
+        let more = if came.over { recycle(content); None } else { Some(Box::new(More { content, came, at: w.at, length: w.length })) };
+        Some(Made { status, rest: answer.len(), body, length, more })
     }
 
-    fn written(&self, head: &[u8], to: &mut Vec<u8>) -> Option<usize> {
-        let (mut rest, mut seen, mut ctype, mut length) = (head, 0u32, None, None);
+    fn written(&self, head: &[u8], over: bool, to: &mut Vec<u8>) -> Option<Written> {
+        let (mut rest, mut seen, mut ctype, mut length, mut status, mut moved) = (head, 0u32, None, None, None, false);
         while !rest.starts_with(b"\r\n") {
             let end = rest.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
             let line = &rest[..end];
             rest = &rest[end + 2..];
             let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))?;
             let Some(known) = GIVEN_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else {
-                if own(name) { continue }
-                return None
+                if among(GIVEN_AWAY, name) || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-") { return None }
+                continue
             };
             if seen & 1 << known != 0 { return None }
             seen |= 1 << known;
-            match known { 0 => ctype = Some(value).filter(|v| !v.is_empty()), 1 => length = Some(value), _ => {} }
+            match known {
+                0 => ctype = Some(value).filter(|v| !v.is_empty()).map(Some)?,
+                1 => length = Some(number(value)?),
+                2 => status = Some(number(value.get(..3)?)? as u16),
+                3 if self.absolute && value.starts_with(b"/") => return None,
+                3 => moved = true,
+                _ => {}
+            }
         }
-        let (ctype, body) = (ctype?, &rest[2..]);
-        let mut size = [0; 20];
-        let size = digits(&mut size, body.len() as u64);
-        if body.is_empty() || length.is_some_and(|l| l != size) { return None }
-        join(to, &[b"HTTP/1.1 200 OK\r\n", self.server]);
+        let (at, body) = (head.len() - rest.len() + 2, &rest[2..]);
+        let status = status.unwrap_or(if moved { 302 } else { 200 });
+        let bare = matches!(status, 204 | 304);
+        if !(200..600).contains(&status) || matches!(status, 206 | 408 | 416 | 444 | 494..=499) || at + 8 > self.first { return None }
+        if bare && !(over && body.is_empty() && length.is_none()) || over && (length.is_some_and(|l| l != body.len()) || body.len() > self.most) { return None }
+        let told = length.or(over.then_some(body.len()));
+        if told.is_none() && !self.chunked { return None }
+        if status == 200 { join(to, &[b"HTTP/1.1 200 OK\r\n"]) } else { join(to, &[b"HTTP/1.1 ", digits(&mut [0; 20], status as u64), b" ", reason(status).as_bytes(), b"\r\n"]) }
+        join(to, &[self.server]);
         crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
-        join(to, &[b"Content-Type: ", ctype, b"\r\nContent-Length: ", size, b"\r\n", &self.after]);
-        for (name, value) in lines(head).filter_map(named_line) {
-            if name.eq_ignore_ascii_case(b"content-type") || name.eq_ignore_ascii_case(b"content-length") { continue }
-            join(to, &[name, b": ", value, b"\r\n"]);
+        if let Some(ctype) = ctype { join(to, &[b"Content-Type: ", ctype, b"\r\n"]); }
+        match told {
+            Some(n) if !bare => join(to, &[b"Content-Length: ", digits(&mut [0; 20], n as u64), b"\r\n"]),
+            None => join(to, &[b"Transfer-Encoding: chunked\r\n"]),
+            _ => {}
         }
-        join(to, &[b"\r\n", body]);
-        Some(body.len())
+        join(to, &[&self.after]);
+        for (name, value) in lines(head).filter_map(named_line).filter(|(name, _)| !among(&GIVEN_ONCE[..3], name)) { join(to, &[name, b": ", value, b"\r\n"]); }
+        join(to, &[b"\r\n"]);
+        if over { join(to, &[body]); }
+        Some(Written { status, at, length })
     }
 
-    pub fn pass<'f>(&'f self, level: &'f Level, (buf, found, sides): (&[u8], (&str, &str, &str), Sides<'_>), stream: &'f mut Stream, stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
+    pub fn pass<'f>(&'f self, level: &'f Level, (buf, found, sides): (&[u8], (&str, &str, &str), Sides<'_>), stream: &'f mut Stream, (stays, asked): (impl Fn() -> bool + 'f, impl Fn() -> Option<Request> + 'f), log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let tag = level as *const Level as usize;
         let mut text = crate::stream::buffer();
         let Some(conn) = self.asking(buf, found, sides, &mut text).filter(|()| self.up.uncounted()).and_then(|()| self.up.take_for(&self.up.peers[0].addr, tag, false)) else {
             recycle(text);
             return None
         };
-        Some(Box::pin(passed((&self.up, Some(conn), self.up.held(0), tag), (level, Some(level.fastcgi_read_timeout), level.fastcgi_buffer_size), text, stream, |answer, to| self.answered(answer, to), (stays, log))))
+        Some(Box::pin(passed((&self.up, Some(conn), self.up.held(0), tag), (level, Some(level.fastcgi_read_timeout), level.fastcgi_buffer_size), text, stream, |answer, to| self.answered(answer, to), (stays, asked, log))))
+    }
+}
+
+impl More {
+    async fn pass(self: Box<Self>, (up, conn, tag): (&Arc<Upstream>, Conn, usize), (level, r): (&Level, &Request), (head, mut answer, status): (&[u8], Vec<u8>, u16), stream: &mut Stream, (start, took, [after, went]): (Instant, Duration, [usize; 2]), log: impl Fn(&Size, Passed)) -> bool {
+        let More { content, came, at, length } = *self;
+        let (addr, before) = (up.peers[0].addr.clone(), answer.len() - after);
+        answer.drain(..came.at);
+        let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new(after as u64)), before: before as u64, start };
+        let home = Some((up.clone(), addr.clone(), tag));
+        let stderr = stderr_log(level, r, &format!("fastcgi://{}", addr.with_uri("")));
+        let stdout = crate::fastcgi::Stdout::new(conn, (answer, came.owed), level.fastcgi_read_timeout, (home, stderr), Some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before));
+        let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: content, end: at, length, chunked: false, rate: 0, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes: fastcgi_sizes(level, true), coder: None, part: None, to: Some(("fastcgi".into(), addr, String::new())), store: None, raw: Some(raw) };
+        let mut resp = Response { status, fastcgi: true, upstream_time: Some(vec![[None; 3]]), upstream_bytes: Some(vec![[0; 3]]), ..Response::default() };
+        let ending = |_: &Response, to: &mut Vec<u8>| { to.extend_from_slice(b"0\r\n\r\n"); Vec::new() };
+        let (written, (bytes, _), _) = super::pass(stream, Box::new(rest), &mut resp, (head, length.is_none()), Pace::new(0, 0, 0), (level, r), (None, ending)).await;
+        let whole = resp.upstream_time.iter().flatten().find_map(|t| t[2]).map_or_else(|| crate::clock::since(start), |t| Duration::from_millis(t as u64));
+        let [length, received, _] = resp.upstream_bytes.iter().flatten().next().map_or([after, before + after, 0], |b| b.map(|n| n as usize));
+        log(&Size { status: resp.status, head: bytes.min(head.len()), body: bytes.saturating_sub(head.len()) }, Passed { addr: up.addr_text(0), status, times: [Duration::ZERO, took, whole], bytes: [length, received, went] });
+        written && resp.cut.is_none()
     }
 }
 
@@ -669,13 +732,17 @@ pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, bu
 }
 
 pub fn told(config: &Config, (listen, local, peer): (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), (buf, version): (&[u8], &str), tell: impl FnOnce(&Request)) {
-    let Ok((_, _, mut r)) = route(config, listen, *local, &crate::vars::text(buf)) else { return };
+    if let Some(r) = request(config, (listen, local, peer), (buf, version)) { tell(&r) }
+}
+
+pub fn request(config: &Config, (listen, local, peer): (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), (buf, version): (&[u8], &str)) -> Option<Request> {
+    let (_, _, mut r) = route(config, listen, *local, &crate::vars::text(buf)).ok()?;
     r.line.truncate(r.line.len() - version.len());
     r.line.push_str(version);
     if version == "HTTP/3.0" { r.server_name = server(config, *listen, true, r.host.as_deref(), &Steps::default()).0.name.clone(); }
     r.peer.set(peer.0);
     r.shared = std::rc::Rc::new(crate::vars::Shared { number: peer.1, ..Default::default() });
-    tell(&r);
+    Some(r)
 }
 
 pub fn listens(config: &Config, listen: SocketAddr, tls: bool) -> bool {
@@ -1726,14 +1793,56 @@ mod tests {
             assert!(got.ends_with(" GMT\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: keep-alive\r\nX-One: 1\r\nCache-Control: no-cache\r\nx-one: 2\r\n\r\nok"), "{got}");
         }
         for (from, to) in [
-            ("X-One", "Status"), ("X-One", "Set-Cookie"), ("X-One", "Location"), ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad"), ("X-One", "ETag"), ("X-One", "X_One"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \u{e9}"), ("X-One: 1\r", "X-One: 1"),
-            ("X-One: 1", "Content-Length: 3"), ("X-One: 1", "Content-Length: 02"), ("X-One: 1", "Cache-Control: a"), ("text/html", ""), ("Content-type: text/html\r\n", ""), ("\r\n\r\nok", "\r\n\r\n"), ("\r\n\r\nok", ""), ("X-One", "\r\nX-One"),
+            ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad"), ("X-One", "Date"), ("X-One", "Server"), ("X-One", "Connection"), ("X-One", "Transfer-Encoding"), ("X-One", "X_One"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \u{e9}"), ("X-One: 1\r", "X-One: 1"),
+            ("X-One: 1", "Content-Length: 3"), ("X-One: 1", "Content-Length: 02"), ("X-One: 1", "Cache-Control: a"), ("X-One: 1", "ETag: a\r\nETag: b"), ("X-One: 1", "Location: /a"), ("X-One: 1", "Location: a\r\nLocation: b"), ("text/html", ""), ("\r\n\r\nok", ""),
+            ("X-One: 1", "Status: 4"), ("X-One: 1", "Status: abc"), ("X-One: 1", "Status: 100"), ("X-One: 1", "Status: 206"), ("X-One: 1", "Status: 416"), ("X-One: 1", "Status: 444"), ("X-One: 1", "Status: 499"), ("X-One: 1", "Status: 600"), ("X-One: 1", "Status: 204"), ("X-One: 1", "Status: 304"),
         ] {
             assert_eq!(records(&config).answered(&told(&SCRIPT.replacen(from, to, 1)), &mut Vec::new()).map(|m| m.rest), None, "{to}");
         }
-        for answer in [&whole[..whole.len() - 1], &whole[..whole.len() - 16], &[&whole[..], b"x"].concat(), &[record(7, b"x"), whole.clone()].concat(), &[&[2], &whole[1..]].concat(), b""] {
+        for answer in [&whole[..9], &[&whole[..], b"x"].concat(), &[record(7, b"x"), whole.clone()].concat(), &[&[2], &whole[1..]].concat(), b""] {
             assert!(records(&config).answered(answer, &mut Vec::new()).is_none());
         }
+        for (lines, answer) in [("fastcgi_buffer_size 64;", &whole), ("fastcgi_buffer_size 512; fastcgi_buffers 3 512; fastcgi_busy_buffers_size 512;", &told(&SCRIPT.replace("ok", &"o".repeat(1600)))), ("chunked_transfer_encoding off;", &whole[..whole.len() - 16].to_vec())] {
+            let tight = built(&RECORDS.replace("LINES", lines));
+            assert!(records(&tight).answered(answer, &mut Vec::new()).is_none(), "{lines}");
+            assert!(records(&config).answered(answer, &mut Vec::new()).is_some(), "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_fastcgi_answer_with_any_plain_header_or_status_is_short() {
+        let config = built(&RECORDS.replace("LINES", "server_tokens off;"));
+        for (answer, line, rest) in [
+            ("Status: 404 Gone Away\r\nContent-Type: a/b\r\n\r\nno", "404 Not Found", "Content-Type: a/b\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nno"),
+            ("Set-Cookie: a=1\r\nstatus: 503\r\nSet-Cookie:  b=2 \r\n\r\nno", "503 Service Temporarily Unavailable", "Content-Length: 2\r\nConnection: keep-alive\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\nno"),
+            ("Location: http://a/b\r\n\r\n", "302 Moved Temporarily", "Content-Length: 0\r\nConnection: keep-alive\r\nLocation: http://a/b\r\n\r\n"),
+            ("Location: a\r\nStatus: 201\r\n\r\n", "201 Created", "Content-Length: 0\r\nConnection: keep-alive\r\nLocation: a\r\n\r\n"),
+            ("Status: 299\r\nExpires: 0\r\nPragma: no-cache\r\nETag: \"e\"\r\nVary: *\r\n\r\n", "299 ", "Content-Length: 0\r\nConnection: keep-alive\r\nExpires: 0\r\nPragma: no-cache\r\nETag: \"e\"\r\nVary: *\r\n\r\n"),
+            ("\r\nok", "200 OK", "Content-Length: 2\r\nConnection: keep-alive\r\n\r\nok"),
+            ("Status: 204\r\nX-A: 1\r\n\r\n", "204 No Content", "Connection: keep-alive\r\nX-A: 1\r\n\r\n"),
+        ] {
+            let mut to = Vec::new();
+            let made = records(&config).answered(&told(answer), &mut to).unwrap();
+            let got = String::from_utf8(to).unwrap();
+            assert!(made.more.is_none() && line.starts_with(&made.status.to_string()) && got.starts_with(&format!("HTTP/1.1 {line}\r\nServer: twinx\r\nDate: ")) && got.ends_with(&format!(" GMT\r\n{rest}")), "{got}");
+        }
+        let moved = told("Location: /a\r\n\r\n");
+        assert!(records(&built(&RECORDS.replace("LINES", "absolute_redirect off;"))).answered(&moved, &mut Vec::new()).is_some());
+    }
+
+    #[test]
+    fn a_fastcgi_answer_that_goes_on_is_short_from_the_end_of_its_head() {
+        let config = built(&RECORDS.replace("LINES", ""));
+        let whole = told(SCRIPT);
+        let head = SCRIPT.len() - 2;
+        for (cut, body, over, owed) in [(8 + head, 0, false, true), (8 + head + 1, 1, false, true), (whole.len() - 16, 2, false, false), (whole.len() - 1, 2, false, false), (whole.len(), 2, true, false)] {
+            let mut to = Vec::new();
+            let made = records(&config).answered(&whole[..cut], &mut to).unwrap();
+            assert_eq!((made.body, made.length, made.more.is_none()), (body, cut - 8 - head, over), "{cut}");
+            assert_eq!(made.more.as_ref().is_some_and(|m| m.came.owed != (0, 0)), owed, "{cut}");
+            assert_eq!(String::from_utf8(to).unwrap().contains("Transfer-Encoding: chunked\r\nConnection"), !over);
+        }
+        assert!(records(&config).answered(&whole[..8 + head - 1], &mut Vec::new()).is_none());
     }
 
     #[test]
@@ -1752,7 +1861,7 @@ mod tests {
             let _task = crate::clock::spawn_local(serving(config.clone(), stream, false, (address(), address(), (address(), 0)), Busy::new()));
             let (mut other, mut shorts, mut first) = (None, Vec::new(), None);
             let whole = told(SCRIPT);
-            for pieces in [vec![&whole[..]], vec![&whole], vec![&whole[..30], &whole[30..]], vec![&whole[..whole.len() - 16], &whole[whole.len() - 16..]], vec![&told(&SCRIPT.replace("X-One", "Set-Cookie"))], vec![&whole]] {
+            for pieces in [vec![&whole[..]], vec![&whole], vec![&whole[..30], &whole[30..]], vec![&whole[..whole.len() - 16], &whole[whole.len() - 16..]], vec![&told(&SCRIPT.replace("X-One", "X-Pad"))], vec![&whole]] {
                 client.write_all(ASKED.as_bytes()).await.unwrap();
                 if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
                 let other = other.as_mut().unwrap();
@@ -1768,7 +1877,7 @@ mod tests {
                 assert!(other.try_read(&mut [0; 9]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
                 shorts.push(PASSED.replace((0, 0)));
             }
-            assert_eq!(shorts, [(0, 0), (1, 0), (0, 1), (0, 1), (0, 1), (1, 0)]);
+            assert_eq!(shorts, [(0, 0), (1, 0), (0, 1), (1, 0), (0, 1), (1, 0)]);
             let logged = std::fs::read_to_string(&log).unwrap();
             std::fs::remove_file(&log).unwrap();
             let logged: Vec<_> = logged.lines().collect();
