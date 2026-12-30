@@ -1079,28 +1079,35 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
     requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
 }
 
-async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, &crate::clock::Stamp)) -> Option<(&'a Level, short::Went)> {
-    let keeps = |level: &Level| stays(level, requests, connected);
-    let found = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
-    let short::Answered { level, asked, left, size } = match found {
+type Asking<'a> = (&'a [u8], u64, Instant, &'a crate::clock::Stamp, &'a crate::vars::Texts);
+
+async fn short_answer<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), at: usize, stream: &'f mut Stream, asking: Asking<'f>) -> Option<(&'a Level, short::Went)> {
+    let mut stream = Some(stream);
+    let (level, begun) = std::future::poll_fn(|cx| Poll::Ready(stream.take().and_then(|stream| short_begun(config, addrs, at, stream, asking, cx)))).await?;
+    Some((level, match begun { Ok(went) => went, Err(passing) => passing.await }))
+}
+
+fn short_begun<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), at: usize, stream: &'f mut Stream, (buf, requests, connected, started, texts): Asking<'f>, cx: &mut std::task::Context) -> Option<(&'a Level, Result<short::Went, short::Passing<'f>>)> {
+    let keeps = move |level: &Level| stays(level, requests, connected);
+    let short::Answered { level, asked, left, size } = match short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, buf), stream, keeps, cx)? {
         short::Found::Answered(answered) => answered,
-        short::Found::Proxied(level, direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
+        short::Found::Proxied(level, direct) => return Some((level, Err(direct.pass(level, buf, stream, move || keeps(level))?))),
+        short::Found::Scripted(level, records, server, asked) => return Some((level, Err(records.pass(level, (buf, (server, &asked), (*addrs.1, addrs.2.0, texts)), stream, move || keeps(level))?))),
     };
     let from = (*addrs.2, requests, *started, buf.len());
-    let tell = |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    let tell = move |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
     if left.is_empty() {
         crate::shm::count(Stat::Requests);
         asked.log(level, &size, from, tell);
-        return Some((level, short::Went::Sent(true)))
+        return Some((level, Ok(short::Went::Sent(true))))
     }
-    let rest = async move {
+    Some((level, Err(Box::pin(async move {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
         phase.writing();
         let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
         asked.log(level, &size, from, tell);
-        written
-    };
-    Some((level, short::Went::Sent(Box::pin(rest).await)))
+        short::Went::Sent(written)
+    }))))
 }
 
 fn parted(went: Option<(&Level, short::Went)>) -> (Option<Box<Ahead>>, Option<(&Level, bool)>) {
@@ -1158,7 +1165,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let (ahead, answered) = if shortens && read_on && !in_pieces {
                 lend_timer(&mut timer);
-                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started)).await;
+                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started, &texts)).await;
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
@@ -4430,7 +4437,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         Some(tried) => tried,
         None => { many.resize(up.peers.len(), false); &mut many[..] }
     };
-    let (mut tries, mut timed, mut seen, first) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), crate::clock::tick_instant());
+    let begun = r.shared.ahead.borrow().as_ref().map(|a| a.start());
+    let (mut tries, mut timed, mut seen, first) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), begun.unwrap_or_else(crate::clock::tick_instant));
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, seen: &mut Seen| seen.on(special(status));
@@ -4465,7 +4473,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         seen.begin(up.addr_text(i));
         tries -= 1;
         let disabled = |failed| mark_server(up, i, failed, READING_HEAD, (level, r), url);
-        let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
+        let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up, &mut false) } else { up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn) };
         let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return gave(500, &mut seen) }
@@ -4494,13 +4502,24 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let catches = |text: &[u8]| level.fastcgi_catch_stderr.iter().any(|c| text.windows(crate::vars::raw(c).len()).any(|w| w == &*crate::vars::raw(c)));
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
+        let mut sent = s.ahead.take();
+        if let Some(sent) = sent.as_deref_mut() {
+            seen.start = sent.start;
+            buf = std::mem::take(&mut sent.answer);
+            received = buf.len();
+            wrote.set(sent.went as u64);
+        }
         borrow_timer(&mut s.timer);
         let ended = {
             let Conn { stream, timer, .. } = &mut s;
             let mut read = std::pin::pin!(async {
                 let link = RefCell::new(stream);
                 let mut from = Writing(&link);
-                let went = crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some();
+                if let Some(e) = sent.as_deref_mut().and_then(|sent| sent.failed.take()) { return Err(e) }
+                let went = match &sent {
+                    Some(sent) => sent.went == req.len(),
+                    None => crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some(),
+                };
                 whole = went && !streams && rest.is_none();
                 let (mut sending, mut over) = (!went || rest.is_some() || streams && feeding.is_some(), false);
                 let mut upload = std::pin::pin!(async {
@@ -4509,7 +4528,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     let (Some(u), Some(c)) = (unread.as_mut(), feeding.as_deref_mut()) else { return Ok(()) };
                     Box::pin(stream_stdin(u, c, &mut Writing(&link), level.max_body, (level.fastcgi_send_timeout, &wrote))).await
                 });
-                let asked = Cell::new(None);
+                let asked = Cell::new(sent.as_ref().filter(|_| went).map(|sent| sent.at));
                 let by = || {
                     let from = asked.get().unwrap_or_else(Instant::now);
                     asked.set(Some(from));
