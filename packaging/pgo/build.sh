@@ -28,7 +28,7 @@ in_rust() {
 
 echo "pgo: building with -Cprofile-generate"
 in_rust -v "$work/target-generate:/target" -e CARGO_TARGET_DIR=/target \
-  -e RUSTFLAGS=-Cprofile-generate=/raw -e LLVM_PROFILE_FILE=/tmp/build-%m_%p.profraw \
+  -e "RUSTFLAGS=-Cprofile-generate=/raw -Ctarget-feature=+lse" -e LLVM_PROFILE_FILE=/tmp/build-%m_%p.profraw \
   "$rust_image" cargo build --release --locked --target "$target" ||
   fail "the build with -Cprofile-generate failed"
 
@@ -53,7 +53,7 @@ python3 "$here/check_profile.py" "$work/profile/functions.txt" || fail "the prof
 echo "pgo: building with -Cprofile-use"
 log=$work/use.log
 in_rust -v "$work/target-use:/target" -e CARGO_TARGET_DIR=/target \
-  -e RUSTFLAGS=-Cprofile-use=/profile/merged.profdata \
+  -e "RUSTFLAGS=-Cprofile-use=/profile/merged.profdata -Ctarget-feature=+lse" \
   "$rust_image" cargo build --release --locked --target "$target" -vv > "$log" 2>&1 ||
   { tail -n 200 "$log" >&2; fail "the build with -Cprofile-use failed"; }
 grep -q -- '-Cprofile-use=/profile/merged.profdata' "$log" || fail "the build did not use the profile"
