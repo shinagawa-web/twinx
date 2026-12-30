@@ -1,3 +1,4 @@
+mod kept;
 pub(crate) mod short;
 pub use short::{Ahead, Short};
 
@@ -584,6 +585,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             let (addr, tls, module) = addrs[i];
             match &accepted {
                 Ok(_) => crate::shm::count(Stat::Accepted),
+                Err(e) if kept::gave_way(e) => continue,
                 Err(e) => { tokio::time::sleep(not_accepted(&config, (addr, module), e)).await; continue }
             }
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| TcpStream::from_std(s).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
@@ -4956,8 +4958,11 @@ fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, Path
 }
 
 fn nonblocking(p: &std::path::Path, walk: Option<crate::symlinks::Walk>) -> crate::ofc::Fresh {
-    if let Some(walk) = walk { return walk.open(p, libc::O_RDONLY | libc::O_NONBLOCK) }
-    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
+    let open = || match walk {
+        Some(walk) => walk.open(p, libc::O_RDONLY | libc::O_NONBLOCK),
+        None => std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m))),
+    };
+    open().or_else(|e| if kept::gave_way(&e) { open() } else { Err(e) })
 }
 
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
