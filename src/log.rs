@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub use twinx_engine::log::*;
 
 use crate::conf::Level;
-use crate::vars::{Render, Request, Sent, Template};
+use crate::vars::{Brief, Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct Log {
@@ -241,22 +241,35 @@ thread_local! { static LINE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell:
 impl AccessLog {
     pub fn write(&self, level: &Level, r: &Request, s: &Sent) {
         let skip = self.condition.as_ref().map(|c| c.render(r, s)).is_some_and(|c| c.is_empty() || c == "0");
-        if skip || self.failures.full() { return; }
+        if skip { return }
+        self.pass(|line| self.format.line.log_line(r, s, self.format.escape, line), |severity, text| crate::http::log_lost(level, r, severity, text), |path, line| {
+            let root = if r.shared.root_tested.get() { None } else { untested(&twinx_engine::try_files::dir(level, |t| t.render(r, s))) };
+            root.or_else(|| write_path(level.log_cache.as_deref(), &twinx_engine::try_files::os_path(&path.render(r, s)), line))
+        });
+    }
+
+    pub fn brief(&self) -> bool {
+        let file = matches!(&self.target, Target::File(log) if log.syslog.is_none());
+        file && self.condition.is_none() && self.gzip.is_none() && Brief::knows(&self.format.line)
+    }
+
+    pub fn write_brief(&self, asked: &Brief, tell: impl Fn(&str, &str)) {
+        self.pass(|line| asked.log_line(&self.format.line, self.format.escape, line), tell, |_, _| None);
+    }
+
+    fn pass(&self, fill: impl FnOnce(&mut Vec<u8>), tell: impl Fn(&str, &str), write: impl FnOnce(&Template, &[u8]) -> Option<Lost>) {
+        if self.failures.full() { return }
         let mut line = LINE.take();
         line.clear();
-        self.format.line.log_line(r, s, self.format.escape, &mut line);
+        fill(&mut line);
         line.push(b'\n');
         let buffer = self.buffer.as_ref();
         if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
-        let mut lost = |l| self.failures.note(l, |severity, text| crate::http::log_lost(level, r, severity, text));
+        let mut lost = |l| self.failures.note(l, &tell);
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line, &mut lost),
             (Target::File(file), None) => if let Some(l) = file.put(&line, self.gzip.is_some()) { lost(l) },
-            (Target::Path(path), _) => {
-                let root = if r.shared.root_tested.get() { None } else { untested(&twinx_engine::try_files::dir(level, |t| t.render(r, s))) };
-                let failed = root.or_else(|| write_path(level.log_cache.as_deref(), &twinx_engine::try_files::os_path(&path.render(r, s)), &line));
-                if let Some(l) = failed { lost(l) }
-            }
+            (Target::Path(path), _) => if let Some(l) = write(path, &line) { lost(l) },
         }
         if line.capacity() <= 4096 { LINE.set(line) }
     }

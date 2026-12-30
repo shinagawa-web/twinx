@@ -1072,14 +1072,22 @@ async fn turns(steps: Handover) {
     }
 }
 
-async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, stream: &mut Stream, (buf, requests, connected): (&[u8], u64, Instant)) -> Option<(&'a Level, bool)> {
+async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, &crate::clock::Stamp)) -> Option<(&'a Level, bool)> {
     let keeps = |level: &Level| requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting();
-    let (level, left) = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, listen, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
-    if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
-    let rest = async {
+    let short::Answered { level, asked, left, size } = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
+    let from = (*addrs.2, requests, *started, buf.len());
+    let tell = |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    if left.is_empty() {
+        crate::shm::count(Stat::Requests);
+        asked.log(level, &size, from, tell);
+        return Some((level, true))
+    }
+    let rest = async move {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
         phase.writing();
-        write_all(stream, &left, send_timeout(level)).await
+        let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
+        asked.log(level, &size, from, tell);
+        written
     };
     Some((level, Box::pin(rest).await))
 }
@@ -1130,7 +1138,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, listen, at, &mut stream, (&buf, requests, connected)).await {
+            if shortens && read_on && !in_pieces && let Some((level, sent)) = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started)).await {
                 recycle(std::mem::take(&mut buf));
                 fresh = None;
                 if !sent || shutting() {
