@@ -5326,6 +5326,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let pace = {
         let size = |t: &Template| if t.0.is_empty() { 0 } else { crate::conf::size(&t.value(r, &Sent::default())).unwrap_or(0) };
         let rate = if resp.unbuffered { 0 } else { r.shared.limit_rate.get().unwrap_or_else(|| size(&level.limit_rate)) };
+        if rate != 0 { stream.paced(); }
         Pace::new(rate, size(&level.limit_rate_after), r.started.sec)
     };
     stream.sending(|| Answering::new(level, r));
