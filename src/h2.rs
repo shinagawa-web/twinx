@@ -4100,6 +4100,29 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_file_over_http2_is_handed_on_after_its_first_piece() {
+        let _busy = serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), vec![b'x'; 100_000]).unwrap();
+        let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        for (set, pipe, want) in [("", LARGE_PIPE, vec![(32768, 67232)]), ("limit_rate 100m;", LARGE_PIPE, vec![]), ("", PIPE, vec![])] {
+            let text = format!("events {{ }} http {{ access_log off; server {{ listen 127.0.0.1:1; http2 on; root {}; {set} }} }}", dir.display());
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+            let handed = std::cell::RefCell::new(Vec::new());
+            let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+            crate::stream::block_on(async {
+                let (taken, sent) = sending(0);
+                let asked = Asked::Text(b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n".to_vec());
+                let tell = |part: Part| { taken.add(part.data.len()); if let Some(plain) = &part.plain { handed.borrow_mut().push((part.data.len(), plain.left())); } };
+                exchanging(config, (asked, super::header_block), (None, || {}), (at, at, (at, 1), None), origin, (tell, pipe), sent).await;
+            });
+            assert_eq!(handed.into_inner(), want, "{set} {pipe}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_file_with_nothing_to_read_leaves_no_head() {
         let (plain, following, _, path) = plain_file("empty", 100_000);
         std::fs::File::create(&path).unwrap();
