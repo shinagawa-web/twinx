@@ -1085,7 +1085,7 @@ async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, 
         short::Found::Proxied(level, direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
     };
     let from = (*addrs.2, requests, *started, buf.len());
-    let tell = |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    let tell = |severity: &str, msg: &str| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg));
     if left.is_empty() {
         crate::shm::count(Stat::Requests);
         asked.log(level, &size, from, tell);
