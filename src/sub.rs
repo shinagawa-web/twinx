@@ -269,4 +269,43 @@ mod tests {
         assert_eq!(m.replace(b"abab", false, |i| { asked.push(i); vec![b'0' + i as u8] }), b"0101");
         assert_eq!(asked, [0, 1]);
     }
+
+    #[test]
+    fn streams_the_same_as_a_plain_scan_over_windows() {
+        let long = [vec![b'l'; 299], b"m".to_vec()].concat();
+        let (mut body, mut at) = (vec![b'.'; 3 * WINDOW], 0);
+        for gap in (1..).take_while(|gap| gap * 300 < 2 * WINDOW) {
+            at += gap;
+            if at + 300 > body.len() { break; }
+            let word: &[u8] = if gap % 3 == 0 { &long } else { b"NeedlE" };
+            body[at..at + word.len()].copy_from_slice(word);
+            at += word.len();
+        }
+        for start in [WINDOW - 6, WINDOW, 2 * WINDOW - 3] { body[start..start + 12].copy_from_slice(b"needleNEEDLE"); }
+        for patterns in [vec![b"needle".to_vec()], vec![long.clone()], vec![b"needle".to_vec(), long.clone()], vec![b"needle".to_vec(), b"lm".to_vec()]] {
+            let pairs: Vec<_> = patterns.into_iter().enumerate().map(|(i, p)| (p, i)).collect();
+            for once in [false, true] {
+                let want = plain(&pairs, &body, once);
+                for size in [1, 5, 299, 300, 4096, WINDOW + 1, body.len()] {
+                    let values = (0..pairs.len()).map(|i| format!("<{i}>").into_bytes()).collect();
+                    let (mut s, mut out) = (Streaming::new(Box::new(Matches::new(pairs.clone()).unwrap()), values, once), Vec::new());
+                    for piece in body.chunks(size) { s.push(piece, &mut out); }
+                    s.end(&mut out);
+                    assert!(out == want, "{} patterns, once {once}, pieces of {size}", pairs.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_value_takes_the_match_away() {
+        for patterns in [&[b"ab".to_vec()][..], &[b"ab".to_vec(), b"xyz".to_vec()]] {
+            let new = || Matches::new(patterns.iter().cloned().zip(0..).collect()).unwrap();
+            assert_eq!(new().replace(b"1aB2Ab3", false, |_| Vec::new()), b"123");
+            let (mut s, mut out) = (Streaming::new(Box::new(new()), vec![Vec::new(); 2], false), Vec::new());
+            for piece in [&b"1a"[..], b"B2", b"A", b"b3"] { s.push(piece, &mut out); }
+            s.end(&mut out);
+            assert_eq!(out, b"123");
+        }
+    }
 }
