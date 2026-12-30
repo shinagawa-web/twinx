@@ -23,7 +23,7 @@ pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct) }
 #[derive(Debug)]
 pub struct Direct { up: Arc<Upstream>, host: Vec<u8>, server: &'static [u8], after: Vec<u8> }
 
-pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Conn, pub phase: Phase, _held: crate::upstream::Held }
+pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bool, start: Instant, pub phase: Phase, _held: crate::upstream::Held }
 
 impl std::fmt::Debug for Ahead {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Ahead") }
@@ -126,13 +126,12 @@ fn put(tcp: &mut TcpStream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> 
 }
 
 impl Ahead {
-    pub fn taken(self, tag: usize, up: &Arc<Upstream>) -> Option<Conn> {
-        (self.tag == tag && Arc::ptr_eq(&self.up, up)).then_some(self.conn)
+    pub fn taken(self, tag: usize, up: &Arc<Upstream>, waited: &mut bool) -> Option<Conn> {
+        *waited |= self.waited;
+        self.conn.filter(|_| self.tag == tag && Arc::ptr_eq(&self.up, up))
     }
 
-    pub fn start(&self) -> Option<Instant> {
-        self.conn.ahead.as_ref().map(|sent| sent.start)
-    }
+    pub fn start(&self) -> Instant { self.start }
 }
 
 fn named_line(line: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -212,21 +211,27 @@ impl Direct {
         Some(answer.len() - body)
     }
 
-    fn kept(&self, tag: usize) -> Option<Conn> {
-        if !self.up.uncounted() { return None }
-        self.up.take_for(&self.up.peers[0].addr, tag, false).filter(|c| matches!(c.stream, Stream::Tcp(_)))
-    }
-
     pub fn pass<'f>(&'f self, level: &'f Level, buf: &'f [u8], stream: &'f mut Stream, stays: impl Fn() -> bool + 'f) -> Option<Pin<Box<dyn Future<Output = Went> + 'f>>> {
-        let tag = level as *const Level as usize;
-        let conn = self.kept(tag)?;
-        Some(Box::pin(self.passed((conn, tag), level, buf, stream, stays)))
+        let up = &self.up;
+        if !up.uncounted() { return None }
+        let (tag, held) = (level as *const Level as usize, up.held(0));
+        let conn = up.take_for(&up.peers[0].addr, tag, false);
+        if conn.is_none() && !up.crowded() { return None }
+        Some(Box::pin(self.passed((conn, held, tag), level, buf, stream, stays)))
     }
 
-    async fn passed(&self, (mut conn, tag): (Conn, usize), level: &Level, buf: &[u8], stream: &mut Stream, stays: impl Fn() -> bool) -> Went {
-        let (up, _busy, mut phase) = (&self.up, Busy::new(), Phase::default());
-        let held = up.held(0);
+    async fn passed(&self, (conn, held, tag): (Option<Conn>, crate::upstream::Held, usize), level: &Level, buf: &[u8], stream: &mut Stream, stays: impl Fn() -> bool) -> Went {
+        let (up, _busy, mut phase, begun, mut waited) = (&self.up, Busy::new(), Phase::default(), crate::clock::tick_instant(), false);
         phase.writing();
+        let taken = match conn {
+            None => up.take_in_turn(&up.peers[0].addr, tag, false, &mut waited).await,
+            conn => conn,
+        };
+        let ahead = |conn, phase, held| Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held }));
+        let mut conn = match taken {
+            Some(conn) if matches!(conn.stream, Stream::Tcp(_)) => conn,
+            other => return ahead(other, phase, held),
+        };
         let mut text = crate::stream::buffer();
         self.asking(buf, &mut text);
         let (start, mut failed) = (crate::clock::tick_instant(), None);
@@ -249,7 +254,7 @@ impl Direct {
             PASSED.set((PASSED.get().0, PASSED.get().1 + 1));
             recycle(text);
             conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
-            return Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, phase, _held: held }))
+            return ahead(Some(conn), phase, held)
         };
         #[cfg(test)]
         PASSED.set((PASSED.get().0 + 1, PASSED.get().1));
@@ -848,6 +853,65 @@ mod tests {
                 let logged = std::fs::read_to_string(&log).unwrap();
                 assert!(logged.contains("recv() failed (104: Connection reset by peer) while reading response header from upstream"), "{logged}");
                 std::fs::remove_file(log).unwrap();
+            }
+        });
+    }
+
+    async fn crowded(backend: &tokio::net::TcpListener, up: &Arc<Upstream>) -> (Conn, TcpStream) {
+        let mut opened = Vec::new();
+        for _ in 0..3 {
+            let conn = Conn::new(Stream::Tcp(TcpStream::connect(backend.local_addr().unwrap()).await.unwrap()), Instant::now());
+            opened.push((conn, backend.accept().await.unwrap().0));
+        }
+        let addr = &up.peers[0].addr;
+        let given = opened.pop().unwrap();
+        for (conn, _) in opened { up.put(conn, addr.clone(), 0); }
+        while up.take_for(addr, 0, false).is_some() {}
+        given
+    }
+
+    #[test]
+    fn a_request_on_the_short_path_waits_a_turn_for_a_kept_connection() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            for comes in ["in time", "closed", "never", "reset once asked"] {
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let config = built(&PASSES.replace("LINES", "").replace("keepalive 2", "keepalive 1").replace("127.0.0.1:9", &backend.local_addr().unwrap().to_string()));
+                let (level, up) = (&config.servers[0].locations[0].level, direct(&config).up.clone());
+                let mut client = TcpStream::connect(backend.local_addr().unwrap()).await.unwrap();
+                let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);
+                let _others = up.held(0);
+                assert!(direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true).is_none());
+                let (conn, mut other) = crowded(&backend, &up).await;
+                let port = other.peer_addr().unwrap();
+                PASSED.set((0, 0));
+                let mut passing = direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true).unwrap();
+                assert!(passing.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())).is_pending());
+                if comes == "closed" { drop(other); up.put(conn, up.peers[0].addr.clone(), 0); }
+                else if comes == "never" { drop((conn, other)); }
+                else {
+                    up.put(conn, up.peers[0].addr.clone(), 0);
+                    let answers = async {
+                        let mut asked = Vec::new();
+                        while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
+                        assert_eq!(asked, b"GET / HTTP/1.1\r\nHost: b\r\n\r\n");
+                        if comes == "in time" { other.write_all(ANSWER.as_bytes()).await.unwrap(); Some(other) } else { None }
+                    };
+                    let (went, _other) = tokio::join!(passing, answers);
+                    if comes == "in time" {
+                        assert!(matches!(went, Went::Sent(true)));
+                        let mut got = Vec::new();
+                        while !got.ends_with(b"\r\n\r\nok") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                        let kept = up.take_for(&up.peers[0].addr, 0, false).unwrap();
+                        assert_eq!((kept.stream.tcp().unwrap().local_addr().unwrap(), PASSED.get()), (port, (1, 0)));
+                    } else {
+                        let (Went::Ahead(ahead), mut waited) = (went, false) else { panic!("{comes}") };
+                        assert!(ahead.taken(level as *const Level as usize, &up, &mut waited).is_some_and(|c| c.ahead.is_some()) && waited);
+                    }
+                    continue
+                }
+                let (Went::Ahead(ahead), mut waited) = (passing.await, false) else { panic!("{comes}") };
+                assert!(ahead.taken(level as *const Level as usize, &up, &mut waited).is_none() && waited, "{comes}");
             }
         });
     }

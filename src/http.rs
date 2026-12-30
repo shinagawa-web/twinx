@@ -7201,8 +7201,8 @@ fn pooled(level: &Level) -> bool {
     !(level.scgi || level.uwsgi)
 }
 
-fn asked_ahead(r: &Request, tag: usize, up: &Arc<Upstream>) -> Option<Conn> {
-    r.shared.ahead.take()?.taken(tag, up)
+fn asked_ahead(r: &Request, tag: usize, up: &Arc<Upstream>, waited: &mut bool) -> Option<Conn> {
+    r.shared.ahead.take()?.taken(tag, up, waited)
 }
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
@@ -7355,7 +7355,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         None => { many.resize(up.peers.len(), false); &mut many[..] }
     };
     let (mut addrs, mut statuses, mut times, mut bytes) = no_tries();
-    let begun = r.shared.ahead.borrow().as_ref().and_then(|a| a.start());
+    let begun = r.shared.ahead.borrow().as_ref().map(|a| a.start());
     let (limit, first, mut failed) = (level.proxy_next_upstream_tries, begun.unwrap_or_else(crate::clock::tick_instant), "error");
     let mut tries = if limit > 0 { up.tries().min(limit) } else { up.tries() };
     let streams = pass_body && unread.is_some();
@@ -7386,7 +7386,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake, before) = {
-            let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
+            let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up, &mut waited) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             let before = taken.as_ref().and_then(|c| c.ahead.as_ref()).map(|a| a.start);
             (taken, cached, handshake, before)
