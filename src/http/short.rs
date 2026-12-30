@@ -70,10 +70,10 @@ impl Short {
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
     }
 
-    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
+    fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         match self {
-            Short::Text(text) => text.write(tcp, cx),
-            Short::Files(files) => files.write(level, asked, tcp, cx),
+            Short::Text(text) => text.write(stream, cx),
+            Short::Files(files) => files.write(level, asked, stream, cx),
         }
     }
 }
@@ -97,8 +97,8 @@ fn added(level: &Level, code: u16) -> Option<String> {
     Some(lines + "\r\n")
 }
 
-fn put(tcp: &mut TcpStream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> {
-    match Pin::new(tcp).poll_write(cx, answer) {
+fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> {
+    match Pin::new(stream).poll_write(cx, answer) {
         Poll::Ready(Ok(n)) if n > 0 => Some(answer[n..].to_vec()),
         _ => None,
     }
@@ -163,9 +163,16 @@ impl Text {
         std::mem::replace(&mut self.streamed.lock().unwrap().0, i64::MIN) != i64::MIN
     }
 
-    fn write(&self, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
-        let answer = &self.dated().1;
-        Some((put(tcp, cx, answer)?, Size { status: self.code, head: self.text_at, body: answer.len() - self.text_at }))
+    fn write(&self, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
+        let kept = self.dated();
+        let size = Size { status: self.code, head: self.text_at, body: kept.1.len() - self.text_at };
+        if let Stream::Tcp(_) = stream { return Some((put(stream, cx, &kept.1)?, size)) }
+        ROOM.with_borrow_mut(|room| {
+            room.clear();
+            room.extend_from_slice(&kept.1);
+            drop(kept);
+            Some((put(stream, cx, room)?, size))
+        })
     }
 }
 
@@ -185,7 +192,7 @@ impl Files {
         })
     }
 
-    fn write(&self, level: &Level, asked: &Asked, tcp: &mut TcpStream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
+    fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         if asked.path.ends_with('/') { return None }
         let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
         let (file, meta) = match &level.open_file_cache {
@@ -201,7 +208,7 @@ impl Files {
                 room.resize(head + meta.len() as usize, 0);
                 file.read_exact_at(&mut room[head..], 0).ok()?;
             }
-            Some((put(tcp, cx, room)?, Size { status: 200, head, body: room.len() - head }))
+            Some((put(stream, cx, room)?, Size { status: 200, head, body: room.len() - head }))
         })
     }
 
@@ -224,10 +231,10 @@ impl Files {
 }
 
 pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Answered<'a, 'b>> {
-    let Stream::Tcp(tcp) = stream else { return None };
-    let (level, short, asked) = found(config, listen, header_buffer, buf)?;
+    let tls = match stream { Stream::Tcp(_) => false, Stream::Server(..) => true, _ => return None };
+    let (level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
     if !keeps(level) { return None }
-    let (left, size) = short.write(level, &asked, tcp, cx)?;
+    let (left, size) = short.write(level, &asked, stream, cx)?;
     Some(Answered { level, asked, left, size })
 }
 
@@ -238,15 +245,16 @@ pub fn told(config: &Config, (listen, local, peer): (&SocketAddr, &SocketAddr, &
     tell(&r);
 }
 
-pub fn listens(config: &Config, listen: SocketAddr) -> bool {
-    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.ssl && !on.proxy_protocol)
+pub fn listens(config: &Config, listen: SocketAddr, tls: bool) -> bool {
+    !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| on.ssl == tls && !on.proxy_protocol)
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-fn found<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+fn found<'a, 'b>(config: &'a Config, (listen, tls): (SocketAddr, bool), header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
     if buf.len() > header_buffer { return None }
     let asked = asked(buf)?;
-    let (_, level, short) = placed(config, (listen, false), asked.path, asked.host)?;
+    let (server, level, short) = placed(config, (listen, false), asked.path, asked.host)?;
+    if tls && server.level.ssl_verify_client > 0 { return None }
     if matches!(short, Short::Text(_)) && (asked.head || asked.dot) { return None }
     Some((level, short, asked))
 }
@@ -391,7 +399,7 @@ mod tests {
 
     fn taken(http: &str, asked: &str) -> bool {
         let config = built(http);
-        listens(&config, address()) && found(&config, address(), config.servers[0].level.header_buffer, asked.as_bytes()).is_some()
+        listens(&config, address(), false) && found(&config, (address(), false), config.servers[0].level.header_buffer, asked.as_bytes()).is_some()
     }
 
     #[test]
@@ -704,6 +712,113 @@ mod tests {
                 for name in ["short", "usual"] { std::fs::remove_file(dir.join(name)).unwrap(); }
                 for usual in [false, true] { logged(&config("none", usual), &ASKED.replace("/ ", path), ends(true).await, 1).await; }
                 assert_eq!((log("short").lines().count(), log("short")), (1, log("usual")));
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn over_tls(config: &Arc<Config>, name: &str, (client, server): (TcpStream, TcpStream)) -> (Stream, tokio::task::JoinHandle<()>) {
+        let task = crate::clock::spawn_local(serving(config.clone(), server, true, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+        let tls = crate::tls::client((true, true, [true, true]), None, None).unwrap();
+        let client = crate::tls::connect(client, ("127.0.0.1".parse().unwrap(), Some(name)), Duration::from_secs(5), &tls).await.unwrap();
+        (client, task)
+    }
+
+    fn built_for_tls(protocol: &str, http: &str) -> Arc<Config> {
+        let dir = crate::tls::tests::dir();
+        Arc::new(built(&format!("ssl_protocols {protocol}; ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem; {http}", dir.display())))
+    }
+
+    #[test]
+    fn a_request_over_tls_takes_the_short_path_but_not_where_a_client_certificate_counts() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for protocol in ["TLSv1.2", "TLSv1.3"] {
+                for (verify, sni, host, want, short) in [
+                    ("off", "a", "a", "one", true), ("off", "a", "b", "two", true), ("off", "b", "none", "one", true),
+                    ("optional", "a", "b", "421", false), ("optional", "b", "b", "two", false), ("optional", "b", "a", "one", true), ("optional_no_ca", "b", "b", "two", false), ("on", "b", "b", "400", false),
+                ] {
+                    let config = built_for_tls(protocol, &format!("ssl_client_certificate {}/c.pem; server {{ listen 80 ssl; server_name a; location / {{ return 200 one; }} }} server {{ listen 80 ssl; server_name b; ssl_verify_client {verify}; location / {{ return 200 two; }} }}", crate::tls::tests::dir().display()));
+                    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                    let (mut client, _task) = over_tls(&config, sni, (client, listener.accept().await.unwrap().0)).await;
+                    client.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+                    let mut got = Vec::new();
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                    let got = String::from_utf8(got).unwrap();
+                    assert!(got.starts_with(&format!("HTTP/1.1 {want} ")) || got.ends_with(&format!("\r\n\r\n{want}")), "{protocol} {verify} {sni} {host} {got}");
+                    let used = config.servers.iter().any(|s| matches!(s.locations[0].level.short.as_deref(), Some(Short::Text(text)) if text.answer.lock().unwrap().0 != i64::MIN));
+                    assert_eq!(used, short, "{protocol} {verify} {sni} {host}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_answer_over_tls_that_does_not_fit_at_once_is_sent_whole_and_once() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: Vec<u8> = (0..32768u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("f"), &body).unwrap();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (protocol, lines) in [("TLSv1.2", ""), ("TLSv1.3", ""), ("TLSv1.3", "ssl_buffer_size 1k;")] {
+                let config = built_for_tls(protocol, &format!("server {{ listen 80 ssl; {lines} root {0}; location / {{ access_log {0}/log; }} }}", dir.display()));
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(2048).unwrap();
+                let client = socket.connect(listener.local_addr().unwrap()).await.unwrap();
+                let server = listener.accept().await.unwrap().0;
+                socket2::SockRef::from(&server).set_send_buffer_size(4096).unwrap();
+                let (mut client, task) = over_tls(&config, "a", (client, server)).await;
+                for _ in 0..3 {
+                    client.write_all(ASKED.replace("/ ", "/f ").as_bytes()).await.unwrap();
+                    let (mut got, mut head) = (Vec::new(), None);
+                    while head.is_none_or(|at| got.len() < at + body.len()) {
+                        assert!(client.read_buf(&mut got).await.unwrap() > 0);
+                        head = got.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4);
+                    }
+                    assert!(got[head.unwrap()..] == body, "{protocol} {lines}");
+                }
+                client.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(rest.is_empty());
+                task.await.unwrap();
+            }
+        });
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.lines().count() == 9 && log.lines().all(|l| l.contains(" 200 32768 ")), "{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_answer_that_tls_took_but_could_not_send_is_under_send_timeout() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), vec![b'x'; 32768]).unwrap();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for protocol in ["TLSv1.2", "TLSv1.3"] {
+                let config = built_for_tls(protocol, &format!("server {{ listen 80 ssl; root {0}; location / {{ access_log {0}/{protocol}; send_timeout 100ms; }} }}", dir.display()));
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(2048).unwrap();
+                let client = socket.connect(listener.local_addr().unwrap()).await.unwrap();
+                let server = listener.accept().await.unwrap().0;
+                socket2::SockRef::from(&server).set_send_buffer_size(4096).unwrap();
+                let (mut client, task) = over_tls(&config, "a", (client, server)).await;
+                let asked = Instant::now();
+                client.write_all(ASKED.replace("/ ", "/f ").as_bytes()).await.unwrap();
+                while std::fs::read(dir.join(protocol)).unwrap().is_empty() {
+                    assert!(asked.elapsed() < Duration::from_secs(10), "{protocol}");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert!(asked.elapsed() >= Duration::from_millis(50), "{protocol} {:?}", asked.elapsed());
+                drop(client);
+                task.await.unwrap();
             }
         });
         std::fs::remove_dir_all(&dir).unwrap();
