@@ -1223,7 +1223,7 @@ impl Parts {
     }
 
     fn len(&self) -> usize {
-        self.first.iter().chain(&self.rest).map(|p| p.data.len()).sum()
+        self.first.iter().chain(&self.rest).map(|p| p.data.len() + p.plain.as_ref().map_or(0, |f| f.left() as usize)).sum()
     }
 }
 
@@ -1242,6 +1242,8 @@ struct Turns {
     reading: crate::stream::Bell,
     sending: Arc<std::sync::OnceLock<crate::http::Answering>>,
 }
+
+const FILE_PIECE: usize = 98304;
 
 enum Next { Part(Part), Reset(u32), Over }
 
@@ -1274,8 +1276,9 @@ impl Turns {
             };
             self.started.set(true);
             let len = part.data.len();
-            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum();
-            let mut out = Vec::with_capacity(room);
+            let mut plain = part.plain;
+            let room = part.hints.iter().chain(part.head.as_ref().map(|h| &h.0)).map(Vec::len).chain((len > 0).then_some(len)).map(framed).sum::<usize>();
+            let mut out = Vec::with_capacity(room + plain.as_ref().map_or(0, |f| { let left = f.left() as usize; framed(left) - left.saturating_sub(FILE_PIECE) }));
             let mut payload = len + part.hints.iter().map(Vec::len).sum::<usize>();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = part.head {
@@ -1293,22 +1296,45 @@ impl Turns {
             count.add(out.len(), payload);
             let ended = part.ended;
             drop(part.data);
-            let (mut left, mut untold, mut out) = (out.len(), len, [out.into()]);
-            while left > 0 {
-                let wrote = match self.within(send.write_chunks(&mut out), left, buffer).await {
-                    Some(Ok(wrote)) => wrote.bytes,
-                    Some(Err(_)) => return,
-                    None => {
-                        let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
-                        if let Some(sending) = self.sending.get() { sending.timed_out(named); }
-                        return
-                    }
-                };
-                left -= wrote;
-                let told = wrote.min(untold);
-                untold -= told;
-                if told > 0 { taken.add(told); }
+            if let Some(plain) = &plain {
+                let before = out.len();
+                varint(&mut out, DATA);
+                varint(&mut out, plain.left());
+                count.add(out.len() - before, 0);
             }
+            let (mut untold, mut ahead) = (len, out.len());
+            loop {
+                if let Some(plain) = &mut plain {
+                    if let Some(code) = self.reset.take() { let _ = send.reset(code.into()); return }
+                    let n = if plain.gone() { 0 } else { plain.read(&mut out, FILE_PIECE) };
+                    if n == 0 { let _ = send.reset(INTERNAL_ERROR.into()); return }
+                    count.add(n, n);
+                    plain.sent(0, buffer);
+                }
+                let unread = plain.as_ref().map_or(0, |f| f.left() as usize);
+                let (mut left, mut chunks) = (out.len(), [out.into()]);
+                while left > 0 {
+                    let wrote = match self.within(send.write_chunks(&mut chunks), left + unread, buffer).await {
+                        Some(Ok(wrote)) => wrote.bytes,
+                        Some(Err(_)) => return,
+                        None => {
+                            let _ = send.reset(GENERAL_PROTOCOL_ERROR.into());
+                            if let Some(sending) = self.sending.get() { sending.timed_out(named); }
+                            return
+                        }
+                    };
+                    left -= wrote;
+                    let told = wrote.min(untold);
+                    untold -= told;
+                    if told > 0 { taken.add(told); }
+                    let head = wrote.min(ahead);
+                    ahead -= head;
+                    if let Some(plain) = &plain { plain.sent(wrote - head, buffer); }
+                }
+                if unread == 0 { break }
+                out = Vec::with_capacity(unread.min(FILE_PIECE));
+            }
+            if let Some(plain) = plain { plain.finish(); }
             match ended {
                 Some(Ended::Whole(_)) => return,
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
@@ -2292,6 +2318,92 @@ mod tests {
             assert_eq!(off.max_receive_segments(), wrapped().max_receive_segments());
             assert_eq!(off.local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
         });
+    }
+
+    #[derive(Debug)]
+    struct Recorded(Arc<dyn quinn::AsyncUdpSocket>, Arc<std::sync::Mutex<Vec<(usize, Option<usize>)>>>);
+
+    impl quinn::AsyncUdpSocket for Recorded {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            self.0.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+            self.1.lock().unwrap().push((transmit.contents.len(), transmit.segment_size));
+            self.0.try_send(transmit)
+        }
+
+        fn poll_recv(&self, cx: &mut std::task::Context, bufs: &mut [std::io::IoSliceMut<'_>], meta: &mut [quinn::udp::RecvMeta]) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.poll_recv(cx, bufs, meta)
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            self.0.max_transmit_segments()
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            self.0.max_receive_segments()
+        }
+
+        fn may_fragment(&self) -> bool {
+            self.0.may_fragment()
+        }
+    }
+
+    fn sends_of_a_long_answer(gso: bool) -> (usize, Vec<(usize, Option<usize>)>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let sends = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut system = 0;
+        crate::stream::block_on(async {
+            let socket = udp("127.0.0.1:0".parse().unwrap(), false, true, [None; 2]).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).unwrap(), gso);
+            system = socket.max_transmit_segments();
+            let mut config = quinn::ServerConfig::with_crypto(quic_of(tls, false).0);
+            config.transport_config(Arc::new(transport(1 << 20, std::time::Duration::from_secs(75))));
+            let server = quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(config), Arc::new(Recorded(socket, sends.clone())), Arc::new(quinn::TokioRuntime)).unwrap();
+            let at = server.local_addr().unwrap();
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let serving = async {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                let mut stream = conn.open_uni().await.unwrap();
+                stream.write_all(&vec![b'x'; 8 << 20]).await.unwrap();
+                stream.finish().unwrap();
+                conn.closed().await;
+            };
+            let asking = async {
+                let conn = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+                let read = conn.accept_uni().await.unwrap().read_to_end(8 << 20).await.unwrap();
+                assert_eq!(read.len(), 8 << 20);
+                conn.close(0u32.into(), b"");
+            };
+            tokio::join!(serving, asking);
+        });
+        let sends = std::mem::take(&mut *sends.lock().unwrap());
+        (system, sends)
+    }
+
+    #[test]
+    fn a_send_with_quic_gso_holds_up_to_44_datagrams_and_fits_one_udp_payload() {
+        let (system, sends) = sends_of_a_long_answer(true);
+        let datagrams = |s: &(usize, Option<usize>)| s.1.map_or(1, |size| s.0.div_ceil(size));
+        let most = sends.iter().map(datagrams).max().unwrap();
+        assert!(sends.iter().all(|s| s.0 <= 65507));
+        assert_eq!(most, system.min(44));
+        assert!(system == 1 || sends.iter().any(|s| s.1 == Some(1452)));
+        assert!(sends_of_a_long_answer(false).1.iter().all(|s| s.1.is_none() && s.0 <= 1452));
     }
 
     fn quic_of(tls: rustls::ServerConfig, early: bool) -> Quic {

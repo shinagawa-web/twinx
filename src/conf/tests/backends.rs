@@ -97,6 +97,16 @@ fn fastcgi_header_and_store_directives_are_kept_apart_from_proxy() {
 }
 
 #[test]
+fn a_param_that_only_hides_a_header_is_left_out_when_empty() {
+    for kind in ["fastcgi", "scgi", "uwsgi"] {
+        let c = build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; {kind}_param HTTP_A ''; {kind}_param HTTP_B $arg_b; {kind}_param HTTP_ ''; {kind}_param C ''; {kind}_param HTTP_D d; {kind}_param E '' if_not_empty; location / {{ {kind}_pass 127.0.0.1:8081; }} }} }}")).unwrap();
+        let level = &c.servers[0].locations[0].level;
+        let set = match kind { "fastcgi" => &level.fastcgi_param, "scgi" => &level.scgi_param, _ => &level.uwsgi_param };
+        assert_eq!(set.iter().map(|p| (p.0.as_str(), p.2)).collect::<Vec<_>>(), [("HTTP_A", true), ("HTTP_B", false), ("HTTP_", false), ("C", false), ("HTTP_D", false), ("E", true)], "{kind}");
+    }
+}
+
+#[test]
 fn scgi_pass_and_its_params() {
     let c = build_text("http { server { listen 127.0.0.1:8080; scgi_param A $uri; scgi_param A2 b; \
         location /a { scgi_pass 127.0.0.1:8081; scgi_pass_request_headers off; } location /b { scgi_pass $arg_b; scgi_param B 1 if_not_empty; } location /c { scgi_pass 127.0.0.1:8081; proxy_pass http://127.0.0.1:8082; } } }").unwrap();
