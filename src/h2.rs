@@ -810,7 +810,7 @@ pub(crate) fn data_frames(out: &mut Vec<u8>, to: &Within, len: usize, mut read: 
     true
 }
 
-struct Shorts { config: Arc<Config>, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), header_buffer: usize, answered: Vec<u32> }
+struct Shorts { config: Arc<Config>, addrs: (SocketAddr, SocketAddr, (SocketAddr, u64)), header_buffers: (usize, usize), answered: Vec<u32> }
 
 #[derive(Default)]
 struct Open {
@@ -1154,7 +1154,7 @@ impl Connection {
     fn short(&mut self, sid: u32, asked: &Block, length: usize) -> bool {
         let Some(shorts) = &mut self.shorts else { return false };
         let started = crate::clock::Stamp::now();
-        let Some((level, short, asked)) = crate::http::short::found_h2(&shorts.config, shorts.addrs.0, shorts.header_buffer, (asked.fields(), asked.bytes.len())) else { return false };
+        let Some((level, short, asked)) = crate::http::short::found_h2(&shorts.config, shorts.addrs.0, shorts.header_buffers, (asked.fields(), asked.bytes.len())) else { return false };
         let window = self.window.min(self.send - (WAITING * self.streams.len()) as i64);
         let Ok(window) = usize::try_from(window) else { return false };
         if self.out.capacity() == 0 { self.out = buffer(); }
@@ -1422,7 +1422,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
     let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), finished: Vec::new(), turn: WAITING, requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None };
     if crate::http::short::over_h2(&config, addrs.0) {
-        c.shorts = Some(Shorts { config: config.clone(), addrs: (addrs.0, addrs.1, addrs.2), header_buffer: crate::http::default_server(&config, addrs.0).level.header_buffer, answered: Vec::new() });
+        let own = &crate::http::default_server(&config, addrs.0).level;
+        c.shorts = Some(Shorts { config: config.clone(), addrs: (addrs.0, addrs.1, addrs.2), header_buffers: (own.header_buffer, own.large_header_buffers.1), answered: Vec::new() });
     }
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
