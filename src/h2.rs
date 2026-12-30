@@ -748,7 +748,9 @@ pub(crate) fn fixed_block(head: &[u8]) -> Option<Vec<u8>> {
     answer_head(head).map(|(status, headers)| header_block(status, &headers))
 }
 
-struct Shorts { config: Arc<Config>, listen: SocketAddr, header_buffer: usize }
+pub(crate) fn request_text(fields: &Block) -> Option<Vec<u8>> {
+    request_of(fields.fields(), true, b"HTTP/1.1", true, false).map(|head| match head.asked { Asked::Fields(fields) => fields.text(), Asked::Text(text) => text })
+}
 
 #[derive(Default)]
 struct Open {
@@ -759,7 +761,7 @@ struct Open {
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
-    short: Option<Arc<crate::http::short::Text>>,
+    short: Option<Block>,
     widened: bool,
     chunk: usize,
     body_timeout: Duration,
@@ -921,7 +923,7 @@ struct Connection {
     untold: Vec<u32>,
     budget: usize,
     goes_on: bool,
-    shorts: Option<Shorts>,
+    shorts: Option<(usize, usize)>,
 }
 
 impl Connection {
@@ -1078,13 +1080,14 @@ impl Connection {
         let (fields, error) = match done { Err(code) if dropped && !refused => (Block::default(), Some(code)), done => (done.map(|()| decoder.fields)?, None) };
         if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
-        let short = self.shorts.as_ref().filter(|_| ended && !dropped).and_then(|s| crate::http::short::found_h2(&s.config, s.listen, s.header_buffer, (fields.fields(), fields.bytes.len())).cloned());
-        let head = if dropped || short.is_some() { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true, false) };
+        let shortens = self.shorts.is_some() && ended && !dropped;
+        let head = if dropped || shortens { None } else { request_of(fields.fields(), ended, b"HTTP/2.0", true, false) };
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| h.chunked);
         let head = head.map(|h| (h.asked, h.made, h.authority));
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
         self.payload += block.len() as u64;
+        let short = shortens.then_some(fields);
         self.streams.insert(sid, Open { send: self.window, recv: self.preread, at_once: head.is_none() && short.is_none(), short, head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
         self.ready.push(sid);
         error.map_or(Ok(()), Err)
@@ -1325,7 +1328,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
     let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false };
     if crate::http::short::over_h2(&config, addrs.0) {
-        c.shorts = Some(Shorts { config: config.clone(), listen: addrs.0, header_buffer: crate::http::default_server(&config, addrs.0).level.header_buffer });
+        let own = &crate::http::default_server(&config, addrs.0).level;
+        c.shorts = Some((own.header_buffer, own.large_header_buffers.1));
     }
     frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
@@ -1346,12 +1350,15 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
         for (sid, bad) in std::mem::take(&mut c.ready).into_iter().map(|sid| (sid, false)).chain(bad) {
             let Some(s) = c.streams.get_mut(&sid) else { continue };
             if s.bad && !bad { continue }
-            if let Some(short) = s.short.take() {
-                (s.reading, s.chunk) = (Some(Reading::Discarded), short.chunk);
-                crate::shm::count(crate::shm::Stat::Requests);
-                let (block, data) = short.block_and_text();
-                let _ = tx.send((sid, s.exchange, Told::Answer(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() })));
-                continue
+            if let Some((fields, header_buffers)) = s.short.take().zip(c.shorts) {
+                if let Some((chunk, (block, data))) = crate::http::short::answer_h2(&config, &addrs, header_buffers, &fields, (s.number, s.block)) {
+                    (s.reading, s.chunk) = (Some(Reading::Discarded), chunk);
+                    crate::shm::count(crate::shm::Stat::Requests);
+                    let _ = tx.send((sid, s.exchange, Told::Answer(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() })));
+                    continue
+                }
+                let head = request_of(fields.fields(), true, b"HTTP/2.0", true, false);
+                (s.at_once, s.head) = (head.is_none(), head.map(|h| (h.asked, h.made, h.authority)));
             }
             let (request, made, authority, taker) = match s.head.take().filter(|_| !bad) {
                 Some((asked, made, authority)) => (asked, made, authority, s.taker.take()),
@@ -4121,7 +4128,7 @@ mod tests {
     #[test]
     fn a_plain_file_over_http2_is_handed_on_after_its_first_piece() {
         let _busy = serving_on();
-        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("twinx-h2-handed-on-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x"), vec![b'x'; 100_000]).unwrap();
         let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -4221,6 +4228,65 @@ mod tests {
                 assert_eq!(config.servers[0].locations.iter().any(|l| matches!(l.level.short.as_deref(), Some(crate::http::Short::Text(text)) if text.sent_over_h2())), short, "{want:?}");
             }
         });
+    }
+
+    #[test]
+    fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
+        let _busy = serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-h2-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        for (name, len) in [("empty", 0), ("a.html", 5), ("b", PIPE), ("c", PIPE + 1)] { std::fs::write(dir.join(name), vec![b'x'; len]).unwrap(); }
+        crate::stream::block_on(async {
+            let addr: SocketAddr = "0.0.0.0:80".parse().unwrap();
+            let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+            let get = |sid, method: &str, path: &str| framed(HEADERS, END_HEADERS | END_STREAM, sid, &[&[0x86, 2][..], &text(method), &[4], &text(path), &[1], &text("h:81"), &[0x0f, 36], &text(" http://r/\"")].concat());
+            let served = async |usual: bool, lines: &str, sent: Vec<u8>| {
+                let log = dir.join("log");
+                let _ = std::fs::remove_file(&log);
+                let usual = if usual { "allow all;" } else { "" };
+                let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; server {{ listen 80; http2 on; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+                assert_eq!(config.servers[0].locations.iter().any(|l| l.level.short.is_some()), usual.is_empty());
+                let (ours, mut client) = tokio::io::duplex(1 << 18);
+                client.write_all(&[PREFACE, &framed(SETTINGS, 0, 0, &[]), &sent].concat()).await.unwrap();
+                let mut served = Box::pin(serve(config, Stream::Pipe(ours.into()), Vec::new(), (addr, addr, (addr, 0), None), None));
+                let mut got = Vec::new();
+                for _ in 0..9 {
+                    let _ = crate::stream::at_once(&mut served).await;
+                    while let Some(Ok(1..)) = crate::stream::at_once(client.read_buf(&mut got)).await {}
+                    tokio::task::yield_now().await;
+                }
+                let answers: Vec<_> = frames_in(&got).iter().skip(3).map(|f| {
+                    if f.0 != HEADERS { return (f.0, f.1, f.2, Vec::new(), f.3.clone()) }
+                    let mut table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
+                    let fields = table.decode(&f.3, f.3.len(), (4, 8192)).unwrap();
+                    (f.0, f.1, f.2, fields.into_iter().filter(|f| f.0 != b"date").collect(), Vec::new())
+                }).collect();
+                (answers, std::fs::read_to_string(log).unwrap_or_default())
+            };
+            let window = |size: u32| framed(SETTINGS, 0, 0, &[&[0, 4][..], &size.to_be_bytes()].concat());
+            for lines in ["", "etag off; server_tokens off; add_header X-A 1; keepalive_timeout 5 9;", "open_file_cache max=9; http2_chunk_size 1k; sendfile on;"] {
+                for (sent, logged) in [
+                    (["/empty", "/a.html?a=1", "/b", "/none", "/dir", "/t"].iter().enumerate().flat_map(|(i, path)| get(2 * i as u32 + 1, "GET", path)).collect(), 6),
+                    ([get(1, "HEAD", "/a.html"), get(3, "HEAD", "/t"), get(5, "GET", "/c")].concat(), 3),
+                    ([window(3), get(1, "GET", "/a.html")].concat(), 1),
+                    ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
+                ] {
+                    let (short, usual) = (served(false, lines, sent.clone()).await, served(true, lines, sent).await);
+                    assert_eq!(short, usual, "{lines}");
+                    assert_eq!(short.1.lines().count(), logged, "{lines} {}", short.1);
+                }
+            }
+            let mut told = Vec::new();
+            for usual in [false, true] {
+                let _ = std::fs::remove_file(dir.join("errors"));
+                served(usual, "", get(1, "GET", "/full/a.html")).await;
+                told.push(std::fs::read_to_string(dir.join("errors")).unwrap().split_once("[alert]").unwrap().1.to_string());
+            }
+            assert!(told[0].contains("request: \"GET /full/a.html HTTP/2.0\", host: \"h:81\""), "{}", told[0]);
+            assert_eq!(told[0], told[1]);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
