@@ -759,18 +759,19 @@ pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
     route::on_address(config, &listen, true).is_some() && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
-    let (server, found) = found_fields(config, (listen, false), header_buffer, asked)?;
+pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usize, usize), asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+    let (server, found) = found_fields(config, (listen, false), header_buffers, asked)?;
     http2(config, listen, server).then_some(found)
 }
 
 pub fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])> + Clone, usize)) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
     let named = asked.0.clone().skip_while(|f| f.0.starts_with(b":")).any(|f| f.0.starts_with(b":"));
     if named { return None }
-    found_fields(config, (listen, true), header_buffer, asked).map(|(_, found)| found)
+    found_fields(config, (listen, true), (header_buffer, 0), asked).map(|(_, found)| found)
 }
 
-fn found_fields<'a, 'b>(config: &'a Config, on: (SocketAddr, bool), header_buffer: usize, (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, (&'a Level, &'a Short, Asked<'b>))> {
+fn found_fields<'a, 'b>(config: &'a Config, on: (SocketAddr, bool), (first, large): (usize, usize), (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, (&'a Level, &'a Short, Asked<'b>))> {
+    if size > first.max(large) { return None }
     let (mut own, mut referer, mut agent, mut basic, mut seen, mut count) = ([None; 4], None, None, false, 0u32, 0);
     for (name, value) in fields {
         count += 1;
@@ -796,7 +797,8 @@ fn found_fields<'a, 'b>(config: &'a Config, on: (SocketAddr, bool), header_buffe
     let version = if on.1 { "HTTP/3.0" } else { "HTTP/2.0" };
     let asked = Asked { head: method == b"HEAD", path, dot, host: plain_host(host)?, named: host, target: whole, version, referer, agent, basic, flags: None };
     let (server, level, short) = placed(config, on, &asked)?;
-    (size <= header_buffer.min(server.level.header_buffer) && server.level.ssl_verify_client == 0).then_some((server, (level, short, asked)))
+    let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
+    (fits && server.level.ssl_verify_client == 0).then_some((server, (level, short, asked)))
 }
 
 fn placed<'a>(config: &'a Config, (listen, quic): (SocketAddr, bool), asked: &Asked) -> Option<(&'a Server, &'a Level, &'a Short)> {
