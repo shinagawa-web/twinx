@@ -1079,7 +1079,7 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
     requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
 }
 
-type ShortAsked<'a> = (&'a [u8], u64, Instant, &'a crate::clock::Stamp);
+type ShortAsked<'a> = (&'a [u8], u64, Instant, &'a crate::clock::Stamp, &'a crate::vars::Texts);
 
 async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, came: ShortAsked<'_>) -> Option<(&'a Level, short::Went)> {
     let (level, going) = short_going(config, addrs, std::future::poll_fn(|cx| {
@@ -1090,11 +1090,16 @@ async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, 
     Some((level, going.await))
 }
 
-fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started): ShortAsked<'f>) -> Option<(&'a Level, Option<short::Going<'f>>)> {
+fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started, texts): ShortAsked<'f>) -> Option<(&'a Level, Option<short::Going<'f>>)> {
     let from = (*addrs.1, *addrs.2, requests, *started, buf.len());
     let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg));
     let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
+        short::Found::Scripted(server, level, records, asked) => {
+            let named = (asked.path, asked.host, &server.name[..]);
+            let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
+            return Some((level, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, move || stays(level, requests, connected), log)?)))
+        }
         short::Found::Proxied(server, level, direct, asked) => {
             let host = asked.host;
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
@@ -1171,7 +1176,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let (ahead, answered) = if shortens && read_on && !in_pieces && ssl.as_ref().is_none_or(|s| !s.early) {
                 lend_timer(&mut timer);
-                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started)).await;
+                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started, &texts)).await;
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
@@ -4443,7 +4448,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         Some(tried) => tried,
         None => { many.resize(up.peers.len(), false); &mut many[..] }
     };
-    let (mut tries, mut timed, mut seen, first) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), crate::clock::tick_instant());
+    let begun = r.shared.ahead.borrow().as_ref().map(|a| a.start());
+    let (mut tries, mut timed, mut seen, first) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Seen::new(), begun.unwrap_or_else(crate::clock::tick_instant));
     if let Some(e) = up.missing_points() { log_at(level, r, "emerg", &e, ""); return special(500) }
     let mut hashed = up.hashed(r.peer.get().ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, seen: &mut Seen| seen.on(special(status));
@@ -4478,7 +4484,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         seen.begin(up.addr_text(i));
         tries -= 1;
         let disabled = |failed| mark_server(up, i, failed, READING_HEAD, (level, r), url);
-        let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
+        let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up, &mut false) } else { up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn) };
         let kept = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return gave(500, &mut seen) }
@@ -4507,13 +4513,24 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let catches = |text: &[u8]| level.fastcgi_catch_stderr.iter().any(|c| text.windows(crate::vars::raw(c).len()).any(|w| w == &*crate::vars::raw(c)));
         refused = None;
         let held = level.fastcgi_buffer_size + level.fastcgi_buffers.0 * level.fastcgi_buffers.1;
+        let mut sent = s.ahead.take();
+        if let Some(sent) = sent.as_deref_mut() {
+            seen.start = sent.start;
+            buf = std::mem::take(&mut sent.answer);
+            received = buf.len();
+            wrote.set(sent.went as u64);
+        }
         borrow_timer(&mut s.timer);
         let ended = {
             let Conn { stream, timer, .. } = &mut s;
             let mut read = std::pin::pin!(async {
                 let link = RefCell::new(stream);
                 let mut from = Writing(&link);
-                let went = crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some();
+                if let Some(e) = sent.as_deref_mut().and_then(|sent| sent.failed.take()) { return Err(e) }
+                let went = match &sent {
+                    Some(sent) => sent.went == req.len(),
+                    None => crate::stream::at_once(send_within(&mut from, &req, level.fastcgi_send_timeout, &wrote)).await.transpose()?.is_some(),
+                };
                 whole = went && !streams && rest.is_none();
                 let (mut sending, mut over) = (!went || rest.is_some() || streams && feeding.is_some(), false);
                 let mut upload = std::pin::pin!(async {
@@ -4522,7 +4539,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                     let (Some(u), Some(c)) = (unread.as_mut(), feeding.as_deref_mut()) else { return Ok(()) };
                     Box::pin(stream_stdin(u, c, &mut Writing(&link), level.max_body, (level.fastcgi_send_timeout, &wrote))).await
                 });
-                let asked = Cell::new(None);
+                let asked = Cell::new(sent.as_ref().filter(|_| went).map(|sent| sent.at));
                 let by = || {
                     let from = asked.get().unwrap_or_else(Instant::now);
                     asked.set(Some(from));
