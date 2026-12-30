@@ -1096,8 +1096,9 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
     let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
         short::Found::Proxied(server, level, direct, asked) => {
+            let host = asked.host;
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, Some(direct.pass(level, buf, stream, move || stays(level, requests, connected), log)?)))
+            return Some((level, Some(direct.pass(level, (buf, host, &addrs.2.0), stream, move || stays(level, requests, connected), log)?)))
         }
     };
     let log = move || asked.log((server, level), (&size, None), from, |severity, msg| tell(level, severity, msg));
@@ -1201,7 +1202,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             drop(ahead);
             if begun { phase.reading() }
             let first = buf.is_empty();
-            in_pieces |= !first;
+            in_pieces |= !first && buf.len() != config.servers[at].level.header_buffer;
             if !first && fresh.is_none() { fresh = Some(Busy::new()) }
             let wait = idle.filter(|_| first);
             let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));
