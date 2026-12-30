@@ -641,7 +641,7 @@ impl Text {
     fn write(&self, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         let kept = self.dated();
         let size = Size { status: self.code, head: self.text_at, body: kept.1.len() - self.text_at };
-        if let Stream::Tcp(_) = stream { return Some((put(stream, cx, &kept.1)?, size)) }
+        if stream.is_plain() { return Some((put(stream, cx, &kept.1)?, size)) }
         ROOM.with_borrow_mut(|room| {
             room.clear();
             room.extend_from_slice(&kept.1);
@@ -723,7 +723,7 @@ impl Files {
 thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
 
 pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> {
-    let tls = match stream { Stream::Tcp(_) => false, Stream::Server(..) => true, _ => return None };
+    let tls = match stream { Stream::Tcp(_) | Stream::Fresh(_) => false, Stream::Server(..) => true, _ => return None };
     let (server, level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
     if !keeps(level) { return None }
     if let Short::Proxy(direct) = short { return Some(Found::Proxied(server, level, direct, asked)) }
