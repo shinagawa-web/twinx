@@ -719,7 +719,7 @@ struct Open {
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
-    short: Option<Arc<crate::http::Short>>,
+    short: Option<Arc<crate::http::short::Text>>,
     widened: bool,
     chunk: usize,
     body_timeout: Duration,
@@ -3940,7 +3940,7 @@ mod tests {
                 while let Some(Ok(1..)) = crate::stream::at_once(client.read_buf(&mut got)).await {}
                 let got: Vec<_> = frames_in(&got).iter().skip(3).map(|f| (f.0, f.1, f.2, if f.0 == HEADERS { 0 } else { f.3.len() })).collect();
                 assert_eq!(got, want);
-                assert_eq!(config.servers[0].locations.iter().any(|l| l.level.short.as_ref().is_some_and(|s| s.sent_over_h2())), short, "{want:?}");
+                assert_eq!(config.servers[0].locations.iter().any(|l| matches!(l.level.short.as_deref(), Some(crate::http::Short::Text(text)) if text.sent_over_h2())), short, "{want:?}");
             }
         });
     }
