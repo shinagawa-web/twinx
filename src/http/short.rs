@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
 use super::*;
+use crate::vars::Passed;
 
 const MOST_HEADERS: usize = 32;
 
@@ -31,6 +32,8 @@ impl std::fmt::Debug for Ahead {
 
 pub enum Went { Sent(bool), Ahead(Box<Ahead>) }
 
+pub type Going<'f> = Pin<Box<dyn Future<Output = Went> + 'f>>;
+
 #[derive(Debug)]
 pub struct Text {
     code: u16,
@@ -54,20 +57,21 @@ pub struct Files {
     after: Vec<u8>,
 }
 
-pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]> }
+pub struct Asked<'a> { head: bool, path: &'a str, dot: bool, host: &'a str, host_line: &'a [u8], line: &'a [u8], referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
 
-pub struct Answered<'a, 'b> { pub level: &'a Level, pub asked: Asked<'b>, pub left: Vec<u8>, pub size: Size }
+pub struct Answered<'a, 'b> { pub server: &'a Server, pub level: &'a Level, pub asked: Asked<'b>, pub left: Vec<u8>, pub size: Size }
 
-pub enum Found<'a, 'b> { Answered(Answered<'a, 'b>), Proxied(&'a Level, &'a Direct) }
+pub enum Found<'a, 'b> { Answered(Answered<'a, 'b>), Proxied(&'a Server, &'a Level, &'a Direct, Asked<'b>) }
 
 impl Asked<'_> {
-    pub fn log(&self, level: &Level, size: &Size, (peer, requests, started, length): ((SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
+    pub fn log(&self, (server, level): (&Server, &Level), (size, passed): (&Size, Option<Passed>), (local, peer, requests, started, length): (SocketAddr, (SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
         if level.access_log.is_empty() { return }
         let method = if self.head { "HEAD" } else { "GET" };
         let brief = crate::vars::Brief {
-            method, uri: self.path, target: &self.line[method.len() + 1..self.line.len() - " HTTP/1.1".len()], line: self.line, host: self.host, referer: self.referer, agent: self.agent,
+            method, uri: self.path, target: &self.line[method.len() + 1..self.line.len() - " HTTP/1.1".len()], line: self.line, host: self.host, host_line: self.host_line, referer: self.referer, agent: self.agent,
+            server_name: &server.name, local, tls: self.tls, passed,
             peer: peer.0, number: peer.1, requests, started, length, status: size.status, bytes: size.head + size.body, body: size.body,
         };
         level.access_log.iter().for_each(|log| log.write_brief(&brief, &tell));
@@ -156,7 +160,7 @@ impl Direct {
     fn of(level: &Level) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
-        let ours = level.access_log.is_empty() && level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
+        let ours = level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
             && level.proxy_set_header.iter().all(|h| h.0.eq_ignore_ascii_case("connection") && h.1.fixed() == Some("")) && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && level.proxy_hide_header.is_empty() && level.proxy_pass_header.is_empty() && level.proxy_cache.is_none() && level.proxy_store.is_none()
             && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
@@ -211,16 +215,16 @@ impl Direct {
         Some(answer.len() - body)
     }
 
-    pub fn pass<'f>(&'f self, level: &'f Level, buf: &'f [u8], stream: &'f mut Stream, stays: impl Fn() -> bool + 'f) -> Option<Pin<Box<dyn Future<Output = Went> + 'f>>> {
+    pub fn pass<'f>(&'f self, level: &'f Level, buf: &'f [u8], stream: &'f mut Stream, stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let up = &self.up;
         if !up.uncounted() { return None }
         let (tag, held) = (level as *const Level as usize, up.held(0));
         let conn = up.take_for(&up.peers[0].addr, tag, false);
         if conn.is_none() && !up.crowded() { return None }
-        Some(Box::pin(self.passed((conn, held, tag), level, buf, stream, stays)))
+        Some(Box::pin(self.passed((conn, held, tag), level, buf, stream, (stays, log))))
     }
 
-    async fn passed(&self, (conn, held, tag): (Option<Conn>, crate::upstream::Held, usize), level: &Level, buf: &[u8], stream: &mut Stream, stays: impl Fn() -> bool) -> Went {
+    async fn passed(&self, (conn, held, tag): (Option<Conn>, crate::upstream::Held, usize), level: &Level, buf: &[u8], stream: &mut Stream, (stays, log): (impl Fn() -> bool, impl Fn(&Size, Passed))) -> Went {
         let (up, _busy, mut phase, begun, mut waited) = (&self.up, Busy::new(), Phase::default(), crate::clock::tick_instant(), false);
         phase.writing();
         let taken = match conn {
@@ -248,6 +252,7 @@ impl Direct {
             tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, read = read => failed = read.and_then(Result::err) }
             lend_timer(&mut conn.timer);
         }
+        let took = crate::clock::since(start);
         text.clear();
         let Some(end) = self.answered(&answer, &mut text).filter(|_| stays()) else {
             #[cfg(test)]
@@ -261,11 +266,17 @@ impl Direct {
         up.put(conn, up.peers[0].addr.clone(), tag);
         drop(held);
         let parts = [&text[..], &answer[end..]];
-        let sent = std::future::poll_fn(|cx| Poll::Ready(match poll_parts(stream, cx, &parts) { Poll::Ready(Ok(n)) => n, _ => 0 })).await;
-        let left = if sent == text.len() + answer.len() - end { Vec::new() } else { parts.concat().split_off(sent) };
+        let mut pace = Pace::new(0, 0, 0);
+        let written = match send_now(stream, &parts, &mut pace).await {
+            None => Box::pin(send_the_rest(stream, &parts, &mut pace, send_timeout(level))).await,
+            written => written,
+        };
+        let head = pace.sent.min(text.len());
+        let size = Size { status: if written.is_none() && pace.sent == 0 { LEFT } else { 200 }, head, body: pace.sent - head };
+        log(&size, Passed { addr: up.addr_text(0), status: 200, times: [Duration::ZERO, took, took], bytes: [answer.len() - end, answer.len(), went] });
         recycle(text);
         recycle(answer);
-        Went::Sent(left.is_empty() || write_all(stream, &left, send_timeout(level)).await)
+        Went::Sent(written == Some(true))
     }
 }
 
@@ -400,11 +411,11 @@ thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::
 
 pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> {
     let tls = match stream { Stream::Tcp(_) => false, Stream::Server(..) => true, _ => return None };
-    let (level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
+    let (server, level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
     if !keeps(level) { return None }
-    if let Short::Proxy(direct) = short { return Some(Found::Proxied(level, direct)) }
+    if let Short::Proxy(direct) = short { return Some(Found::Proxied(server, level, direct, asked)) }
     let (left, size) = short.write(level, &asked, stream, cx)?;
-    Some(Found::Answered(Answered { level, asked, left, size }))
+    Some(Found::Answered(Answered { server, level, asked, left, size }))
 }
 
 pub fn told(config: &Config, (listen, local, peer): (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), buf: &[u8], tell: impl FnOnce(&Request)) {
@@ -419,13 +430,13 @@ pub fn listens(config: &Config, listen: SocketAddr, tls: bool) -> bool {
         && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
 }
 
-fn found<'a, 'b>(config: &'a Config, (listen, tls): (SocketAddr, bool), header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
+fn found<'a, 'b>(config: &'a Config, (listen, tls): (SocketAddr, bool), header_buffer: usize, buf: &'b [u8]) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     if buf.len() > header_buffer { return None }
-    let asked = asked(buf)?;
+    let asked = Asked { tls, ..asked(buf)? };
     let (server, level, short) = placed(config, (listen, false), asked.path, asked.host)?;
     if tls && (server.level.ssl_verify_client > 0 || matches!(short, Short::Proxy(_))) { return None }
     if !matches!(short, Short::Files(_)) && (asked.head || asked.dot) { return None }
-    Some((level, short, asked))
+    Some((server, level, short, asked))
 }
 
 fn any_text(config: &Config, socket: (SocketAddr, bool), fits: impl Fn(&Text) -> bool) -> bool {
@@ -487,9 +498,9 @@ fn asked(buf: &[u8]) -> Option<Asked<'_>> {
     let (path, dot, mut rest) = target(rest)?;
     let line = &buf[..buf.len() - rest.len() + " HTTP/1.1".len().min(rest.len())];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
-    let (mut host, mut referer, mut agent, mut seen, mut count) = (None, None, None, 0u32, 0);
+    let (mut host, mut host_line, mut referer, mut agent, mut seen, mut count) = (None, None, None, None, 0u32, 0);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, line, referer, agent }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, host_line: host_line?, line, referer, agent, tls: false }) }
         let colon = rest.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'-')).filter(|&at| at > 0 && rest[at] == b':')?;
         let (name, after) = (&rest[..colon], &rest[colon + 1..]);
         let end = after.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| after[at..].starts_with(b"\r\n"))?;
@@ -505,7 +516,7 @@ fn asked(buf: &[u8]) -> Option<Asked<'_>> {
         if seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         match known {
-            0 => host = Some(plain_host(value.trim_ascii())?),
+            0 => (host, host_line) = (Some(plain_host(value.trim_ascii())?), Some(value.trim_ascii())),
             2 => agent = Some(value.trim_ascii()),
             8 => referer = Some(value.trim_ascii()),
             1 if !value.trim_ascii().eq_ignore_ascii_case(b"keep-alive") => return None,
@@ -747,13 +758,13 @@ mod tests {
 
     #[test]
     fn a_location_that_only_passes_the_request_on_is_short() {
-        for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;"] {
+        for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;", "access_log /dev/null;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
         for lines in [
             "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Connection close;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header X-A;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
-            "proxy_buffering off;", "add_header X-A 1;", "access_log /dev/null;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
+            "proxy_buffering off;", "add_header X-A 1;", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
         ] {
             assert!(!taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
@@ -889,11 +900,11 @@ mod tests {
                 let mut client = TcpStream::connect(backend.local_addr().unwrap()).await.unwrap();
                 let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);
                 let _others = up.held(0);
-                assert!(direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true).is_none());
+                assert!(direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true, |_, _| {}).is_none());
                 let (conn, mut other) = crowded(&backend, &up).await;
                 let port = other.peer_addr().unwrap();
                 PASSED.set((0, 0));
-                let mut passing = direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true).unwrap();
+                let mut passing = direct(&config).pass(level, ASKED.as_bytes(), &mut stream, || true, |_, _| {}).unwrap();
                 assert!(passing.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())).is_pending());
                 if comes == "closed" { drop(other); up.put(conn, up.peers[0].addr.clone(), 0); }
                 else if comes == "never" { drop((conn, other)); }
@@ -1004,11 +1015,11 @@ mod tests {
 
     #[test]
     fn a_log_is_written_on_the_short_path_only_when_each_part_of_its_line_is_known_there() {
-        let taken = |log: &str| taken(&format!("log_format p '$pipe'; log_format k escape=json '$request $request_length $msec $http_Referer'; server {{ location / {{ {log} return 200 ok; }} }}"), ASKED);
+        let taken = |log: &str| taken(&format!("log_format p '$pipe'; log_format q '$upstream_cache_status'; log_format c '$http_cookie'; log_format k escape=json '$request $request_length $msec $http_Referer $http_x_forwarded_for $upstream_addr $server_port'; server {{ location / {{ {log} return 200 ok; }} }}"), ASKED);
         for log in ["access_log /dev/null;", "access_log /dev/null k;", "access_log /dev/null k buffer=1k flush=1s;", "access_log /dev/null; access_log /dev/null k;", "open_log_file_cache max=9; access_log /dev/null;"] {
             assert!(taken(log), "{log}");
         }
-        for log in ["access_log /dev/null p;", "access_log /dev/null; access_log /dev/null p;", "access_log /dev/null combined if=$arg_a;", "access_log /dev/null combined gzip;", "access_log /tmp/$host;", "access_log syslog:server=127.0.0.1:1;"] {
+        for log in ["access_log /dev/null p;", "access_log /dev/null q;", "access_log /dev/null c;", "access_log /dev/null; access_log /dev/null p;", "access_log /dev/null combined if=$arg_a;", "access_log /dev/null combined gzip;", "access_log /tmp/$host;", "access_log syslog:server=127.0.0.1:1;"] {
             assert!(!taken(log), "{log}");
         }
     }
@@ -1040,10 +1051,10 @@ mod tests {
                 if small { socket2::SockRef::from(&server).set_send_buffer_size(4096).unwrap(); }
                 (client, server)
             };
-            let line = "$remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
+            let line = "$server_port $server_addr $server_name $server_protocol $scheme $remote_port $http_host $http_x_forwarded_for $upstream_addr $upstream_status $upstream_response_time $upstream_connect_time $upstream_header_time $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
             let config = |escape: &str, usual: bool| {
                 let (name, also) = if usual { ("usual", "access_log /dev/null p;") } else { ("short", "") };
-                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
+                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
                 assert_eq!(taken(&http, &ASKED.replace("/ ", "/f ")), !usual);
                 Arc::new(built(&http))
             };
@@ -1057,13 +1068,84 @@ mod tests {
             assert!(log("short").contains("192.0.2.7 - GET /f /f?a=%20b GET /f?a=%20b HTTP/1.1 200 32768 "), "{}", log("short"));
             for usual in [false, true] { logged(&config("none", usual), &ASKED.replace("/ ", "/full "), ends(false).await, 100).await; }
             let undated = |text: String| text.split_once("[alert]").map(|(_, rest)| rest.to_string());
-            assert!(undated(log("short.error")).unwrap().contains("while logging request, client: 192.0.2.7, server: , request: \"GET /full HTTP/1.1\", host: \"a\""), "{}", log("short.error"));
+            assert!(undated(log("short.error")).unwrap().contains("while logging request, client: 192.0.2.7, server: s.t, request: \"GET /full HTTP/1.1\", host: \"a\""), "{}", log("short.error"));
             assert_eq!(undated(log("short.error")), undated(log("usual.error")));
             for path in ["/f ", "/t "] {
                 for name in ["short", "usual"] { std::fs::remove_file(dir.join(name)).unwrap(); }
                 for usual in [false, true] { logged(&config("none", usual), &ASKED.replace("/ ", path), ends(true).await, 1).await; }
                 assert_eq!((log("short").lines().count(), log("short")), (1, log("usual")));
             }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn backend(listener: tokio::net::TcpListener, asked: Rc<Cell<u32>>) {
+        loop {
+            let (mut conn, asked) = (listener.accept().await.unwrap().0, asked.clone());
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !got.ends_with(b"\r\n\r\n") { continue }
+                    asked.set(asked.get() + 1);
+                    let text = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                    if text.starts_with("GET /held") { continue }
+                    if text.starts_with("GET /slow") { tokio::time::sleep(Duration::from_millis(80)).await; }
+                    let answer = if text.contains("chunked") { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" } else { ANSWER };
+                    conn.write_all(answer.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_line_of_a_request_passed_on_the_short_path_is_that_of_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-passed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        crate::stream::block_on(async {
+            let (listener, asked) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(Cell::new(0)));
+            let up = listener.local_addr().unwrap();
+            let clients = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let _backend = crate::clock::spawn_local(backend(listener, asked.clone()));
+            let line = "$remote_addr $remote_port $server_addr $server_port $server_name $server_protocol $scheme $http_host $http_x_forwarded_for $request $status $body_bytes_sent $bytes_sent $request_length $connection_requests $http_user_agent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received";
+            for escape in ["default", "json", "none"] {
+                for name in ["usual", "short"] {
+                    let also = if name == "usual" { "access_log /dev/null p;" } else { "" };
+                    let http = format!("log_format p '$pipe'; log_format l escape={escape} '{}'; log_format t '$upstream_header_time $upstream_response_time $request_time $upstream_connect_time'; upstream b {{ server {up}; keepalive 2; }} server {{ server_name s.t; error_log {1}/{name}.error; access_log {1}/{name} l; access_log {1}/{name}.times t; {also} location / {{ proxy_pass http://b; }} location /full {{ proxy_pass http://b; access_log /dev/full l; {also} }} }}", line, dir.display());
+                    let config = Arc::new(built(&http));
+                    assert_eq!(taken(&http, ASKED), name == "short");
+                    let mut client = TcpStream::connect(clients.local_addr().unwrap()).await.unwrap();
+                    let server = clients.accept().await.unwrap().0;
+                    let task = crate::clock::spawn_local(serving(config, server, false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                    PASSED.set((0, 0));
+                    for path in ["/", "/a?b=%20", "/full", "/slow", "/slow?chunked", "/chunked", "/"] {
+                        client.write_all(format!("GET {path} HTTP/1.1\r\nHost: s.t:80\r\nUser-Agent: \"x\" \\ y\r\n\r\n").as_bytes()).await.unwrap();
+                        let mut got = Vec::new();
+                        while !got.ends_with(b"ok") && !got.ends_with(b"\r\n0\r\n\r\n") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                    }
+                    let before = asked.get();
+                    client.write_all(b"GET /held HTTP/1.1\r\nHost: s.t\r\n\r\n").await.unwrap();
+                    while asked.get() == before { tokio::time::sleep(Duration::from_millis(1)).await; }
+                    drop(client);
+                    task.await.unwrap();
+                    assert_eq!(PASSED.get(), if name == "short" { (4, 3) } else { (0, 0) });
+                    let times = log(&format!("{name}.times"));
+                    let slow: Vec<f64> = times.lines().skip(2).take(2).flat_map(|l| l.split(' ').take(3)).map(|t| t.parse().unwrap()).collect();
+                    assert!(slow.len() == 6 && slow.iter().all(|t| (0.06..1.0).contains(t)), "{times}");
+                    assert!(times.lines().all(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap() < 0.05), "{times}");
+                    std::fs::remove_file(dir.join(format!("{name}.times"))).unwrap();
+                }
+                assert_eq!(log("short"), log("usual"), "{escape}");
+            }
+            assert_eq!(log("short").lines().count(), 21);
+            let first = "192.0.2.7 9 0.0.0.0 80 s.t HTTP/1.1 http s.t:80 - GET /a?b=%20 HTTP/1.1 200 2 ";
+            assert!(log("short").lines().nth(1).unwrap().starts_with(first), "{}", log("short"));
+            assert!(log("short").lines().nth(1).unwrap().ends_with(&format!(" {up} 200 2 {} {}", "GET /a?b=%20 HTTP/1.1\r\nHost: b\r\nUser-Agent: \"x\" \\ y\r\n\r\n".len(), ANSWER.len())), "{}", log("short"));
+            let undated = |text: String| text.lines().filter_map(|l| Some(l.split_once("] ")?.1.split_once(' ')?.1.to_string())).collect::<Vec<_>>();
+            assert!(log("short.error").contains("while logging request, client: 192.0.2.7, server: s.t, request: \"GET /full HTTP/1.1\""), "{}", log("short.error"));
+            assert_eq!(undated(log("short.error")), undated(log("usual.error")));
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1116,7 +1198,7 @@ mod tests {
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             for (protocol, lines) in [("TLSv1.2", ""), ("TLSv1.3", ""), ("TLSv1.3", "ssl_buffer_size 1k;")] {
-                let config = built_for_tls(protocol, &format!("server {{ listen 80 ssl; {lines} root {0}; location / {{ access_log {0}/log; }} }}", dir.display()));
+                let config = built_for_tls(protocol, &format!("log_format s '$scheme $server_protocol $status $body_bytes_sent'; server {{ listen 80 ssl; {lines} root {0}; location / {{ access_log {0}/log s; }} }}", dir.display()));
                 let socket = tokio::net::TcpSocket::new_v4().unwrap();
                 socket.set_recv_buffer_size(2048).unwrap();
                 let client = socket.connect(listener.local_addr().unwrap()).await.unwrap();
@@ -1140,7 +1222,7 @@ mod tests {
             }
         });
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
-        assert!(log.lines().count() == 9 && log.lines().all(|l| l.contains(" 200 32768 ")), "{log}");
+        assert!(log.lines().count() == 9 && log.lines().all(|l| l == "https HTTP/1.1 200 32768"), "{log}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

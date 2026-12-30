@@ -1079,28 +1079,40 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
     requests < level.keepalive_requests && crate::clock::since(connected) <= level.keepalive_time && !shutting()
 }
 
-async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, (buf, requests, connected, started): (&[u8], u64, Instant, &crate::clock::Stamp)) -> Option<(&'a Level, short::Went)> {
-    let keeps = |level: &Level| stays(level, requests, connected);
-    let found = std::future::poll_fn(|cx| Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, buf), stream, keeps, cx))).await?;
-    let short::Answered { level, asked, left, size } = match found {
+type ShortAsked<'a> = (&'a [u8], u64, Instant, &'a crate::clock::Stamp);
+
+async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, came: ShortAsked<'_>) -> Option<(&'a Level, short::Went)> {
+    let (level, going) = short_going(config, addrs, std::future::poll_fn(|cx| {
+        let keeps = |level: &Level| stays(level, came.1, came.2);
+        Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, came.0), stream, keeps, cx))
+    }).await?, stream, came)?;
+    let Some(going) = going else { return Some((level, short::Went::Sent(true))) };
+    Some((level, going.await))
+}
+
+fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started): ShortAsked<'f>) -> Option<(&'a Level, Option<short::Going<'f>>)> {
+    let from = (*addrs.1, *addrs.2, requests, *started, buf.len());
+    let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
-        short::Found::Proxied(level, direct) => return Some((level, direct.pass(level, buf, stream, move || stays(level, requests, connected))?.await)),
+        short::Found::Proxied(server, level, direct, asked) => {
+            let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
+            return Some((level, Some(direct.pass(level, buf, stream, move || stays(level, requests, connected), log)?)))
+        }
     };
-    let from = (*addrs.2, requests, *started, buf.len());
-    let tell = |severity: &str, msg: &str| short::told(config, addrs, buf, |r| log_lost(level, r, severity, msg));
+    let log = move || asked.log((server, level), (&size, None), from, |severity, msg| tell(level, severity, msg));
     if left.is_empty() && !stream.buffered() {
         crate::shm::count(Stat::Requests);
-        asked.log(level, &size, from, tell);
-        return Some((level, short::Went::Sent(true)))
+        log();
+        return Some((level, None))
     }
-    let rest = async move {
+    Some((level, Some(Box::pin(async move {
         let (mut phase, _busy) = (Phase::default(), Busy::new());
         phase.writing();
         let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
-        asked.log(level, &size, from, tell);
-        written
-    };
-    Some((level, short::Went::Sent(Box::pin(rest).await)))
+        log();
+        short::Went::Sent(written)
+    }))))
 }
 
 fn parted(went: Option<(&Level, short::Went)>) -> (Option<Box<Ahead>>, Option<(&Level, bool)>) {
@@ -7443,7 +7455,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         });
         let (begun, fetched) = match conn {
             Ok(conn) => {
-                time[0] = Some(crate::clock::since(connecting).as_millis());
+                time[0] = Some(if before.is_some() { 0 } else { crate::clock::since(connecting).as_millis() });
                 if handed.is_some() { counted[2] = sending.length; }
                 (true, fetch(conn, connecting, (&req, file.as_ref().filter(|_| handed.is_none()).map(|(n, f)| (&**f, *n, chunked, file_reads(level, p.ssl)))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await)
             }
