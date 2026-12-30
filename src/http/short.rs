@@ -771,13 +771,17 @@ pub fn found<'a, 'b>(config: &'a Config, (listen, shaken): (SocketAddr, Option<u
     Some((server, (level, short, asked)))
 }
 
+fn answers_itself(config: &Config) -> bool {
+    config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.as_deref().is_some_and(|short| !short.passes())))
+}
+
 pub fn over_h2(config: &Config, listen: SocketAddr) -> bool {
     !crate::unix::is(&listen) && route::on_address(config, &listen, false).is_some_and(|on| !on.proxy_protocol)
-        && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+        && answers_itself(config)
 }
 
 pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
-    route::on_address(config, &listen, true).is_some() && config.servers.iter().any(|s| s.locations.iter().any(|l| l.level.short.is_some()))
+    route::on_address(config, &listen, true).is_some() && answers_itself(config)
 }
 
 pub fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usize, usize), asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Level, &'a Short, Asked<'b>)> {
