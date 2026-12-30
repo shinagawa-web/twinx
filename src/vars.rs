@@ -76,6 +76,7 @@ pub struct Shared {
     pub cycled: Cell<bool>,
     pub cycle_values: RefCell<Vec<(Var, Option<Vec<u8>>)>>,
     pub tables: Kept<Tables>,
+    pub ahead: RefCell<Option<Box<crate::http::Ahead>>>,
     pub texts: Lent<Texts>,
 }
 
@@ -162,7 +163,7 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, moves, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard, texts: _,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard, ahead, texts: _,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
@@ -171,6 +172,7 @@ impl Shared {
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
+        *ahead.get_mut() = None;
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *realip, *client, *heard) = Default::default();
         (id.0, held.0, counted.0) = Default::default();
