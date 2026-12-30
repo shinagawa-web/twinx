@@ -3205,6 +3205,67 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_with_lost_and_reordered_packets_arrives_whole() {
+        const SIZE: usize = 300_000;
+        let (mut client, mut server, mut now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let id = server.conn.as_mut().unwrap().1.streams().open(quinn_proto::Dir::Uni).unwrap();
+        let answer: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let (mut written, mut got, mut count) = (0, Vec::new(), 0);
+        for _ in 0..2000 {
+            written += server.conn.as_mut().unwrap().1.send_stream(id).write(&answer[written..]).unwrap_or(0);
+            quic_send(&mut server, &mut client, now);
+            client.inbound.retain(|_| {
+                count += 1;
+                count % 7 != 0
+            });
+            for pair in client.inbound.chunks_exact_mut(2) {
+                pair.swap(0, 1);
+            }
+            quic_receive(&mut client, &mut server, now);
+            quic_send(&mut client, &mut server, now);
+            server.inbound.reverse();
+            quic_receive(&mut server, &mut client, now);
+            now += std::time::Duration::from_millis(10);
+            for peer in [&mut client, &mut server] {
+                let conn = &mut peer.conn.as_mut().unwrap().1;
+                if conn.poll_timeout().is_some_and(|at| at <= now) {
+                    conn.handle_timeout(now);
+                }
+            }
+            let mut stream = client.conn.as_mut().unwrap().1.recv_stream(id);
+            if let Ok(mut chunks) = stream.read(true) {
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    got.extend_from_slice(&chunk.bytes);
+                }
+                let _ = chunks.finalize();
+            };
+            if got.len() == SIZE {
+                break;
+            }
+        }
+        assert!(got == answer, "{} of {SIZE}", got.len());
+        assert!(server.conn.as_ref().unwrap().1.stats().path.lost_packets > 10);
+    }
+
+    #[test]
+    fn the_loss_timer_is_set_when_the_amplification_limit_is_reached() {
+        let (mut client, mut server, mut now) = quic_peers(None);
+        quic_send(&mut client, &mut server, now);
+        quic_receive(&mut server, &mut client, now);
+        let mut sent = 0;
+        while quic_send(&mut server, &mut client, now) {
+            sent = client.inbound.iter().map(|(_, data)| data.len()).sum();
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            let at = conn.poll_timeout().unwrap();
+            assert!(at < now + std::time::Duration::from_secs(20), "after {sent} bytes");
+            now = at;
+            conn.handle_timeout(now);
+        }
+        assert!(sent >= 3 * 1200);
+    }
+
+    #[test]
     fn a_stream_holds_no_more_unacknowledged_than_the_stream_buffer_size() {
         const WINDOW: usize = 64 << 10;
         let (mut client, mut server, mut now) = quic_peers(None);

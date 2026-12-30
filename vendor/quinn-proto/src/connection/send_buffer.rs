@@ -47,32 +47,40 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
+        // twinx patch (#3630): the usual ack of the oldest data goes past the range set
+        if range.start == base_offset && self.acks.is_empty() {
+            self.advance((range.end - range.start) as usize);
+            return;
+        }
+
         self.acks.insert(range);
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
+            self.advance((prefix.end - prefix.start) as usize);
+        }
+    }
 
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
+    fn advance(&mut self, mut to_advance: usize) {
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
 
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
+            if front.len() <= to_advance {
+                to_advance -= front.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
 
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
-                } else {
-                    front.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
+                if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+                    self.unacked_segments.shrink_to_fit();
                 }
+            } else {
+                front.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
             }
         }
     }
@@ -407,5 +415,41 @@ mod tests {
             result.extend_from_slice(&segment[..]);
         }
         result
+    }
+
+    #[test]
+    fn acked_in_any_order() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut buf = SendBuffer::new();
+            let mut data = Vec::new();
+            for _ in 0..rng.random_range(1..12) {
+                let len = rng.random_range(1..200);
+                let segment: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                data.extend_from_slice(&segment);
+                buf.write(segment.into());
+            }
+            let mut ranges = Vec::new();
+            while buf.has_unsent_data() {
+                ranges.push(buf.poll_transmit(rng.random_range(17..80)).0);
+            }
+            let repeated = ranges[rng.random_range(0..ranges.len())].clone();
+            ranges.push(repeated);
+            if seed % 3 != 0 {
+                ranges.shuffle(&mut rng);
+            }
+            let mut acked = vec![false; data.len()];
+            for range in ranges {
+                buf.ack(range.clone());
+                acked[range.start as usize..range.end as usize].fill(true);
+                let base = acked.iter().position(|a| !a).unwrap_or(data.len());
+                assert_eq!(buf.unacked_len, data.len() - base);
+                let held: Vec<u8> = buf.unacked_segments.iter().flatten().copied().collect();
+                assert_eq!(held, data[base..]);
+                assert_eq!(buf.acks.min().is_some(), acked[base..].contains(&true));
+            }
+            assert!(buf.is_fully_acked());
+        }
     }
 }
