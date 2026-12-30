@@ -886,7 +886,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         seat.idle(false);
         let mut early = Early::default();
         if let Some(shorts) = shorts.as_ref().filter(|_| !last) {
-            match shorts.answer(&mut send, &mut recv, &session).await {
+            match shorts.answer(&mut send, &mut recv, &session, number).await {
                 Ok(left) if left.is_empty() => {
                     active.unheard.borrow_mut().add(send.stopped());
                     active.count.set(active.count.get() - 1);
@@ -1207,15 +1207,15 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
 pub(crate) struct Ready { bytes: bytes::Bytes, payload: usize }
 
 impl Ready {
-    pub(crate) fn is_empty(&self) -> bool { self.bytes.is_empty() }
-
     pub(crate) fn of(head: &[u8], body: &[u8]) -> Ready {
         let Some((status, headers)) = crate::h2::answer_head(head) else { return Ready::default() };
         let block = encode(status, &headers);
         let mut bytes = Vec::with_capacity(framed(block.len()) + framed(body.len()));
         frame(&mut bytes, HEADERS, &block);
-        frame(&mut bytes, DATA, body);
-        Ready { bytes: bytes.into(), payload: block.len() + body.len() }
+        if !body.is_empty() { frame(&mut bytes, DATA, body); }
+        let payload = block.len() + body.len();
+        recycle_small(block);
+        Ready { bytes: bytes.into(), payload }
     }
 }
 
@@ -1230,24 +1230,31 @@ impl Shorts {
         crate::http::short::over_h3(config, listen).then(|| Shorts { header_buffer: level.header_buffer, stream_buffer: level.http3_stream_buffer_size })
     }
 
-    async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, session: &Session) -> Result<bytes::Bytes, Early> {
+    async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, session: &Session, number: u64) -> Result<bytes::Bytes, Early> {
         let mut early = Early { read: small(), reset: false };
         if !whole(recv, &mut early).await { return Err(early) }
-        let Some((ready, required, spelled)) = self.found(&early.read, session) else { return Err(early) };
-        let length = ready.bytes.len();
+        let Some((fields, required, length)) = self.fields(&early.read, session) else { return Err(early) };
+        let Some(mut streamed) = crate::http::short::answer_h3(&session.config, session.addrs.0, self.header_buffer, &fields, self.stream_buffer) else { return Err(early) };
+        let ready = std::mem::take(&mut streamed.ready);
+        let whole = ready.bytes.len();
+        if whole == 0 || whole as u64 > self.stream_buffer { return Err(early) }
         let mut out = [ready.bytes];
         let wrote = std::future::poll_fn(|cx| Poll::Ready(matches!(std::pin::pin!(send.write_chunks(&mut out)).poll(cx), Poll::Ready(Ok(_))))).await;
         if !wrote { return Err(early) }
-        session.count.add(early.read.len(), spelled);
-        session.count.add(length, ready.payload);
+        #[cfg(test)]
+        tests::SHORT.set(tests::SHORT.get() + 1);
+        session.count.add(early.read.len(), spelled(&fields));
+        session.count.add(whole, ready.payload);
         recycle_small(early.read);
         session.decoded(required, recv.id().into());
         crate::shm::count(crate::shm::Stat::Requests);
+        let addrs = session.addrs((session.conn.remote_address(), false));
+        streamed.log(&session.config, &addrs, &fields, (number, length));
         let [left] = out;
         Ok(left)
     }
 
-    fn found(&self, read: &[u8], session: &Session) -> Option<(Ready, u64, usize)> {
+    fn fields(&self, read: &[u8], session: &Session) -> Option<(Block, u64, usize)> {
         let mut at = 0;
         let (_, length) = read_varint(read, &mut at).zip(read_varint(read, &mut at))?;
         let block = &read[at..];
@@ -1257,9 +1264,7 @@ impl Shorts {
         let (required, base, at) = table.prefix(block).ok()?;
         if required > table.inserted() { return None }
         let fields = table.fields(block, at, base, size, number * size).ok()?;
-        if fields.bytes.len() > number * size { return None }
-        let ready = crate::http::short::found_h3(&session.config, session.addrs.0, self.header_buffer, (fields.fields(), fields.bytes.len()))?.streamed();
-        (!ready.is_empty() && ready.bytes.len() as u64 <= self.stream_buffer).then(|| (ready, required, spelled(&fields)))
+        (fields.bytes.len() <= number * size).then(|| (fields, required, framed(block.len())))
     }
 }
 
@@ -2994,6 +2999,54 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(*got.borrow(), Some((true, true)));
+    }
+
+    thread_local! { pub(super) static SHORT: Cell<usize> = const { Cell::new(0) } }
+
+    #[test]
+    fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385)] {
+            std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        }
+        let of = |method: &str, path: &str, more: &[(&str, &str)]| {
+            let mut block = vec![0, 0];
+            for (n, v) in [(":method", method), (":scheme", "https"), (":path", path), (":authority", "h:81"), ("referer", "http://r/\"")].iter().chain(more) { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            out
+        };
+        let asked = [
+            of("GET", "/empty", &[]), of("GET", "/a.html?a=1", &[]), of("GET", "/b", &[]), of("HEAD", "/c", &[]), of("HEAD", "/a.html", &[]), of("GET", "/t", &[]), of("GET", "/full/a.html", &[]),
+            of("HEAD", "/t", &[]), of("GET", "/c", &[]), of("GET", "/none", &[]), of("GET", "/dir", &[]), of("GET", "/a.html", &[("range", "bytes=1-2")]),
+        ];
+        for (outside, lines, shortly) in [("", "", 7), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 7), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 6)] {
+            for window in [None, Some(100u32)] {
+                let mut told = Vec::new();
+                for usual in ["", "allow all;"] {
+                    for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
+                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                    let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
+                    let got = seen.clone();
+                    SHORT.set(0);
+                    over_quic(config, |conn| async move {
+                        if let Some(window) = window { conn.set_receive_window(window.into()); }
+                        for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
+                    });
+                    assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
+                    let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
+                    let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
+                    assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
+                    told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
+                }
+                assert_eq!(told[0].1.lines().count(), asked.len() - 1, "{}", told[0].1);
+                assert_eq!(told[0], told[1], "{outside} {lines}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn used(short: &crate::http::Short) -> bool {
