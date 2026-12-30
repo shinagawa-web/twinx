@@ -80,7 +80,7 @@ pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::t
 #[derive(Debug, PartialEq)]
 pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub plain: Option<Plain>, pub ended: Option<Ended>, pub more: bool }
+pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub plain: Option<Box<Plain>>, pub ended: Option<Ended>, pub more: bool }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
 enum Told { Reading(Reading, Duration, usize, bool), Widen, Answer(Part), Taken }
 
@@ -817,7 +817,7 @@ struct Open {
     send: i64, recv: i64, head: Option<(Asked, usize, Option<Authority>)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
     declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
-    answer: Option<Vec<u8>>, plain: Option<Plain>, sent: usize, end: Option<Ended>, closed: bool, more: bool, taken: Option<Taken>, untold: usize,
+    answer: Option<Vec<u8>>, plain: Option<Box<Plain>>, sent: usize, end: Option<Ended>, closed: bool, more: bool, taken: Option<Taken>, untold: usize,
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
@@ -1364,7 +1364,7 @@ impl Connection {
         file.sent(sent);
         s.stalled = (file.left() > 0).then(|| s.stalled.filter(|_| sent == 0).unwrap_or_else(Instant::now));
         if file.left() > 0 { return }
-        self.finished.extend(s.plain.take());
+        self.finished.extend(s.plain.take().map(|file| *file));
         if !s.ended { frame(&mut self.out, RST_STREAM, 0, sid, &NO_ERROR.to_be_bytes()); }
         self.close(sid);
     }
@@ -2196,7 +2196,7 @@ impl Reply {
                 return plain.finish()
             }
         }
-        part.plain = Some(plain);
+        part.plain = Some(Box::new(plain));
     }
 
     fn hand(&mut self, part: &mut Part, answered: &Answered) {
@@ -2317,7 +2317,7 @@ async fn exchanging(config: Arc<Config>, (request, encode): (Asked, Encode), (bo
                     Came::Plain(plain) if files => {
                         let fits = part.data.is_empty() && matches!(reply.comes, Some(Comes::Body(Body::Length(n))) if n == plain.left());
                         part.ended = Some(if fits { Ended::Whole(Vec::new()) } else { Ended::Cut });
-                        part.plain = Some(plain).filter(|_| fits);
+                        part.plain = fits.then(|| Box::new(plain));
                     }
                     Came::Plain(plain) => reply.pass(&mut part, plain),
                 },
