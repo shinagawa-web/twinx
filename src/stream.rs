@@ -63,7 +63,7 @@ impl Drop for Reading {
 }
 
 #[derive(Debug)]
-pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>>, plain: bool }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -143,7 +143,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, wide: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -230,9 +230,9 @@ impl Following {
 }
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
-    let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
+    let held = Held(Arc::new(Mutex::new(Hold { most, wide: most, ..Hold::default() })));
     let handing = hands.then(Handing::default);
-    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None }))))
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None, plain: false }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -249,6 +249,7 @@ impl Reads {
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
         if hold.bytes.is_empty() && let Some(plain) = hold.plain.take() { return Poll::Ready(Came::Plain(plain)) }
         let n = hold.bytes.len().min(room);
+        hold.most = if room - n < hold.wide { hold.wide.min(crate::h2::PIPE) } else { hold.wide };
         if n == 0 {
             if hold.ended && room > 0 {
                 recycle(std::mem::take(&mut hold.bytes));
@@ -300,7 +301,7 @@ impl Answer {
         let given = self.handing.as_mut().and_then(|h| h.head.as_mut());
         let whole: usize = bufs.iter().map(|b| b.len()).sum();
         let taken = given.as_ref().map_or(0, |(_, left)| whole.min(*left));
-        let room = hold.most - hold.bytes.len();
+        let room = hold.most.saturating_sub(hold.bytes.len());
         if room == 0 && taken == 0 {
             listen(&mut hold.writer, cx);
             return Poll::Pending;
@@ -429,7 +430,11 @@ impl Stream {
     }
 
     pub fn takes_plain(&self) -> bool {
-        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.plain || a.sending.is_some())
+    }
+
+    pub fn take_plain(&mut self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.plain = true; }
     }
 
     pub fn give(&self, plain: Plain) {
@@ -444,6 +449,14 @@ impl Stream {
 
     pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {
         if let Stream::Pipe(Pipe::Answer(a)) = self { a.sending = to; }
+    }
+
+    pub fn paced(&self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self {
+            let mut hold = a.to.0.lock().unwrap();
+            hold.wide = hold.wide.min(crate::h2::PIPE);
+            hold.most = hold.most.min(hold.wide);
+        }
     }
 
     pub fn sending(&self, how: impl FnOnce() -> crate::http::Answering) {
@@ -834,6 +847,25 @@ mod tests {
             let (mut reads, mut s) = answer(4, Asked::Nothing, false);
             s.shutdown().await.unwrap();
             assert!(matches!(reads.next(&mut got, 9).await, Came::Bytes(0)) && s.write(b"a").await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_wide_stream_is_narrow_while_its_reader_has_no_room_or_its_writer_is_paced() {
+        block_on(async {
+            let (small, wide, data) = (crate::h2::PIPE, 2 * crate::h2::PIPE, vec![b'x'; 1 << 18]);
+            let (mut reads, mut s) = answer(wide, Asked::Nothing, false);
+            let mut got = Vec::new();
+            assert_eq!(s.write(&data).await.unwrap(), wide);
+            assert!(matches!(reads.next(&mut got, wide).await, Came::Bytes(n) if n == wide));
+            assert_eq!(s.write(&data).await.unwrap(), small);
+            assert!(at_once(reads.next(&mut got, 0)).await.is_none() && at_once(s.write(&data)).await.is_none());
+            assert!(matches!(reads.next(&mut got, 2 * wide).await, Came::Bytes(n) if n == small));
+            assert_eq!(s.write(&data).await.unwrap(), wide);
+            assert!(at_once(reads.next(&mut got, 0)).await.is_none() && at_once(s.write(&data)).await.is_none());
+            s.paced();
+            assert!(matches!(reads.next(&mut got, 2 * wide).await, Came::Bytes(n) if n == wide));
+            assert_eq!(s.write(&data).await.unwrap(), small);
         });
     }
 
