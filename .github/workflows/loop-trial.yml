@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         load: [0, 1, 2]
-        machine: [1, 2]
+        machine: [1, 2, 3, 4]
     env:
       LOAD: ${{ matrix.load }}
     steps:
