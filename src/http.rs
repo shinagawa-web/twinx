@@ -1098,7 +1098,7 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
         short::Found::Scripted(server, level, records, asked) => {
             let named = (asked.path, asked.host, &server.name[..]);
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, move || stays(level, requests, connected), log)?)))
+            return Some((level, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
         short::Found::Proxied(server, level, direct, asked) => {
             let host = asked.host;
@@ -4410,6 +4410,14 @@ fn came_with(at: usize, opening: Option<(usize, usize)>, parts: &[(usize, usize)
 
 type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, (&'a str, Option<&'a str>), Option<&'a Arc<crate::cache::Zone>>, Option<&'a crate::cache::Found>);
 
+fn stderr_log(level: &Level, r: &Request, url: &str) -> crate::fastcgi::Log {
+    let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
+    (!logs.is_empty()).then(|| {
+        let (number, about) = (r.shared.number, About(r, url, None).to_string());
+        Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
+    })
+}
+
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &Cell<Cause>) -> Response {
     let fail = |cause: &'static str| failed.set(Cause::Named(cause));
     body_read(r);
@@ -4744,12 +4752,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
         }
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
-        let logs: Vec<_> = level.error_log.iter().filter(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1)).cloned().collect();
-        let stderr = (!logs.is_empty()).then(|| {
-            let (number, about) = (r.shared.number, About(r, &url(), None).to_string());
-            Box::new(move |said: &[u8]| log_about(&logs, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", crate::vars::as_text(said).trim_end()), (number, &about))) as Box<dyn Fn(&[u8])>
-        });
-        let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
+        let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr_log(level, r, &url())), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
         let sizes = fastcgi_sizes(level, buffered);
         let store = match stored.filter(|_| refused != Some(true) && buffered && r.method != "HEAD").map_or(Ok(None), |z| fastcgi_entry((z, key), (level, r), (status, ctype.as_deref(), &headers), length)) {
             Err(msg) => {
