@@ -237,6 +237,14 @@ impl Chain {
     }
 }
 
+pub fn member(data: &[u8], level: u32) -> Result<Vec<u8>, String> {
+    let mut coder = Coder::gzip_at(None, (level, 15, 8), Some(data.len() as u64));
+    coder.out[8] = match level { 1 => 4, 9 => 2, _ => 0 };
+    if let Coding::Gzip(gzip) = &mut coder.coding { gzip.waiting = Some(data.to_vec()); }
+    coder.end()?;
+    Ok(coder.out)
+}
+
 fn grow(out: &mut Vec<u8>) {
     if out.len() == out.capacity() { out.reserve_exact(out.len().next_power_of_two().max(BUFFER / 2) * 2 - out.len()); }
 }

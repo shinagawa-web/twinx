@@ -4,9 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-
 pub use twinx_engine::log::*;
 
 use crate::conf::Level;
@@ -232,8 +229,7 @@ fn each(f: impl Fn(&Buffer)) {
 }
 
 pub fn gzip(data: &[u8], level: u32) -> Vec<u8> {
-    let mut gz = GzEncoder::new(Vec::new(), Compression::new(level));
-    gz.write_all(data).and_then(|()| gz.finish()).unwrap_or_default()
+    crate::coding::member(data, level).unwrap_or_default()
 }
 
 pub fn flush_all() {
@@ -418,5 +414,24 @@ mod tests {
         assert_eq!(members.iter().map(Vec::as_slice).collect::<Vec<_>>(), vec![&short.repeat(2)[..], &short[..], &long[..], &short[..]]);
         assert_eq!(out, plain);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn gzip_gives_the_bytes_of_zlib() {
+        let lines = |n: u32| (0..n).flat_map(|i| format!("127.0.0.{} - - \"GET /{} HTTP/1.1\" 200 {}\n", i % 7, i * 7919 % 1000, i * 31).into_bytes()).collect::<Vec<u8>>();
+        let known = [
+            (1, [(54, 0xd0ad57f0), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0xf4fa3ffd), (54, 0x0b6908db)]),
+            (20, [(212, 0x3f90de18), (212, 0xcb748e75), (212, 0xcb748e75), (210, 0xdb6bda1a), (198, 0xfab390e8), (198, 0xfab390e8), (198, 0x1f8136aa), (198, 0x1f8136aa), (198, 0x64034fb3)]),
+            (2000, [(16755, 0x63e0df5e), (15770, 0x9960334a), (14965, 0xb74f639c), (14132, 0x42be5a8a), (13320, 0xd7b02ca9), (13096, 0xde498cb4), (12694, 0x0e038fae), (12546, 0xbbac6db5), (12546, 0xef1c8303)]),
+        ];
+        for (n, want) in known {
+            let plain = lines(n);
+            for (level, (len, sum)) in (1..).zip(want) {
+                let got = gzip(&plain, level);
+                let mut crc = flate2::Crc::new();
+                crc.update(&got);
+                assert_eq!((got.len(), crc.sum()), (len, sum), "{n} lines, level {level}");
+            }
+        }
     }
 }
