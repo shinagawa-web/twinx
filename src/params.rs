@@ -489,6 +489,17 @@ mod tests {
     }
 
     #[test]
+    fn the_text_of_an_address_is_kept_until_the_address_changes() {
+        let kept = RefCell::new(None);
+        for ip in ["127.0.0.1", "127.0.0.1", "192.0.2.10", "2001:db8::1", "127.0.0.1"] {
+            let mut out = b"=".to_vec();
+            assert!(put_ip(ip.parse().unwrap(), &kept, &mut out));
+            assert_eq!(out, format!("={ip}").into_bytes());
+            assert_eq!(kept.borrow().as_ref().unwrap().1, ip);
+        }
+    }
+
+    #[test]
     fn own_params_end_with_the_default_host() {
         let p = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
         let own = |s: &[(String, Template, bool)], r: &Request| own_params(s, r, &Sent::default());

@@ -4477,9 +4477,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                         buf.drain(..total);
                         over = kind == crate::fastcgi::END_REQUEST;
                     }
-                    if over && sending && parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
-                    let waits = sending && !level.fastcgi_keep_conn && parsed.as_ref().is_some_and(|h| !unbuffered(&h.0));
-                    if over && !waits { headed = false; return Ok(true) }
+                    if over {
+                        if sending && parsed.is_none() { parsed = crate::fastcgi::head(&out).unwrap_or_default(); }
+                        let waits = sending && !level.fastcgi_keep_conn && parsed.as_ref().is_some_and(|h| !unbuffered(&h.0));
+                        if !waits { headed = false; return Ok(true) }
+                    }
                     if parsed.is_none() { let Ok(head) = crate::fastcgi::head(&out) else { return Ok(false) }; parsed = head; }
                     let head = &parsed;
                     if let Some(h) = head.as_ref().filter(|_| stored.is_some() && refused.is_none()) { refused = Some(refuse(h, &seen)); }
@@ -11274,6 +11276,48 @@ pub(crate) mod tests {
         assert!(s.locations[4].level.fastcgi_next_upstream.is_empty() && s.locations[0].level.fastcgi_next_upstream == ["invalid_header"]);
         let refused = crate::conf::build(&crate::config::parse("events { } http { server { location / { fastcgi_next_upstream http_502; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir());
         assert!(refused.is_err_and(|e| e.contains("invalid value \"http_502\"")));
+    }
+
+    #[test]
+    fn the_texts_of_a_connection_pass_through_its_requests() {
+        let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+        let texts = crate::vars::Lent::<crate::vars::Texts>::default();
+        *texts[0].borrow_mut() = Some((ip, ip.to_string()));
+        let mut spare = Spare::default();
+        spare.set_texts(texts);
+        let mut shared = spare.shared.take().unwrap();
+        Rc::get_mut(&mut shared).unwrap().next();
+        assert_eq!(shared.texts[0].borrow().as_ref().map(|t| t.0), Some(ip));
+        spare.give_back(shared);
+        assert_eq!(spare.texts()[0].borrow().as_ref().map(|t| t.0), Some(ip));
+        assert!(spare.texts()[0].borrow().is_none());
+    }
+
+    #[test]
+    fn a_fastcgi_header_in_pieces_with_stderr_between_them() {
+        let (addr, _told) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 { return }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let mut out = Vec::new();
+            let mut record = |kind: u8, content: &[u8]| { out.extend_from_slice(&[1, kind, 0, 1, 0, content.len() as u8, 0, 0]); out.extend_from_slice(content); };
+            for piece in ["Sta", "tus: 404 Gone\nX-A: 1\r", "\nX-A: 2\n", "\r", "\nbo", "dy"] {
+                record(7, b"noted");
+                record(6, piece.as_bytes());
+            }
+            record(7, b"noted");
+            record(3, &[0; 8]);
+            for piece in out.chunks(5) { s.write_all(piece).unwrap(); }
+        });
+        let text = format!("events {{ }} http {{ server {{ fastcgi_pass_header X-B; location /b {{ fastcgi_pass {addr}; }} location /u {{ fastcgi_buffering off; fastcgi_pass {addr}; }} location /k {{ fastcgi_keep_conn on; fastcgi_pass {addr}; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
+        for uri in ["/b", "/u", "/k"] {
+            let got = exchanged(&config.servers[0], uri);
+            assert!(got.starts_with("HTTP/1.1 404 ") && got.contains("X-A: 1\r\nX-A: 2\r\n") && got.ends_with("\r\n\r\nbody"), "{uri}: {got}");
+        }
     }
 
     #[test]
