@@ -1068,9 +1068,12 @@ async fn short_answer<'a>(config: &'a Config, listen: SocketAddr, at: usize, str
     if requests >= level.keepalive_requests || crate::clock::since(connected) > level.keepalive_time || shutting() { return None }
     let left = short.send(stream).await?;
     if left.is_empty() { crate::shm::count(Stat::Requests); return Some((level, true)) }
-    let (mut phase, _busy) = (Phase::default(), Busy::new());
-    phase.writing();
-    Some((level, write_all(stream, &left, send_timeout(level)).await))
+    let rest = async {
+        let (mut phase, _busy) = (Phase::default(), Busy::new());
+        phase.writing();
+        write_all(stream, &left, send_timeout(level)).await
+    };
+    Some((level, Box::pin(rest).await))
 }
 
 pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, arrived: Option<Instant>) {
@@ -1120,7 +1123,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
                 fresh = None;
                 if !sent || shutting() {
                     let lingers = level.lingering_close.map_or(false, |always| always || piped || stream.waiting());
-                    return close(&mut stream, lingers.then(|| lingering(level))).await;
+                    return Box::pin(close(&mut stream, lingers.then(|| lingering(level)))).await;
                 }
                 if level.tcp_nodelay && !nodelay { nodelay = stream.tcp().is_some_and(|tcp| tcp.set_nodelay(true).is_ok()); }
                 (idle, between) = (Some(level.keepalive_timeout), Between::after(level));
