@@ -3027,7 +3027,7 @@ mod tests {
                 let mut told = Vec::new();
                 for usual in ["", "allow all;"] {
                     for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
-                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
                     let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
                     let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
                     let got = seen.clone();

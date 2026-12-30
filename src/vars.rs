@@ -1156,12 +1156,25 @@ fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Ve
     direct
 }
 
+#[derive(Clone, Copy)]
+pub struct Passed<'a> {
+    pub addr: &'a str,
+    pub status: u16,
+    pub times: [std::time::Duration; 3],
+    pub bytes: [usize; 3],
+}
+
 pub struct Brief<'a> {
     pub method: &'a str,
     pub uri: &'a str,
     pub target: &'a [u8],
     pub version: &'a str,
     pub host: &'a str,
+    pub host_line: &'a [u8],
+    pub server_name: &'a str,
+    pub local: SocketAddr,
+    pub tls: bool,
+    pub passed: Option<Passed<'a>>,
     pub referer: Option<&'a [u8]>,
     pub agent: Option<&'a [u8]>,
     pub peer: SocketAddr,
@@ -1178,9 +1191,10 @@ impl Brief<'_> {
     pub fn knows(line: &Template) -> bool {
         line.0.iter().all(|part| match part {
             Part::Text(_) => true,
-            Part::Var(Var::Http(name)) => name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("user-agent"),
+            Part::Var(Var::Http(name)) => ["referer", "user-agent", "host", "x-forwarded-for"].iter().any(|n| name.eq_ignore_ascii_case(n)),
             Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
-                | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength),
+                | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength
+                | Var::ServerPort | Var::ServerAddr | Var::ServerName | Var::ServerProtocol | Var::Scheme | Var::RemotePort | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)),
         })
     }
 
@@ -1200,8 +1214,15 @@ impl Brief<'_> {
                     Some(self.version.as_bytes())
                 }
                 Var::Host => Some(self.host.as_bytes()),
-                Var::Http(name) => if name.eq_ignore_ascii_case("referer") { self.referer } else { self.agent },
-                Var::RemoteUser => None,
+                Var::Http(name) if name.eq_ignore_ascii_case("referer") => self.referer,
+                Var::Http(name) if name.eq_ignore_ascii_case("user-agent") => self.agent,
+                Var::Http(name) if name.eq_ignore_ascii_case("host") => Some(self.host_line),
+                Var::RemoteUser | Var::Http(_) => None,
+                Var::ServerName => Some(self.server_name.as_bytes()),
+                Var::ServerProtocol => Some(self.version.as_bytes()),
+                Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
+                Var::UpstreamAddr => self.passed.map(|p| p.addr.as_bytes()),
+                Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_) if self.passed.is_none() => None,
                 _ => { self.number(var, &now, out); continue }
             };
             match (value, escape) {
@@ -1219,6 +1240,12 @@ impl Brief<'_> {
             Var::BytesSent => write!(out, "{}", self.bytes),
             Var::BodyBytesSent => write!(out, "{}", self.body),
             Var::RemoteAddr => write!(out, "{}", self.peer.ip()),
+            Var::RemotePort => if self.peer.port() == 0 { Ok(()) } else { write!(out, "{}", self.peer.port()) },
+            Var::ServerAddr => write!(out, "{}", self.local.ip()),
+            Var::ServerPort => if self.local.port() == 0 { Ok(()) } else { write!(out, "{}", self.local.port()) },
+            Var::UpstreamStatus => write!(out, "{}", self.passed.map_or(0, |p| p.status)),
+            Var::UpstreamTime(i) => write!(out, "{}", seconds(self.passed.map_or(Default::default(), |p| p.times[*i]))),
+            Var::UpstreamBytes(i) => write!(out, "{}", self.passed.map_or(0, |p| p.bytes[*i])),
             Var::Connection => write!(out, "{}", self.number),
             Var::ConnectionRequests => write!(out, "{}", self.requests),
             Var::RequestTime => write!(out, "{}", seconds(crate::clock::tick_instant().saturating_duration_since(self.started.instant()))),
