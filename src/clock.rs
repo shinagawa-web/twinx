@@ -112,12 +112,20 @@ pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Fut
     if const { size_of::<F>() <= 64 } { tokio::task::spawn_local(fut) } else { tokio::task::spawn_local(Box::pin(fut)) }
 }
 
-pub async fn begin<F: Future<Output = ()> + 'static>(mut fut: std::pin::Pin<Box<F>>) {
-    let first = std::future::poll_fn(|cx| {
+async fn ends_at_once<F: Future<Output = ()>>(fut: &mut std::pin::Pin<Box<F>>) -> bool {
+    std::future::poll_fn(|cx| {
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx).is_ready()));
         std::task::Poll::Ready(polled.unwrap_or(true))
-    });
-    if !tokio::task::coop::unconstrained(first).await { crate::clock::spawn_local(fut); }
+    }).await
+}
+
+pub async fn begin<F: Future<Output = ()> + 'static>(mut fut: std::pin::Pin<Box<F>>) {
+    if !tokio::task::coop::unconstrained(ends_at_once(&mut fut)).await { crate::clock::spawn_local(fut); }
+}
+
+pub async fn begin_in_turn<F: Future<Output = ()> + 'static>(mut fut: std::pin::Pin<Box<F>>) {
+    if ends_at_once(&mut fut).await { drop(fut) } else { crate::clock::spawn_local(fut); }
+    tokio::task::coop::consume_budget().await
 }
 
 pub fn block_on<F: Future>(runtime: &tokio::runtime::Runtime, fut: F) -> F::Output {
@@ -192,6 +200,26 @@ mod tests {
             bell.ring();
             while seen.borrow().len() < 4 { tokio::task::yield_now().await; }
             assert_eq!(*seen.borrow(), ["at once", "begun", "rung", "ended"]);
+        });
+    }
+
+    #[test]
+    fn what_begins_in_turn_lets_others_run_and_ends_alone_when_it_panics() {
+        crate::stream::block_on(async {
+            let (other, ended) = (std::rc::Rc::new(Cell::new(false)), std::rc::Rc::new(Cell::new(0)));
+            let (seen, began) = (other.clone(), ended.clone());
+            crate::clock::spawn_local(async move {
+                let sets = seen.clone();
+                crate::clock::spawn_local(async move { sets.set(true) });
+                begin_in_turn(Box::pin(async { panic!("only this one ends") })).await;
+                for _ in 0..1000 {
+                    let began = began.clone();
+                    begin_in_turn(Box::pin(async move { tokio::task::coop::consume_budget().await; began.set(began.get() + 1); })).await;
+                }
+                assert!(seen.get());
+            }).await.unwrap();
+            while ended.get() < 1000 { tokio::task::yield_now().await; }
+            assert!(other.get());
         });
     }
 

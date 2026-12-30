@@ -614,7 +614,9 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
             let (addr, tls) = if local != addr && let Some(on) = route::on_address(&config, &local, false) { (local, on.ssl) } else { (addr, tls) };
-            crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
+            let plain = !tls && !config.servers.iter().any(|s| s.proxy_protocol.contains(&addr));
+            let served = Box::pin(SEAT.scope(seat, serving(config, stream, tls, (addr, local, (peer, number())), fresh)));
+            if plain { crate::clock::begin_in_turn(served).await } else { crate::clock::spawn_local(served); }
         }
     })]).collect())
 }
