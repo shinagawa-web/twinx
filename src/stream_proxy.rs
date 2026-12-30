@@ -2,12 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use rustix::io::Errno;
+use rustix::pipe::{PipeFlags, SpliceFlags};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
@@ -25,6 +28,10 @@ use crate::upstream::{Placed, Shared, State, now};
 use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
+const THRESHOLD: u64 = 256 * 1024;
+const PIPE_SIZE: usize = 256 * 1024;
+const PIPE_LEAST: usize = 64 * 1024;
+const TURN: usize = 1024 * 1024;
 const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -1144,7 +1151,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let piped = match &mut up {
         Up::Tcp(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            until_halted(pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
+            until_halted(pipe_by((plain, |s| Some(s)), &mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer))).await
         }
         Up::Unix(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
@@ -1694,6 +1701,46 @@ enum Reading {
     Done,
 }
 
+struct Conduit {
+    out: OwnedFd,
+    into: OwnedFd,
+    held: usize,
+}
+
+impl Conduit {
+    fn new() -> Option<Conduit> {
+        let (out, into) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).ok()?;
+        let _ = rustix::pipe::fcntl_setpipe_size(&into, PIPE_SIZE);
+        Conduit::of(out, into)
+    }
+
+    fn of(out: OwnedFd, into: OwnedFd) -> Option<Conduit> {
+        rustix::pipe::fcntl_getpipe_size(&into).is_ok_and(|size| size >= PIPE_LEAST).then_some(Conduit { out, into, held: 0 })
+    }
+
+    fn fill(&mut self, from: &TcpStream) -> Result<usize, Errno> {
+        let n = rustix::pipe::splice(from, None, &self.into, None, PIPE_SIZE, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?;
+        self.held += n;
+        Ok(n)
+    }
+
+    fn drain(&mut self, to: &TcpStream) -> std::io::Result<usize> {
+        let n = to.try_io(Interest::WRITABLE, || Ok(rustix::pipe::splice(&self.out, None, to, None, self.held, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
+        self.held -= n;
+        Ok(n)
+    }
+}
+
+enum Road {
+    Copy,
+    Undecided,
+    Splice(Conduit),
+}
+
+fn again(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
+}
+
 struct Way {
     buffer: Vec<u8>,
     size: usize,
@@ -1701,11 +1748,63 @@ struct Way {
     flush: bool,
     end: Reading,
     pace: Pace,
+    road: Road,
+    turn: usize,
 }
 
 impl Way {
     fn new(rate: u64, size: usize) -> Way {
-        Way { buffer: Vec::new(), size, pos: 0, flush: false, end: Reading::Open, pace: Pace::new(rate) }
+        Way { buffer: Vec::new(), size, pos: 0, flush: false, end: Reading::Open, pace: Pace::new(rate), road: Road::Copy, turn: 0 }
+    }
+
+    fn switch(&mut self, from: Option<&TcpStream>, to: Option<&TcpStream>) {
+        if !matches!(self.road, Road::Undecided) || self.pace.done < THRESHOLD || self.flush || !matches!(self.end, Reading::Open) { return }
+        let tcp = [from, to].into_iter().all(|s| s.is_some_and(|s| s.local_addr().is_ok()));
+        self.road = tcp.then(Conduit::new).flatten().map_or(Road::Copy, Road::Splice);
+        if matches!(self.road, Road::Splice(_)) { crate::stream::recycle(std::mem::take(&mut self.buffer)); }
+    }
+
+    fn poll_in<F: AsyncRead + Unpin>(&mut self, cx: &mut Context<'_>, from: &mut F, plain: Plain<F>) -> Option<usize> {
+        let (Road::Splice(conduit), Some(tcp)) = (&mut self.road, plain(from)) else { return self.poll_read(cx, from) };
+        if !matches!(self.end, Reading::Open) || self.flush { return None }
+        let Poll::Ready(ready) = tcp.poll_read_ready(cx) else { return None };
+        match ready.map_or(Err(Errno::AGAIN), |()| conduit.fill(tcp)) {
+            Ok(0) | Err(Errno::AGAIN | Errno::INTR) => return self.poll_read(cx, from),
+            Err(Errno::INVAL | Errno::NOSYS | Errno::PERM) => {
+                self.road = Road::Copy;
+                return self.poll_read(cx, from);
+            }
+            Ok(n) => {
+                self.pace.read(n);
+                self.turn += n;
+                self.flush = true;
+                Some(n)
+            }
+            Err(_) => {
+                (self.end, self.flush) = (Reading::Failed, true);
+                Some(0)
+            }
+        }
+    }
+
+    fn poll_out<T: AsyncWrite + Unpin>(&mut self, cx: &mut Context<'_>, to: &mut T, plain: Plain<T>, sent: &Cell<u64>) -> std::io::Result<bool> {
+        let mut moved = false;
+        if let (Road::Splice(conduit), Some(tcp)) = (&mut self.road, plain(to)) {
+            while conduit.held > 0 {
+                let Poll::Ready(ready) = tcp.poll_write_ready(cx) else { return Ok(moved) };
+                ready?;
+                match conduit.drain(tcp) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        sent.set(sent.get() + n as u64);
+                        moved = true;
+                    }
+                    Err(e) if again(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(self.poll_write(cx, to, sent)? || moved)
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>, from: &mut (impl AsyncRead + Unpin)) -> Option<usize> {
@@ -1778,8 +1877,19 @@ fn after(from: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant 
     from.checked_add(timeout).unwrap_or(from + Duration::from_secs(86400 * 365 * 30))
 }
 
-pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
+type Plain<S> = fn(&S) -> Option<&TcpStream>;
+
+fn plain(client: &crate::stream::Stream) -> Option<&TcpStream> {
+    match client { crate::stream::Stream::Tcp(s) => Some(s), _ => None }
+}
+
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, rates: (u64, u64), traffic: &Traffic, how: (bool, usize)) -> Piped {
+    pipe_by((|_| None, |_| None), client, up, timeout, rates, traffic, how).await
+}
+
+async fn pipe_by<C: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + Unpin>((plain_client, plain_up): (Plain<C>, Plain<U>), client: &mut C, up: &mut U, timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> Piped {
     let (mut upward, mut downward) = (Way::new(upload, buffer), Way::new(download, buffer));
+    if (upload, download) == (0, 0) { (upward.road, downward.road) = (Road::Undecided, Road::Undecided) }
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
     let mut deadline = after(tokio::time::Instant::now(), timeout);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
@@ -1787,11 +1897,12 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
         let ended = std::future::poll_fn(|cx| {
             let polled = tokio::time::Instant::now();
             let mut moved = false;
-            if let Some(n) = upward.poll_read(cx, client) {
+            upward.switch(plain_client(client), plain_up(up));
+            if let Some(n) = upward.poll_in(cx, client, plain_client) {
                 add(&traffic.received, n);
                 moved = true;
             }
-            match upward.poll_write(cx, up, &traffic.upstream_sent) {
+            match upward.poll_out(cx, up, plain_up, &traffic.upstream_sent) {
                 Ok(wrote) => moved |= wrote,
                 Err(_) => return Poll::Ready(Some(Piped::Broken(true))),
             }
@@ -1800,12 +1911,13 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                 Some(false) => moved = true,
                 None => {}
             }
-            if let Some(n) = downward.poll_read(cx, up) {
+            downward.switch(plain_up(up), plain_client(client));
+            if let Some(n) = downward.poll_in(cx, up, plain_up) {
                 add(&traffic.upstream_received, n);
                 if n > 0 && traffic.first_byte.get().is_none() { traffic.first_byte.set(Some(Instant::now())) }
                 moved = true;
             }
-            match downward.poll_write(cx, client, &traffic.sent) {
+            match downward.poll_out(cx, client, plain_client, &traffic.sent) {
                 Ok(wrote) => moved |= wrote,
                 Err(_) => return Poll::Ready(Some(Piped::Broken(false))),
             }
@@ -1833,6 +1945,10 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
             }
         }).await;
         if let Some(ended) = ended { return ended }
+        if upward.turn + downward.turn >= TURN {
+            (upward.turn, downward.turn) = (0, 0);
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -2804,6 +2920,204 @@ mod tests {
             let started = Instant::now();
             assert_eq!(pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), (false, BUFFER)).await, Piped::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(5));
+        });
+    }
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    fn byte(at: usize, seed: usize) -> u8 { ((at + seed) * 31 + (at >> 8) * 7 + (at >> 16)) as u8 }
+
+    #[test]
+    fn eight_megabytes_each_way_pass_a_slow_reader_whole_and_end_by_fin() {
+        const SIZE: usize = 8_000_000;
+        async fn send(mut to: tokio::net::tcp::OwnedWriteHalf, seed: usize) {
+            let mut at = 0;
+            while at < SIZE {
+                let part: Vec<u8> = (at..SIZE.min(at + 100_003)).map(|i| byte(i, seed)).collect();
+                to.write_all(&part).await.unwrap();
+                at += part.len();
+            }
+            to.shutdown().await.unwrap();
+        }
+        async fn take(mut from: tokio::net::tcp::OwnedReadHalf, seed: usize) -> usize {
+            let (mut at, mut reads, mut part) = (0, 0, vec![0; 70_001]);
+            loop {
+                let n = from.read(&mut part).await.unwrap();
+                if n == 0 { return at }
+                assert!(part[..n].iter().enumerate().all(|(i, b)| *b == byte(at + i, seed)));
+                at += n;
+                reads += 1;
+                if reads % 16 == 0 { tokio::time::sleep(Duration::from_millis(1)).await }
+            }
+        }
+        crate::stream::block_on(async {
+            let ((client_end, client), (mut up, up_end)) = (tcp_pair().await, tcp_pair().await);
+            let mut client = crate::stream::Stream::Tcp(client);
+            let ((client_read, client_write), (up_read, up_write)) = (client_end.into_split(), up_end.into_split());
+            let traffic = Traffic::default();
+            let counted = &traffic;
+            let piping = async move { pipe_by((plain, |s| Some(s)), &mut client, &mut up, Duration::from_secs(30), (0, 0), counted, (true, BUFFER)).await };
+            let (piped, (), (), down, upward) = tokio::join!(piping, send(client_write, 1), send(up_write, 2), take(client_read, 2), take(up_read, 1));
+            assert!(matches!(piped, Piped::Ended(_)));
+            assert_eq!((down, upward), (SIZE, SIZE));
+            let counts = [&traffic.received, &traffic.sent, &traffic.upstream_received, &traffic.upstream_sent].map(Cell::get);
+            assert_eq!(counts, [SIZE as u64; 4]);
+            assert!(traffic.first_byte.get().is_some());
+        });
+    }
+
+    #[test]
+    fn a_way_goes_on_by_splice_after_the_threshold_and_reads_nothing_while_the_pipe_holds_bytes() {
+        crate::stream::block_on(async {
+            let ((mut from_end, mut from), (mut to, mut to_end)) = (tcp_pair().await, tcp_pair().await);
+            let feeding = crate::clock::spawn_local(async move {
+                let _ = from_end.write_all(&vec![7; 64_000_000]).await;
+                from_end
+            });
+            let (mut way, sent, whole) = (Way::new(0, BUFFER), Cell::new(0), |s: &TcpStream| s.local_addr().is_ok());
+            assert!(whole(&from) && whole(&to));
+            way.road = Road::Undecided;
+            way.switch(Some(&from), Some(&to));
+            assert!(matches!(way.road, Road::Undecided));
+            let held = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let (more, wrote) = std::future::poll_fn(|cx| {
+                        way.switch(Some(&from), Some(&to));
+                        let more = way.poll_in(cx, &mut from, |s| Some(s));
+                        Poll::Ready((more, way.poll_out(cx, &mut to, |s| Some(s), &sent).unwrap()))
+                    }).await;
+                    if let Road::Splice(c) = &way.road && c.held > 0 && more.is_none() && !wrote { break c.held }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert!(way.pace.done >= THRESHOLD && way.buffer.capacity() == 0);
+            assert_eq!(way.pace.done, sent.get() + held as u64);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert_eq!(way.poll_in(&mut cx, &mut from, |s| Some(s)), None);
+            let mut rest = vec![0; sent.get() as usize];
+            to_end.read_exact(&mut rest).await.unwrap();
+            assert!(rest.iter().all(|b| *b == 7));
+            feeding.abort();
+        });
+    }
+
+    #[test]
+    fn a_way_to_a_unix_socket_is_never_spliced() {
+        crate::stream::block_on(async {
+            let (from, _from_end) = tcp_pair().await;
+            let mut way = Way::new(0, BUFFER);
+            (way.road, way.pace.done) = (Road::Undecided, THRESHOLD);
+            let (near, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+            near.set_nonblocking(true).unwrap();
+            let unix = TcpStream::from_std(std::net::TcpStream::from(OwnedFd::from(near))).unwrap();
+            way.switch(Some(&from), Some(&unix));
+            assert!(matches!(way.road, Road::Copy));
+        });
+    }
+
+    async fn passed(way: &mut Way, from: &mut TcpStream, to: &mut TcpStream, sent: &Cell<u64>) -> usize {
+        std::future::poll_fn(|cx| {
+            way.switch(Some(from), Some(to));
+            let read = way.poll_in(cx, from, |s| Some(s));
+            way.poll_out(cx, to, |s| Some(s), sent).unwrap();
+            read.map_or(Poll::Pending, Poll::Ready)
+        }).await
+    }
+
+    fn spliced() -> Way {
+        let mut way = Way::new(0, BUFFER);
+        (way.road, way.pace.done) = (Road::Undecided, THRESHOLD);
+        way
+    }
+
+    #[test]
+    fn a_way_that_cannot_splice_goes_back_to_reading_and_loses_nothing() {
+        crate::stream::block_on(async {
+            let ((mut from_end, mut from), (mut to, mut to_end), (other, _other_end)) = (tcp_pair().await, tcp_pair().await, tcp_pair().await);
+            let (mut way, sent) = (spliced(), Cell::new(0));
+            let (out, _) = rustix::pipe::pipe().unwrap();
+            way.road = Road::Splice(Conduit { out, into: OwnedFd::from(other.into_std().unwrap()), held: 0 });
+            from_end.write_all(b"after the way back").await.unwrap();
+            assert_eq!(passed(&mut way, &mut from, &mut to, &sent).await, 18);
+            assert!(matches!(way.road, Road::Copy));
+            let mut got = [0; 18];
+            to_end.read_exact(&mut got).await.unwrap();
+            assert_eq!((&got, sent.get()), (b"after the way back", 18));
+        });
+    }
+
+    #[test]
+    fn bytes_behind_urgent_data_pass_a_spliced_way_and_come_before_the_end() {
+        crate::stream::block_on(async {
+            let ((from_end, mut from), (mut to, mut to_end)) = (tcp_pair().await, tcp_pair().await);
+            let (mut way, sent) = (spliced(), Cell::new(0));
+            let sock = socket2::SockRef::from(&from_end);
+            sock.send(b"one").unwrap();
+            sock.send_out_of_band(b"!").unwrap();
+            sock.send(b"two").unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+            let all = async { while passed(&mut way, &mut from, &mut to, &sent).await > 0 {} };
+            tokio::time::timeout(Duration::from_secs(5), all).await.unwrap();
+            assert!(matches!((&way.road, &way.end), (Road::Splice(_), Reading::Eof)));
+            drop(to);
+            let mut got = [0; 6];
+            to_end.read_exact(&mut got).await.unwrap();
+            assert_eq!((&got, sent.get()), (b"onetwo", 6));
+        });
+    }
+
+    #[test]
+    fn a_spliced_way_fails_on_a_reset_and_waits_when_nothing_comes() {
+        crate::stream::block_on(async {
+            let ((from_end, mut from), (mut to, _to_end)) = (tcp_pair().await, tcp_pair().await);
+            let (mut way, sent) = (spliced(), Cell::new(0));
+            assert!(tokio::time::timeout(Duration::from_millis(20), passed(&mut way, &mut from, &mut to, &sent)).await.is_err());
+            assert!(matches!(way.road, Road::Splice(_)));
+            socket2::SockRef::from(&from_end).set_linger(Some(Duration::ZERO)).unwrap();
+            drop(from_end);
+            assert_eq!(passed(&mut way, &mut from, &mut to, &sent).await, 0);
+            assert!(matches!((&way.road, &way.end), (Road::Splice(_), Reading::Failed)));
+        });
+    }
+
+    #[test]
+    fn a_pipe_under_64_kb_is_not_used_and_is_closed() {
+        let (out, into) = rustix::pipe::pipe().unwrap();
+        let far = out.try_clone().unwrap();
+        rustix::pipe::fcntl_setpipe_size(&into, 4096).unwrap();
+        assert!(Conduit::of(out, into).is_none());
+        assert_eq!(rustix::io::read(&far, &mut [0; 1]).unwrap(), 0);
+        assert!(Conduit::new().is_some());
+    }
+
+    #[test]
+    fn a_spliced_session_gives_way_after_a_turn() {
+        use std::io::Read;
+        const SIZE: usize = 64_000_000;
+        crate::stream::block_on(async {
+            let ((client_end, client), (mut up, up_end)) = (tcp_pair().await, tcp_pair().await);
+            let [mut client_end, mut up_end] = [client_end, up_end].map(|s| { let s = s.into_std().unwrap(); s.set_nonblocking(false).unwrap(); s });
+            let sending = std::thread::spawn(move || { for _ in 0..SIZE / 1_000_000 { client_end.write_all(&[7; 1_000_000]).unwrap() } });
+            let taking = std::thread::spawn(move || { let (mut part, mut all) = (vec![0; 1 << 20], 0); while let Ok(n @ 1..) = up_end.read(&mut part) { all += n } all });
+            let (mut client, traffic, most) = (crate::stream::Stream::Tcp(client), Traffic::default(), Cell::new(0));
+            {
+                let piping = pipe_by((plain, |s| Some(s)), &mut client, &mut up, Duration::from_secs(30), (0, 0), &traffic, (false, BUFFER));
+                let mut piping = std::pin::pin!(piping);
+                std::future::poll_fn(|cx| {
+                    let before = traffic.received.get();
+                    let polled = piping.as_mut().poll(cx).map(|_| ());
+                    most.set(most.get().max(traffic.received.get() - before));
+                    polled
+                }).await;
+            }
+            drop(up);
+            sending.join().unwrap();
+            assert_eq!(taking.join().unwrap(), SIZE);
+            assert!(most.get() < (TURN + PIPE_SIZE) as u64 + THRESHOLD, "{}", most.get());
         });
     }
 }
