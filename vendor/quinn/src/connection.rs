@@ -1021,6 +1021,11 @@ impl State {
             .socket
             .max_transmit_segments()
             .min(MAX_TRANSMIT_SEGMENTS);
+        // twinx patch (#3630)
+        let max_transmits = match max_datagrams {
+            1 => MAX_TRANSMIT_DATAGRAMS,
+            _ => MAX_TRANSMIT_SEGMENTS,
+        };
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1029,6 +1034,8 @@ impl State {
                 None => {
                     self.send_buffer.clear();
                     self.send_buffer.reserve(self.inner.current_mtu() as usize);
+                    // twinx patch (#3630)
+                    let max_datagrams = max_datagrams.min(max_transmits - transmits);
                     match self
                         .inner
                         .poll_transmit(now, max_datagrams, &mut self.send_buffer)
@@ -1040,7 +1047,14 @@ impl State {
                             };
                             t
                         }
-                        None => break,
+                        None => {
+                            // twinx patch (#3630)
+                            let kept = KEPT_SEGMENTS * self.inner.current_mtu() as usize;
+                            if self.send_buffer.capacity() > kept {
+                                self.send_buffer = Vec::new();
+                            }
+                            break;
+                        }
                     }
                 }
             };
@@ -1069,7 +1083,7 @@ impl State {
                 continue;
             }
 
-            if transmits >= MAX_TRANSMIT_DATAGRAMS {
+            if transmits >= max_transmits {
                 // TODO: What isn't ideal here yet is that if we don't poll all
                 // datagrams that could be sent we don't go into the `app_limited`
                 // state and CWND continues to grow until we get here the next time.
@@ -1336,6 +1350,10 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// The maximum amount of datagrams that are sent in a single transmit
 ///
 /// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+/// memory allocations when calling `poll_transmit()`.
+// twinx patch (#3630): 44 datagrams of 1452 bytes, the most that path MTU discovery reaches by
+// default, are 63888 bytes; one UDP send takes 65507.
+const MAX_TRANSMIT_SEGMENTS: usize = 44;
+
+// twinx patch (#3630): a larger send buffer is freed when there is nothing more to send.
+const KEPT_SEGMENTS: usize = 10;
