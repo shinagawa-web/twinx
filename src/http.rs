@@ -1093,16 +1093,19 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         requests += 1;
         let mut phase = Phase::default();
         let default = &config.servers[at];
-        let known = std::sync::Mutex::new(None::<Box<(String, (usize, usize))>>);
+        let known = Cell::new(None::<Box<(String, (usize, usize))>>);
         let h3 = ssl.as_ref().is_some_and(|s| s.alpn == "h3");
         let sni = ssl.as_deref().filter(|_| h3 || !matches!(stream, Stream::Pipe(_)));
         let buffers = |host: Option<&str>| {
-            let mut known = known.lock().unwrap();
-            if let Some(k) = known.as_ref().filter(|k| Some(&*k.0) == host) { return k.1 }
+            if let Some(k) = known.take().filter(|k| Some(&*k.0) == host) {
+                let found = k.1;
+                known.set(Some(k));
+                return found;
+            }
             let steps = Steps::default();
             let Some(name) = host.filter(|_| !h3) else { return server_when_read(config, listen, sni, None).level.large_header_buffers };
             let found = server(config, listen, crate::tls::over_quic(ssl.as_deref()), Some(name), &steps).0.level.large_header_buffers;
-            if steps.left() < twinx_engine::backtrack::STEPS { *known = Some(Box::new((name.to_string(), found))) }
+            if steps.left() < twinx_engine::backtrack::STEPS { known.set(Some(Box::new((name.to_string(), found)))) }
             found
         };
         let (mut came, mut read_on, mut ends) = (false, false, Ends::default());
