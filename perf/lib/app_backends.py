@@ -57,6 +57,9 @@ REST = {body: records(6, body) + END for body in (SMALL, LARGE)}
 UWSGI_ANSWER = {body: b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\n"
                       b"X-Answered-By: uwsgi\r\n\r\n%s" % (len(body), body) for body in (SMALL, LARGE)}
 
+SESSION = (b"Set-Cookie: PHPSESSID=5f2d8c0b7a9e4e61b3c4d5e6f7; path=/\r\nExpires: Thu, 19 Nov 1981 08:52:00 GMT\r\n"
+           b"Cache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\n")
+
 
 def body_for(request):
     return LARGE if b"/64k" in request else SMALL
@@ -68,8 +71,9 @@ def fastcgi(data, count):
     while len(data) >= at + 8:
         length = data[at + 4] << 8 | data[at + 5]
         if data[at + 1] == 5 and not length:
-            head = records(6, b"X-Powered-By: PHP/8.4.1\r\nX-Requests: %d\r\n"
-                              b"Content-type: text/html; charset=UTF-8\r\n\r\n" % count)
+            session = SESSION if b"/session" in data else b""
+            head = records(6, b"X-Powered-By: PHP/8.4.1\r\nX-Requests: %d\r\n" % count + session +
+                              b"Content-type: text/html; charset=UTF-8\r\n\r\n")
             return head + REST[body_for(data)], not data[10] & 1
         at += 8 + length + data[at + 6]
     return None

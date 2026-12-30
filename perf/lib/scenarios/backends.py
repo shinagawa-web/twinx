@@ -26,6 +26,8 @@ SCENARIOS = [
      "expect": {"status": 200, "length": 100, "version": "2", "content-type": "application/grpc", "grpc-status": "0"}},
     {"feature": "FastCGI", "name": "fastcgi_pass, 100 bytes, kept alive", "path": "/index.php", "primed": True,
      **fastcgi(), "expect": {**proxied(100), "x-requests": "2"}},
+    {"feature": "FastCGI", "name": "fastcgi_pass, a page with a session", "path": "/session.php", "primed": True,
+     **fastcgi(), "expect": {**proxied(100), "x-requests": "2", "pragma": "no-cache"}},
     {"feature": "FastCGI", "name": "fastcgi_pass, 64k answer", "path": "/64k.php", "primed": True,
      **fastcgi(), "expect": {**proxied(64 << 10), "x-requests": "2"}},
     {"feature": "FastCGI", "name": "fastcgi_cache, HIT", "path": "/index.php", "primed": True,
