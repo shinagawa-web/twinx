@@ -487,13 +487,13 @@ def wrk(port, q, seconds, load_cpu):
     threads = max(1, min(len(load_cpu), q["connections"]))
     cmd = ["taskset", "-c", cpu_list(load_cpu), "wrk", "-t", str(threads), "-c", str(q["connections"]),
            "-d", f"{seconds}s", "--timeout", "5s", "-s", "/perf/chunked.lua" if q.get("chunked") else "/perf/post.lua" if q.get("post")
-           else "/perf/proxy_protocol.lua" if q.get("proxy_protocol") else "/perf/report.lua"]
+           else "/perf/proxy_protocol.lua" if q.get("proxy_protocol") else "/perf/first.lua" if q.get("first") else "/perf/report.lua"]
     for h in q.get("headers", []) + (["Connection: close"] if q.get("close") else []):
         cmd += ["-H", h]
     cmd.append(url(port, q))
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=seconds + 60,
-                             env={**os.environ, "WRK_CONNECTIONS": str(q["connections"])}).stdout
+                             env={**os.environ, "WRK_CONNECTIONS": str(q["connections"]), "WRK_FIRST": q.get("first", "")}).stdout
     except subprocess.TimeoutExpired:
         return {"error": "wrk did not finish"}
     lines = [l for l in out.splitlines() if l.startswith("{")]

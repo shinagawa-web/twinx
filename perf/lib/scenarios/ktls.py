@@ -14,7 +14,11 @@ KINDS = {
     "return": {"path": "/return", "server": CERT + RETURN, "expect": OK},
     "file of 4k": files(4 << 10),
     "file of 64k": files(64 << 10),
+    "file of 128k": files(128 << 10),
+    "file of 256k": files(256 << 10),
+    "file of 512k": files(512 << 10),
     "file of 1024k": files(1 << 20),
+    "return after a file of 1024k": {**files(1 << 20), "first": "/static/1024k.bin", "path": "/return", "server": CERT + RETURN + STATIC, "expect": OK},
     "a new connection for each request": {"path": "/return", "close": True, "server": CERT + RETURN, "expect": {**OK, "connection": "close"}},
 }
 SCENARIOS = [
