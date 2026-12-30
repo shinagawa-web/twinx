@@ -607,4 +607,39 @@ mod tests {
         }
         assert!(coder.code(&bomb, false, false).is_err());
     }
+
+    #[test]
+    fn gunzip_fails_in_broken_data() {
+        let head = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        let good = gzipped(&text(90));
+        let block_type: &[u8] = &[7];
+        let stored_length: &[u8] = &[1, 5, 0, 0, 0];
+        let distance: &[u8] = &[3, 2, 0];
+        for data in [block_type, stored_length, distance] {
+            let broken = [&head[..], data].concat();
+            for (data, before) in [(broken.clone(), Vec::new()), ([&good[..], &broken].concat(), text(90))] {
+                for size in [1, data.len()] {
+                    let (mut coder, mut got) = (Coder::gunzip(), Vec::new());
+                    let failed = data.chunks(size).find_map(|part| match coded(&mut coder, part, false) {
+                        Ok(parts) => { got.extend(parts.concat()); None }
+                        Err(why) => Some(why),
+                    });
+                    assert_eq!(failed.as_deref(), Some("inflate() failed: 0, -3"), "{data:?}");
+                    assert_eq!(got, if size == 1 { before.clone() } else { Vec::new() });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gunzip_gives_what_came_before_the_end_of_a_truncated_answer() {
+        let plain = text(5000);
+        let gz = gzipped(&plain);
+        for n in 1..gz.len() {
+            let mut coder = Coder::gunzip();
+            let got = coded(&mut coder, &gz[..n], false).unwrap().concat();
+            assert!(plain.starts_with(&got) && (n < gz.len() - 8 || got == plain), "{n}");
+            assert_eq!(coder.end().unwrap_err(), "inflate() returned -5 on response end", "{n}");
+        }
+    }
 }
