@@ -143,7 +143,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -151,7 +151,83 @@ struct Held(Arc<Mutex<Hold>>);
 #[derive(Debug)]
 pub struct Reads(Held);
 
-pub enum Came { Head(crate::h2::Answered), Bytes(usize) }
+pub enum Came { Head(crate::h2::Answered), Bytes(usize), Plain(Plain) }
+
+#[derive(Debug, Default)]
+struct Course { sent: usize, passed: usize, end: Option<Result<(), (std::io::Result<usize>, usize)>>, over: bool, waker: Option<Waker> }
+
+#[derive(Debug)]
+pub struct Plain { file: crate::ofc::Handle, start: u64, len: u64, at: u64, course: Arc<Mutex<Course>> }
+
+impl PartialEq for Plain {
+    fn eq(&self, other: &Plain) -> bool { Arc::ptr_eq(&self.course, &other.course) }
+}
+
+pub struct Following(Arc<Mutex<Course>>);
+
+impl Plain {
+    pub fn new(file: crate::ofc::Handle, start: u64, len: u64) -> (Plain, Following) {
+        let course = Arc::new(Mutex::new(Course::default()));
+        (Plain { file, start, len, at: 0, course: course.clone() }, Following(course))
+    }
+
+    pub fn left(&self) -> u64 { self.len - self.at }
+
+    pub fn gone(&self) -> bool { Arc::strong_count(&self.course) == 1 }
+
+    pub fn read(&mut self, buf: &mut Vec<u8>, most: usize) -> usize {
+        let (want, before, piece) = (self.left().min(most as u64) as usize, buf.len(), crate::http::PIECE as usize);
+        buf.reserve(want);
+        let got = crate::http::read_behind(&self.file, buf, want, self.start + self.at);
+        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
+        buf.truncate(before + whole);
+        self.at += whole as u64;
+        if whole == 0 {
+            let asked = self.left().min(piece as u64) as usize;
+            self.course.lock().unwrap().end = Some(Err((got, asked)));
+        }
+        whole
+    }
+
+    pub fn sent(&self, n: usize, buffer: usize) {
+        let mut course = self.course.lock().unwrap();
+        course.sent += n;
+        course.passed = crate::h2::passed_on(course.sent, buffer).min(self.len as usize);
+        if self.at < self.len || course.passed < self.len as usize || course.end.is_some() { return }
+        course.end = Some(Ok(()));
+        let waker = course.waker.take();
+        drop(course);
+        if let Some(waker) = waker { waker.wake(); }
+    }
+
+    pub fn finish(self) {
+        let mut course = self.course.lock().unwrap();
+        course.passed = self.len as usize;
+        course.end.get_or_insert(Ok(()));
+    }
+}
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        let waker = { let mut course = self.course.lock().unwrap(); course.over = true; course.waker.take() };
+        if let Some(waker) = waker { waker.wake(); }
+    }
+}
+
+impl Following {
+    pub fn sent(&self) -> usize { self.0.lock().unwrap().sent }
+
+    pub fn passed(&self) -> usize { self.0.lock().unwrap().passed }
+
+    pub fn end(&mut self) -> impl Future<Output = Option<Result<(), (std::io::Result<usize>, usize)>>> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut course = self.0.lock().unwrap();
+            if course.over || matches!(course.end, Some(Ok(()))) { return Poll::Ready(course.end.take()) }
+            listen(&mut course.waker, cx);
+            Poll::Pending
+        })
+    }
+}
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
     let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
@@ -171,6 +247,7 @@ impl Reads {
     fn poll_next(&mut self, cx: &mut Context, buf: &mut Vec<u8>, room: usize) -> Poll<Came> {
         let mut hold = self.0.0.lock().unwrap();
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
+        if hold.bytes.is_empty() && let Some(plain) = hold.plain.take() { return Poll::Ready(Came::Plain(plain)) }
         let n = hold.bytes.len().min(room);
         if n == 0 {
             if hold.ended && room > 0 {
@@ -190,7 +267,8 @@ impl Reads {
 
 impl Drop for Reads {
     fn drop(&mut self) {
-        let (writer, waiting) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting)) };
+        let (writer, waiting, plain) = { let mut hold = self.0.0.lock().unwrap(); hold.gone = true; (hold.writer.take(), std::mem::take(&mut hold.waiting), hold.plain.take()) };
+        drop(plain);
         writer.into_iter().chain(waiting).for_each(Waker::wake);
     }
 }
@@ -348,6 +426,20 @@ impl Stream {
 
     pub fn handing(&mut self) -> Option<&mut Option<Handing>> {
         match self { Stream::Pipe(Pipe::Answer(a)) => Some(&mut a.handing).filter(|h| h.is_some()), _ => None }
+    }
+
+    pub fn takes_plain(&self) -> bool {
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+    }
+
+    pub fn give(&self, plain: Plain) {
+        let Stream::Pipe(Pipe::Answer(a)) = self else { return };
+        let mut hold = a.to.0.lock().unwrap();
+        if hold.gone || hold.ended { return }
+        hold.plain = Some(plain);
+        let reader = hold.reader.take();
+        drop(hold);
+        if let Some(reader) = reader { reader.wake(); }
     }
 
     pub fn tell_sending(&mut self, to: Option<Arc<OnceLock<crate::http::Answering>>>) {
