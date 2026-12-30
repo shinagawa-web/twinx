@@ -6274,6 +6274,10 @@ impl<K: Run> Env for Scope<'_, '_, '_, K> {
         self.to.set_captures(re, caps);
     }
 
+    fn located(&mut self, re: &twinx_engine::pattern::BytesRegex, caps: &twinx_engine::pattern::BytesCaptures) {
+        self.to.set_byte_captures(re, caps);
+    }
+
     fn matches(&mut self, re: &twinx_engine::pattern::Regex, steps: &Steps) -> Result<bool, Failed> {
         let caps = re.captures(&self.to.uri, steps)?;
         match &caps { Some(caps) => self.to.set_captures(re, caps), None => self.to.clear_captures() }

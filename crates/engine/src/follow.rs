@@ -8,7 +8,7 @@ use crate::location::{ErrorPageTarget, Fallback, error_page_for, error_page_stat
 use crate::pattern::Failed;
 use crate::route;
 use crate::script::{At, Env, Script, Scripted, Stop, Value, run};
-use crate::vars::{Part, Template, Var, bytes, text};
+use crate::vars::{Part, Template, Var, bytes, raw, text};
 
 pub const URI_CHANGES: usize = 11;
 
@@ -28,14 +28,17 @@ pub fn located<K: Kind>(server: &ServerOf<K>, uri: &str, steps: &Steps) -> Resul
     Ok(Located { captures, ..plain })
 }
 
+fn set_located<K: Kind>(server: &ServerOf<K>, uri: &str, (i, spans): route::Hit, env: &mut impl Env) {
+    let Match::Regex(re) = &server.locations[i].kind else { return };
+    let subject = raw(uri);
+    if let Some(caps) = re.found(&subject, spans) { env.located(re, &caps) }
+}
+
 fn captured<K: Kind>(server: &ServerOf<K>, uri: &str, (i, spans): route::Hit) -> Option<Captures> {
     let Match::Regex(re) = &server.locations[i].kind else { return None };
     let subject = bytes(uri);
     let caps = re.found(&subject, spans)?;
-    let at = |i: usize| caps.get(i).to_vec();
-    let mut captures: Captures = (0..caps.count()).map(|i| (i.to_string(), at(i))).collect();
-    captures.extend(re.names().enumerate().filter_map(|(i, name)| Some((name?.to_string(), at(i)))));
-    Some(captures)
+    Some(caps.named(re))
 }
 
 #[derive(Default)]
@@ -68,13 +71,13 @@ pub fn relocated<K: Kind>(server: &ServerOf<K>, env: &mut impl Env, predicates: 
         let (env, predicates, set) = &mut *state.borrow_mut();
         if let Some(hit) = hit.filter(|hit| *set != Some(hit.0)) {
             *set = Some(hit.0);
-            if let Some(captures) = captured(server, &uri, hit.clone()) { env.set_captures(captures) }
+            set_located(server, &uri, hit.clone(), *env);
         }
         Some(predicates.holds(i, t, *env))
     });
     if let Some(failed) = failed { return Err(failed) }
     let (env, _, set) = state.into_inner();
-    if let Some(captures) = regex.filter(|hit| set != Some(hit.0)).and_then(|hit| captured(server, &uri, hit)) { env.set_captures(captures) }
+    if let Some(hit) = regex.filter(|hit| set != Some(hit.0)) { set_located(server, &uri, hit, env) }
     Ok((found, adds_slash))
 }
 
