@@ -1,6 +1,6 @@
 from .http2 import H2, OK2
 from .http3 import H3, OK3
-from .shared import RETURN, STATIC, UNLIMITED
+from .shared import BACKEND, RETURN, STATIC, UNLIMITED, proxied
 
 ORDER = 115
 
@@ -21,4 +21,10 @@ SCENARIOS = [
         ("static 4k", STATIC, "/static/4k.bin", 4096, {"files": FILES}),
         ("return with a log", "access_log @prefix@/logs/access.log; " + RETURN, "/return", 3, LOG),
     )
+] + [
+    {"feature": "logging", "name": "proxy, access_log in the format main", "rounds": 9, "path": "/proxy",
+     "http": "log_format main '$remote_addr - $remote_user [$time_local] \"$request\" $status $body_bytes_sent \"$http_referer\" \"$http_user_agent\" \"$http_x_forwarded_for\"'; "
+             f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
+     "server": "location /proxy { access_log @prefix@/logs/access.log main; proxy_pass http://backend; }",
+     "direct": BACKEND, "accepts": BACKEND, "expect": proxied(100), **LOG},
 ]
