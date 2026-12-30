@@ -93,11 +93,15 @@ pub struct Conn {
     pub seat: Option<crate::http::Seat>,
     pub timer: crate::stream::Timer,
     pub nodelay: bool,
+    pub ahead: Option<Box<Sent>>,
 }
+
+#[derive(Debug)]
+pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub start: Instant, pub at: Instant, pub failed: Option<std::io::Error> }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
-        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false }
+        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false, ahead: None }
     }
 
     pub fn set_nodelay(&mut self) {
@@ -524,7 +528,7 @@ impl Upstream {
         self.peers.len() == 1 && !sticky && matches!(self.balance, Balance::RoundRobin)
     }
 
-    fn uncounted(&self) -> bool {
+    pub fn uncounted(&self) -> bool {
         self.lone() && self.peers[0].max_conns == 0 && self.state.zone.get().is_none() && self.state.counts.get().is_none()
     }
 
