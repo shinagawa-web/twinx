@@ -231,8 +231,9 @@ fn main() -> std::io::Result<()> {
             "a" => run::<true, false, false>(port).await,
             "b" => run::<false, true, false>(port).await,
             "c" => run::<false, false, true>(port).await,
+            "ab" => run::<true, true, false>(port).await,
             "abc" => run::<true, true, true>(port).await,
-            _ => panic!("usage: PORT none|a|b|c|abc"),
+            _ => panic!("usage: PORT none|a|b|c|ab|abc"),
         }
     }))))
 }

@@ -11,7 +11,7 @@ SERVERS = [(n, *ALL[n]) for n in ("tokio", FIRST, "tokio again")]
 EVERY = [(n, *v) for n, v in ALL.items()]
 PARTS = [("tokio", "on_tokio", 7101), ("no part", "on_parts", 7111, "none"), ("a buffers", "on_parts", 7121, "a"),
          ("tokio again", "on_tokio", 7131), ("b sweep", "on_parts", 7141, "b"), ("c first", "on_parts", 7151, "c"),
-         ("mixed", "on_mixed", 7161), ("d all", "on_parts", 7171, "abc")]
+         ("mixed", "on_mixed", 7161), ("d all", "on_parts", 7171, "abc"), ("a and b", "on_parts", 7181, "ab")]
 PING = ["-t", "ping_mbulk"]
 FULL = [("c=192 P=1", 3, 64, 1, PING), ("c=192 P=16", 3, 64, 16, PING)]
 NEW = ("PING c=32 new connections", 2, 16, 1, PING + ["-k", "0"])

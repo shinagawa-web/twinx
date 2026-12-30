@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         load: [0]
-        machine: [1, 2, 3, 4, 5, 6, 7, 8]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       LOAD: ${{ matrix.load }}
     steps:
@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo sysctl -w net.ipv4.tcp_tw_reuse=1
           sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
-          sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7180
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7190
           sudo sysctl -w net.ipv4.tcp_max_tw_buckets=1000
           time python3 -u run.py parts 16 | tee target/parts.txt
           uptime
