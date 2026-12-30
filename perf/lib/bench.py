@@ -18,6 +18,7 @@ With --profile, twinx runs one more round of each scenario under perf record, no
 measured, and the symbols it spent its CPU in are written to profile/ beside --out.
 """
 
+import concurrent.futures
 import argparse
 import asyncio
 import gzip
@@ -482,6 +483,28 @@ def upstream_accepts(port):
 
 
 def wrk(port, q, seconds, load_cpu):
+    if not q.get("close") or len(load_cpu) < 2:
+        return wrk_once(port, q, seconds, load_cpu)
+    n = len(load_cpu)
+    each = [{**q, "connections": q["connections"] // n + (i < q["connections"] % n)} for i in range(n)]
+    with concurrent.futures.ThreadPoolExecutor(n) as pool:
+        runs = list(pool.map(lambda i: wrk_once(port, each[i], seconds, [load_cpu[i]]), range(n)))
+    bad = [r for r in runs if "error" in r]
+    if bad:
+        return bad[0]
+    r = {}
+    for k in runs[0]:
+        values = [x[k] for x in runs]
+        if k in ("requests", "rps", "mb_per_s", "socket_errors", "bad_status"):
+            r[k] = round(sum(values), 2)
+        elif k == "p50_ms":
+            r[k] = sorted(values)[n // 2]
+        else:
+            r[k] = None if None in values else max(values)
+    return r
+
+
+def wrk_once(port, q, seconds, load_cpu):
     """Requests with keep-alive, or, with close, each asking for Connection: close, so wrk
     opens a connection for each."""
     threads = max(1, min(len(load_cpu), q["connections"]))
