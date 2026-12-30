@@ -1156,6 +1156,72 @@ fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Ve
     direct
 }
 
+pub struct Brief<'a> {
+    pub method: &'a str,
+    pub uri: &'a str,
+    pub target: &'a [u8],
+    pub line: &'a [u8],
+    pub host: &'a str,
+    pub referer: Option<&'a [u8]>,
+    pub agent: Option<&'a [u8]>,
+    pub peer: SocketAddr,
+    pub number: u64,
+    pub requests: u64,
+    pub started: crate::clock::Stamp,
+    pub length: usize,
+    pub status: u16,
+    pub bytes: usize,
+    pub body: usize,
+}
+
+impl Brief<'_> {
+    pub fn knows(line: &Template) -> bool {
+        line.0.iter().all(|part| match part {
+            Part::Text(_) => true,
+            Part::Var(Var::Http(name)) => name.eq_ignore_ascii_case("referer") || name.eq_ignore_ascii_case("user-agent"),
+            Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
+                | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength),
+        })
+    }
+
+    pub fn log_line(&self, line: &Template, escape: Escape, out: &mut Vec<u8>) {
+        let now = Now::default();
+        for part in &line.0 {
+            let var = match part { Part::Text(t) => { out.extend_from_slice(&raw(t)); continue } Part::Var(v) => v };
+            let value = match var {
+                Var::Uri => Some(self.uri.as_bytes()),
+                Var::RequestMethod => Some(self.method.as_bytes()),
+                Var::RequestUri => Some(self.target),
+                Var::Request => Some(self.line),
+                Var::Host => Some(self.host.as_bytes()),
+                Var::Http(name) => if name.eq_ignore_ascii_case("referer") { self.referer } else { self.agent },
+                Var::RemoteUser => None,
+                _ => { self.number(var, &now, out); continue }
+            };
+            match (value, escape) {
+                (Some(value), _) => escaped(value, escape, out),
+                (None, Escape::Default) => out.push(b'-'),
+                (None, _) => {}
+            }
+        }
+    }
+
+    fn number(&self, var: &Var, now: &Now, out: &mut Vec<u8>) {
+        let _ = match var {
+            Var::Status => write!(out, "{:03}", self.status),
+            Var::RequestLength => write!(out, "{}", self.length),
+            Var::BytesSent => write!(out, "{}", self.bytes),
+            Var::BodyBytesSent => write!(out, "{}", self.body),
+            Var::RemoteAddr => write!(out, "{}", self.peer.ip()),
+            Var::Connection => write!(out, "{}", self.number),
+            Var::ConnectionRequests => write!(out, "{}", self.requests),
+            Var::RequestTime => write!(out, "{}", seconds(crate::clock::tick_instant().saturating_duration_since(self.started.instant()))),
+            Var::Msec => { let now = now.get(); write!(out, "{}.{:03}", now.timestamp(), now.timestamp_subsec_millis()) }
+            _ => { now.with_text(matches!(var, Var::TimeIso8601), |text| out.extend_from_slice(text)); Ok(()) }
+        };
+    }
+}
+
 fn escaped(value: &[u8], escape: Escape, out: &mut Vec<u8>) {
     let same = |&b: &u8| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
     match escape {
