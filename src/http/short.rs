@@ -641,7 +641,7 @@ impl Text {
     fn write(&self, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         let kept = self.dated();
         let size = Size { status: self.code, head: self.text_at, body: kept.1.len() - self.text_at };
-        if let Stream::Tcp(_) = stream { return Some((put(stream, cx, &kept.1)?, size)) }
+        if stream.is_plain() { return Some((put(stream, cx, &kept.1)?, size)) }
         ROOM.with_borrow_mut(|room| {
             room.clear();
             room.extend_from_slice(&kept.1);
@@ -723,7 +723,7 @@ impl Files {
 thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
 
 pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> {
-    let tls = match stream { Stream::Tcp(_) => false, Stream::Server(..) => true, _ => return None };
+    let tls = match stream { Stream::Tcp(_) | Stream::Fresh(_) => false, Stream::Server(..) => true, _ => return None };
     let (server, level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
     if !keeps(level) { return None }
     if let Short::Proxy(direct) = short { return Some(Found::Proxied(server, level, direct, asked)) }
@@ -1125,7 +1125,7 @@ mod tests {
                 let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
                 client.set_nodelay(true).unwrap();
                 let stream = listener.accept().await.unwrap().0;
-                let _task = crate::clock::spawn_local(serving(config.clone(), stream, false, (address(), address(), (address(), 0)), Busy::new()));
+                let _task = crate::clock::spawn_local(serving(config.clone(), stream.into(), false, (address(), address(), (address(), 0)), Busy::new()));
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 for (pieces, short) in sent.iter().zip(want) {
                     let level = &config.servers[0].locations[0].level;
@@ -1234,7 +1234,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let stream = listener.accept().await.unwrap().0;
-            let _task = crate::clock::spawn_local(serving(config.clone(), stream, false, (address(), address(), (address(), 0)), Busy::new()));
+            let _task = crate::clock::spawn_local(serving(config.clone(), stream.into(), false, (address(), address(), (address(), 0)), Busy::new()));
             let (mut other, mut shorts) = (None, Vec::new());
             for pieces in [vec![ANSWER], vec![ANSWER], vec![&ANSWER[..30], &ANSWER[30..]], vec!["HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nok"], vec![ANSWER]] {
                 client.write_all(ASKED.as_bytes()).await.unwrap();
@@ -1268,7 +1268,7 @@ mod tests {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
                 let stream = listener.accept().await.unwrap().0;
-                let _task = crate::clock::spawn_local(serving(config.clone(), stream, false, (address(), address(), (address(), 0)), Busy::new()));
+                let _task = crate::clock::spawn_local(serving(config.clone(), stream.into(), false, (address(), address(), (address(), 0)), Busy::new()));
                 let mut got = Vec::new();
                 client.write_all(ASKED.as_bytes()).await.unwrap();
                 let mut other = backend.accept().await.unwrap().0;
@@ -1376,7 +1376,7 @@ mod tests {
     async fn answered_bytes(config: &Arc<Config>, asked: &str, (mut client, server): (TcpStream, TcpStream)) -> Vec<u8> {
         client.write_all(asked.as_bytes()).await.unwrap();
         client.shutdown().await.unwrap();
-        let _task = crate::clock::spawn_local(serving(config.clone(), server, false, (address(), address(), (address(), 0)), Busy::new()));
+        let _task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
         let mut got = Vec::new();
         client.read_to_end(&mut got).await.unwrap();
         got
@@ -1448,7 +1448,7 @@ mod tests {
 
     async fn logged(config: &Arc<Config>, asked: &str, (mut client, server): (TcpStream, TcpStream), wants: usize) {
         client.write_all(asked.as_bytes()).await.unwrap();
-        let task = crate::clock::spawn_local(serving(config.clone(), server, false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+        let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
         let mut got = vec![0; wants];
         client.read_exact(&mut got).await.unwrap();
         drop(client);
@@ -1541,7 +1541,7 @@ mod tests {
                     assert_eq!(taken(&http, ASKED), name == "short");
                     let mut client = TcpStream::connect(clients.local_addr().unwrap()).await.unwrap();
                     let server = clients.accept().await.unwrap().0;
-                    let task = crate::clock::spawn_local(serving(config, server, false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                    let task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
                     PASSED.set((0, 0));
                     for path in ["/", "/a?b=%20", "/full", "/slow", "/slow?chunked", "/chunked", "/"] {
                         client.write_all(format!("GET {path} HTTP/1.1\r\nHost: s.t:80\r\nUser-Agent: \"x\" \\ y\r\n\r\n").as_bytes()).await.unwrap();
@@ -1574,7 +1574,7 @@ mod tests {
     }
 
     async fn over_tls(config: &Arc<Config>, name: &str, (client, server): (TcpStream, TcpStream)) -> (Stream, tokio::task::JoinHandle<()>) {
-        let task = crate::clock::spawn_local(serving(config.clone(), server, true, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+        let task = crate::clock::spawn_local(serving(config.clone(), server.into(), true, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
         let tls = crate::tls::client((true, true, [true, true]), None, None).unwrap();
         let client = crate::tls::connect(client, ("127.0.0.1".parse().unwrap(), Some(name)), Duration::from_secs(5), &tls).await.unwrap();
         (client, task)
@@ -1970,7 +1970,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let stream = listener.accept().await.unwrap().0;
-            let _task = crate::clock::spawn_local(serving(config.clone(), stream, false, (address(), address(), (address(), 0)), Busy::new()));
+            let _task = crate::clock::spawn_local(serving(config.clone(), stream.into(), false, (address(), address(), (address(), 0)), Busy::new()));
             let (mut other, mut shorts, mut first) = (None, Vec::new(), None);
             let whole = told(SCRIPT);
             for pieces in [vec![&whole[..]], vec![&whole], vec![&whole[..30], &whole[30..]], vec![&whole[..whole.len() - 16], &whole[whole.len() - 16..]], vec![&told(&SCRIPT.replace("X-One", "X-Pad"))], vec![&whole]] {
