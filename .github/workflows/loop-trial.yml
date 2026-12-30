@@ -31,7 +31,7 @@ jobs:
       - name: Install redis-benchmark, perf and Rust
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q redis-tools strace
+          sudo apt-get install -y -q redis-tools strace libc6-dbg
           sudo apt-get install -y -q "linux-tools-$(uname -r)" || sudo apt-get install -y -q linux-tools-azure
           perf=$(ls /usr/lib/linux-tools*/*/perf | sort -V | tail -1)
           "$perf" --version
@@ -60,7 +60,7 @@ jobs:
           sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
           sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7190
           sudo sysctl -w net.ipv4.tcp_max_tw_buckets=1000
-          time python3 -u run.py profile 4 | tee target/profile.txt
+          time python3 -u run.py profile 3 | tee target/profile.txt
           uptime
 
       - uses: actions/upload-artifact@v7

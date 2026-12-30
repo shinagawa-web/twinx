@@ -248,8 +248,9 @@ def profile():
     names = [s[0] for s in servers]
     children = {n: start(b, p) for n, b, p in servers}
     events = ["instructions:u", "instructions:k", "cycles:u", "cycles:k"]
-    first = counted(children["tokio"].pid, events)
-    print("first count, idle:", first)
+    first = {}
+    window(ALL["tokio"][1], FULL[0], during=lambda: first.update(counted(children["tokio"].pid, events)))
+    print("first count, under load:", first)
     hardware = all(first.get(e) is not None for e in events)
     event, unit = ("cycles", "cycles") if hardware else ("cpu-clock", "ns")
     if not hardware: events = []
