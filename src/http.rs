@@ -1,4 +1,4 @@
-mod short;
+pub(crate) mod short;
 pub use short::Short;
 
 use std::borrow::Cow;
