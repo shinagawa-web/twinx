@@ -1,3 +1,4 @@
+mod kept;
 pub(crate) mod short;
 pub use short::{Ahead, Short};
 
@@ -584,6 +585,7 @@ pub fn accept(config: Arc<Config>, listeners: Vec<Listener>, worker: usize) -> R
             let (addr, tls, module) = addrs[i];
             match &accepted {
                 Ok(_) => crate::shm::count(Stat::Accepted),
+                Err(e) if kept::gave_way(e) => continue,
                 Err(e) => { tokio::time::sleep(not_accepted(&config, (addr, module), e)).await; continue }
             }
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| TcpStream::from_std(s).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
@@ -1099,7 +1101,7 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
         }
     };
     let log = move || asked.log((server, level), (&size, None), from, |severity, msg| tell(level, severity, msg));
-    if left.is_empty() {
+    if left.is_empty() && !stream.buffered() {
         crate::shm::count(Stat::Requests);
         log();
         return Some((level, None))
@@ -1137,7 +1139,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     }
     let at = default_at(&owned, listen, crate::tls::over_quic(ssl.as_deref()));
     let seat = SEAT.try_with(|s| s.0.clone()).ok();
-    let shortens = ssl.is_none() && !to_https && origin.is_none() && matches!(stream, Stream::Tcp(_)) && short::listens(&owned, listen);
+    let shortens = !to_https && origin.is_none() && matches!(stream, Stream::Tcp(_) | Stream::Server(..)) && short::listens(&owned, listen, ssl.is_some());
     'requests: loop {
         let config = &owned;
         let pipelined = !buf.is_empty() && requests > 0;
@@ -1166,7 +1168,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let (end, overflowed, room, gone, mut ahead) = loop {
             let begun = !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())]));
             came |= !buf.is_empty();
-            let (ahead, answered) = if shortens && read_on && !in_pieces {
+            let (ahead, answered) = if shortens && read_on && !in_pieces && ssl.as_ref().is_none_or(|s| !s.early) {
                 lend_timer(&mut timer);
                 let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started)).await;
                 borrow_timer(&mut timer);
@@ -4968,8 +4970,11 @@ fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, Path
 }
 
 fn nonblocking(p: &std::path::Path, walk: Option<crate::symlinks::Walk>) -> crate::ofc::Fresh {
-    if let Some(walk) = walk { return walk.open(p, libc::O_RDONLY | libc::O_NONBLOCK) }
-    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
+    let open = || match walk {
+        Some(walk) => walk.open(p, libc::O_RDONLY | libc::O_NONBLOCK),
+        None => std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m))),
+    };
+    open().or_else(|e| if kept::gave_way(&e) { open() } else { Err(e) })
 }
 
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {

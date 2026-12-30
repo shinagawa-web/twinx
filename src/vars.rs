@@ -1173,6 +1173,7 @@ pub struct Brief<'a> {
     pub host_line: &'a [u8],
     pub server_name: &'a str,
     pub local: SocketAddr,
+    pub tls: bool,
     pub passed: Option<Passed<'a>>,
     pub referer: Option<&'a [u8]>,
     pub agent: Option<&'a [u8]>,
@@ -1213,7 +1214,7 @@ impl Brief<'_> {
                 Var::RemoteUser | Var::Http(_) => None,
                 Var::ServerName => Some(self.server_name.as_bytes()),
                 Var::ServerProtocol => Some(&b"HTTP/1.1"[..]),
-                Var::Scheme => Some(&b"http"[..]),
+                Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
                 Var::UpstreamAddr => self.passed.map(|p| p.addr.as_bytes()),
                 Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_) if self.passed.is_none() => None,
                 _ => { self.number(var, &now, out); continue }
