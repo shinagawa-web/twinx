@@ -2996,6 +2996,10 @@ mod tests {
         assert_eq!(*got.borrow(), Some((true, true)));
     }
 
+    fn used(short: &crate::http::Short) -> bool {
+        matches!(short, crate::http::Short::Text(text) if text.used_over_h3())
+    }
+
     fn quiet(dir: &std::path::Path, http: &str, location: &str) -> Arc<Config> {
         let text = format!("events {{ }} http {{ access_log off; ssl_reject_handshake on; {http} server {{ listen 127.0.0.1:1 quic; location / {{ {location} }} }} }}");
         Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
@@ -3055,7 +3059,7 @@ mod tests {
                 over_quic(config, |conn| async move {
                     for (asked, takes) in cases {
                         let answer = answers(&conn, std::slice::from_ref(asked)).await;
-                        let used = kept.servers[0].locations[0].level.short.as_ref().is_some_and(|s| s.used_over_h3());
+                        let used = kept.servers[0].locations[0].level.short.as_deref().is_some_and(used);
                         assert_eq!(used, *takes && before.is_empty(), "{lines} {asked:?}");
                         answered.borrow_mut().extend(answer);
                     }
@@ -3074,7 +3078,7 @@ mod tests {
         over_quic(config, |conn| async move {
             for short in [true, false] {
                 assert!(!answers(&conn, &[head("/", &[])]).await[0].is_empty());
-                assert_eq!(kept.servers[0].locations[0].level.short.as_ref().unwrap().used_over_h3(), short);
+                assert_eq!(kept.servers[0].locations[0].level.short.as_deref().is_some_and(used), short);
             }
             let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await.unwrap();
             assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
