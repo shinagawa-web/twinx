@@ -11,6 +11,7 @@ SERVERS = [(n, *ALL[n]) for n in ("tokio", FIRST, "tokio again")]
 EVERY = [(n, *v) for n, v in ALL.items()]
 PING = ["-t", "ping_mbulk"]
 FULL = [("c=192 P=1", 3, 64, 1, PING), ("c=192 P=16", 3, 64, 16, PING)]
+NEW = ("PING c=32 new connections", 2, 16, 1, PING + ["-k", "0"])
 ECHO = ("ECHO c=32 new connections", 2500)
 
 
@@ -150,6 +151,7 @@ def windows(sizes, servers, measure=window):
                 got = measure(port, size)
                 if r: rows.setdefault(name, []).append(got)
         print(f"-- {size[0]}")
+        print(json.dumps({k: [x[:3] for x in v] for k, v in rows.items()}))
         for name, _, _ in servers:
             v = rows[name]
             print(f"{name:12} cpu {spread([x[0] for x in v])} rps {spread([x[1] for x in v])} busy {spread([x[2] for x in v])}")
@@ -182,8 +184,12 @@ def full():
     windows(FULL, EVERY)
 
 
+def quiet():
+    windows([NEW, *FULL], EVERY)
+
+
 def echo():
     windows([ECHO], [(n, b, p + 400) for n, b, p in EVERY if n != "loop"], fresh)
 
 
-{"polls": polls, "calls": calls, "cpu": cpu, "full": full, "echo": echo, "late": late, "echo_calls": echo_calls}[PART]()
+{"polls": polls, "calls": calls, "cpu": cpu, "full": full, "quiet": quiet, "echo": echo, "late": late, "echo_calls": echo_calls}[PART]()

@@ -1,0 +1,59 @@
+name: loop-trial
+
+on:
+  push:
+    branches: [k4-trial-c]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Go on only on the wanted CPU model
+        run: |
+          part=$(sed -n 's/^CPU part[[:space:]]*: //p' /proc/cpuinfo | sort -u)
+          if [ "$part" != 0xd84 ]; then
+            echo "::error::CPU part $part, not 0xd84: run the job again to get another machine"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install redis-benchmark and Rust
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q redis-tools
+          rustup toolchain install --profile minimal
+
+      - name: Build
+        working-directory: trials/loop
+        run: cargo build --release --locked
+
+      - name: Show the machine
+        run: |
+          uname -r
+          lscpu
+          lscpu -e
+          rustc --version
+          redis-benchmark --version
+          uptime
+
+      - name: Measure
+        working-directory: trials/loop
+        run: |
+          sudo sysctl -w net.ipv4.tcp_tw_reuse=1
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=7100-7140
+          sudo sysctl -w net.ipv4.tcp_max_tw_buckets=1000
+          time python3 -u run.py quiet 20 | tee target/quiet.txt
+          uptime
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: loop-trial
+          path: trials/loop/target/quiet.txt
