@@ -47,6 +47,12 @@ http {
             alias %%TESTDIR%%/;
         }
 
+        location /return/ {
+            ssi on;
+            default_type text/html;
+            return 200 'a <!--#include virtual="$arg_a" --> b';
+        }
+
         location /buffered/ {
             proxy_pass http://127.0.0.1:8081;
         }
@@ -63,8 +69,9 @@ CONF
 my $long = join('', map { sprintf "%07d\n", $_ } 1 .. 50000);
 
 $t->write_file('t.html', page('/unbuffered/file') . ' ' x 70000);
+$t->write_file('small.html', page('/unbuffered/small'));
 $t->run_daemon(\&http_daemon, port(8081), $t->testdir(), $long);
-$t->plan(12)->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->plan(16)->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 for my $uri ('/unbuffered/short', '/buffered/long') {
 	my $start = $uri =~ /long/ ? $long : 'first';
@@ -89,6 +96,17 @@ ok($body eq "a ${long}last b ${long}last c", 'two includes, body');
 
 like($during, qr/^a first/, 'closed early, start before the rest');
 is($body, 'a firstlast b', 'closed early, body');
+
+for my $page (['/file/small.html', '/unbuffered/small'],
+	['/return/?a=/buffered/long3', '/buffered/long3'])
+{
+	my ($uri, $included) = @$page;
+	my $start = $included =~ /long/ ? $long : 'first';
+	($during, $body) = get($t, $uri, $included);
+
+	like($during, qr/^a \Q@{[substr($start, 0, 5)]}\E/, "$uri start before the rest");
+	ok($body eq "a ${start}last b", "$uri body");
+}
 
 sub page {
 	my ($uri) = @_;

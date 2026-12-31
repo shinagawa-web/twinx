@@ -3485,6 +3485,7 @@ struct SsiRead<'a, 's> {
     running: std::collections::VecDeque<Running<'a, 's>>,
     flushed: Flushed,
     failed: Option<Failure>,
+    came: bool,
 }
 
 struct Running<'a, 's> { before: Vec<u8>, include: Include<'a, 's>, from: Option<tokio::io::DuplexStream>, part: Vec<u8>, got: Option<Result<Vec<u8>, Failure>> }
@@ -3503,7 +3504,7 @@ const INCLUDED: usize = 65536;
 
 impl<'a, 's: 'a> SsiRead<'a, 's> {
     fn new(server: &'s Server, at: (&'a Level, &'a Request), sent: Sent, vars: &'a RefCell<crate::ssi::Vars>, flushed: Flushed) -> SsiRead<'a, 's> {
-        SsiRead { server, at, sent, vars, page: Page::new(), parser: crate::ssi::Parser::new(at.0.ssi_value_length), held: Default::default(), running: Default::default(), flushed, failed: None }
+        SsiRead { server, at, sent, vars, page: Page::new(), parser: crate::ssi::Parser::new(at.0.ssi_value_length), held: Default::default(), running: Default::default(), flushed, failed: None, came: false }
     }
 
     fn take(&mut self) {
@@ -3558,6 +3559,7 @@ impl<'a, 's: 'a> SsiRead<'a, 's> {
             std::future::poll_fn(|cx| self.poll_first(cx)).await;
             if let Some(run) = self.running.front_mut().filter(|run| !run.part.is_empty() && !matches!(run.got, Some(Err(_)))) {
                 let out = std::mem::take(&mut run.part);
+                self.came = true;
                 self.flushed.out(out.len());
                 return Some(out)
             }
@@ -3566,7 +3568,10 @@ impl<'a, 's: 'a> SsiRead<'a, 's> {
             match (got?, include.set) {
                 (Ok(value), Some(name)) => self.vars.borrow_mut().set(&name, value),
                 (Ok(body), None) if body.is_empty() => {}
-                (Ok(body), None) => return Some(body),
+                (Ok(body), None) => {
+                    self.came = true;
+                    return Some(body)
+                }
                 (Err(why), _) => {
                     for run in &self.running { self.flushed.follow(&run.include.steps, run.include.set.is_some()); }
                     self.fail(why);
@@ -3645,6 +3650,37 @@ impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 
     fn ahead(&mut self) -> Onwards<'_> { self.read.ahead() }
+}
+
+async fn send_page<'a, 's: 'a>(stream: &mut Stream, (mut head, chunked): (&[u8], bool), page: &[u8], reading: &mut SsiCoded<'a, 's>, mut pace: Pace, level: &Level) -> (bool, (usize, usize)) {
+    let (mut size, mut tail, mut held, mut data) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    reading.feed(page);
+    reading.end();
+    let sending = async {
+        loop {
+            let mut given = tokio::select! { biased; given = reading.next() => Some(given), () = std::future::ready(()) => None };
+            let postponed = !head.is_empty() && !reading.read.came && ((head.len() + held.len()) as u64) < level.postpone_output;
+            if given.is_none() && (held.is_empty() || postponed) { given = Some(reading.next().await); }
+            let ended = matches!(given, Some(None));
+            if ended && reading.read.failed.is_some() { return true }
+            if let Some(Some(part)) = given {
+                held.extend(part);
+                if held.len() < INCLUDED { continue }
+            }
+            if !held.is_empty() || !head.is_empty() {
+                in_chunk(chunked, held.len(), &mut size, &mut tail);
+                let before = pace.sent;
+                let sent = beside(Some(&mut *reading), send_watched(stream, &[head, &size, &held, &tail], &mut pace, send_timeout(level))).await;
+                data += (pace.sent - before).saturating_sub(head.len() + size.len()).min(held.len());
+                if !sent { return false }
+                head = &[];
+                held.clear();
+            }
+            if ended { return true }
+        }
+    };
+    let written = tokio::select! { biased; written = sending => written, () = halted() => false };
+    (written, (pace.sent, data))
 }
 
 type Onward = RefCell<Option<tokio::io::DuplexStream>>;
@@ -5356,10 +5392,16 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
-    let streamed_ssi = including && add_apart && sub_apart && (large && (!adding || resp.pool_missing.is_none()) || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
-    let streamed_sub = subbing && (streamed_ssi || !including && (large || streams(r, &resp) || resp.slices.is_some())) && !encoded && !recharsets && !gzips(level, &resp);
-    let streamed_add = adding && (streamed_ssi || !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some())) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
-    if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
+    let (streamed_ssi, page) = {
+        let apart = including && add_apart && sub_apart && !encoded && !recharsets && !may_hold_up(level, &resp);
+        let here = apart && !large && all_here(r, &resp);
+        if here { load(r, level, &mut resp); }
+        let page = here && resp.cut.is_none() && includes(resp.bytes());
+        (page || apart && (large && (!adding || resp.pool_missing.is_none()) || streams(r, &resp)), page)
+    };
+    let streamed_sub = subbing && !page && (streamed_ssi || !including && (large || streams(r, &resp) || resp.slices.is_some())) && !encoded && !recharsets && !gzips(level, &resp);
+    let streamed_add = adding && (streamed_ssi || !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some())) && (!subbing || streamed_sub || page) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
+    if (adding && !streamed_add || subbing && !streamed_sub && !page || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -5520,7 +5562,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if cut && resp.aborted && !multiplexed(&r.line) && (out.len() as u64) < level.postpone_output { out.clear(); }
     let head_len = out.len();
     if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(&flow.0, false); }
-    let body_len = if r.method == "HEAD" || silent || resp.aborted { 0 } else { resp.bytes().len() };
+    let body_len = if r.method == "HEAD" || silent || resp.aborted || streamed_ssi { 0 } else { resp.bytes().len() };
     let ending = |resp: &Response, to: &mut Vec<u8>| {
         let mut trailers = if resp.proxied { r.shared.trailers.borrow().clone() } else { Vec::new() };
         let mut view = None;
@@ -5578,6 +5620,10 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
         (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), (reading.as_deref_mut().map(|t| t as &mut dyn Through), ended))).await;
         body = bytes.saturating_sub(head_len);
+    } else if let Some(reading) = reading.as_deref_mut() {
+        if level.tcp_nodelay { set_nodelay(stream, r); }
+        (written, (bytes, data)) = Box::pin(send_page(stream, (&out, chunked), resp.bytes(), reading, pace, level)).await;
+        (body, trailers) = (bytes.saturating_sub(head_len), Vec::new());
     } else {
         let mut tail = Vec::new();
         if chunked && body_len > 0 { tail.extend_from_slice(b"\r\n"); }
@@ -5918,6 +5964,15 @@ fn etag_match(list: &str, etag: Option<&str>, weak: bool) -> bool {
         rest = &rest[rest.len() - next..];
     }
     false
+}
+
+fn all_here(r: &Request, resp: &Response) -> bool {
+    let whole = resp.rest.is_none() && resp.slices.is_none() && resp.pool_missing.is_none() && resp.cut.is_none() && !resp.aborted;
+    whole && r.method != "HEAD" && ![204, 304, 408, 444, 499].contains(&resp.status)
+}
+
+fn includes(page: &[u8]) -> bool {
+    page.windows(5).position(|w| w == b"<!--#").is_some_and(|at| page[at..].windows(7).any(|w| w.eq_ignore_ascii_case(b"include")))
 }
 
 fn streams(r: &Request, resp: &Response) -> bool {
