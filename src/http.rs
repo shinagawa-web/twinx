@@ -4310,6 +4310,7 @@ fn fastcgi_length(headers: &crate::vars::Lines) -> Option<usize> {
 }
 
 fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
+    if e.intercepted() { return special(e.status) }
     let told = [204, 304].contains(&e.status).then(|| fastcgi_length(&e.upstream));
     let (cached, file) = if told.is_some() { (None, None) } else { from_cache(&mut e) };
     Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
@@ -4806,7 +4807,8 @@ fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&
     let md5 = crate::cache::digest(&key);
     let to = Some((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()));
     let fields = fastcgi_fields(headers);
-    cache_entry(zone, (main.to_string(), key, md5), (level, r), (status, ctype.map(str::to_string), &fields), (length, None, headers), kept, to).map(Some)
+    let line = error_page_for(&level.error_page, status, level.fastcgi_intercept_errors).map(|_| String::new());
+    cache_entry(zone, (main.to_string(), key, md5), (level, r), (status, ctype.map(str::to_string), &fields), (length, line, headers), kept, to).map(Some)
 }
 
 type KeptFor = ((i64, i64, i64), Vec<String>);
@@ -5131,7 +5133,7 @@ fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<()
 }
 
 fn intercepted_page<'a>(level: &'a Level, resp: &Response) -> Option<&'a ErrorPage> {
-    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
+    let intercepted = !resp.from_cache && if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
     error_page_for(&level.error_page, resp.status, intercepted && (resp.status, resp.logged) != (LEFT, Some(400)))
 }
 
@@ -6993,7 +6995,10 @@ fn proxy_no_cache(level: &Level, r: &Request, resp: &mut Response) -> bool {
 
 fn cache_look<'a>(zone: Option<&Arc<crate::cache::Zone>>, main: &'a str, r: &Request) -> (Cow<'a, str>, Option<crate::cache::Found>, crate::cache::Looked) {
     match zone {
-        Some(z) => z.look(main, &r.headers),
+        Some(z) => {
+            let (key, found, looked) = z.look(main, &r.headers);
+            (key, found.filter(|e| e.fresh() || !e.intercepted()), looked)
+        }
         None => (Cow::Borrowed(""), None, crate::cache::Looked::default()),
     }
 }
@@ -7276,6 +7281,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let (mut key, found, looked) = cache_look(cache.filter(|_| !bypass), &main, r);
     let ignored = |name: &str| level.proxy_ignore_headers.iter().any(|i| i == name);
     let hit = |mut e: crate::cache::Found| {
+        if e.intercepted() { return Response { proxy_host: sent.proxy_host.clone(), ..special(e.status) } }
         let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
         let (cached, file) = from_cache(&mut e);
         let mut resp = Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, from_cache: true, proxied: true, proxy_host: sent.proxy_host.clone(), status_line, upstream: e.upstream.clone(), ..Response::default() };
@@ -7634,7 +7640,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
         if has_header(&resp, "accept-ranges") { allow_ranges(&mut resp, true, length.is_some()); }
         resp.unknown_length |= length.is_none();
         let unsatisfiable = resp.ranges && resp.status == 200 && ranges_asked(r, &resp).is_some_and(|(_, asked)| asked.is_err());
-        let line = resp.status_line.as_deref().map(|l| crate::vars::text(l));
+        let line = if intercepted_page(level, &resp).is_some() { Some(String::new()) } else { resp.status_line.as_deref().map(|l| crate::vars::text(l)) };
         let lock = locked.flatten();
         let to = (!unsatisfiable).then(|| buffering(level, &resp).3).map(|to| (to.0.as_path(), to.1.as_slice()));
         let store = match cache_entry(zone, (main, key, md5), (level, r), (resp.status, ctype, &fields), (length, line, &resp.upstream), kept, to) {
