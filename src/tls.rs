@@ -1831,7 +1831,7 @@ async fn read_hello(tcp: &mut TcpStream, failed: impl Fn(&str)) -> Option<(rustl
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: impl Fn(&str), choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
         let (accepted, came) = read_hello(&mut tcp, &failed).await?;
-        let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
+        let Some((config, chosen)) = choose(sni(&came).as_deref())? else {
             failed("handshake rejected");
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
@@ -1877,8 +1877,8 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     };
     let hello = accepted.client_hello();
     let sent = sni(&came);
-    let chosen = sent.as_deref().map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
-    let name = hello.server_name().map(str::to_string).or_else(|| chosen.clone()).unwrap_or_default();
+    let chosen = sent.as_deref().and_then(twinx_engine::request::valid_host);
+    let name = hello.server_name().map(str::to_string).or_else(|| sent.clone()).unwrap_or_default();
     let (server, _, failed) = crate::http::server(config, listen, false, chosen.as_deref().or(hello.server_name()), &Default::default());
     named.set(Some(server));
     if let Some(failed) = failed {

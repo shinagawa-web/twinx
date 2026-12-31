@@ -16,8 +16,16 @@ without a server name. Upstream ends the handshake with `illegal_parameter`.
 ### Why
 
 nginx goes on with the handshake and picks the server by the name as it was
-sent. twinx reads that name from the ClientHello itself; `Accepted` and the
-connection give no name for it.
+sent. `Accepted` and the connection give no name for such a ClientHello, so
+twinx reads it from the ClientHello itself (`sni` and `hello_name` in
+`src/tls.rs`) for `http`, `stream` and HTTP/3. As in nginx, `.wild.example` gets
+the server of `*.wild.example`; `a..wild.example` and `.` get the default server.
+
+`$ssl_server_name` holds the name as it was sent in `http` and `stream`. Over
+HTTP/3 it comes from the connection, so it is empty for such a name, where nginx
+gives the name.
+
+`harness/nginx-tests/extra/twinx_ssl_name_not_a_host.t` tests `http` and `stream`.
 
 ### When this copy can go
 
