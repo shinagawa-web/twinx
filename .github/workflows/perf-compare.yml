@@ -5,6 +5,7 @@ on:
     branches: [compare-servers]
     paths:
       - perf/others/**
+      - '!perf/others/support/**'
       - perf/lib/**
       - perf/run.sh
       - .github/workflows/perf-compare.yml
@@ -16,7 +17,6 @@ permissions:
 
 concurrency:
   group: perf-compare
-  cancel-in-progress: true
 
 jobs:
   what:
@@ -37,7 +37,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
-          others=$(cd perf/others && ls -d */ | tr -d / | paste -sd ' ')
+          others=$(cd perf/others && ls */server.json | cut -d/ -f1 | paste -sd ' ')
           groups=$(PYTHONPATH=perf/lib python3 -c '
           import json, sys, bench
           wanted = {q["group"] for q in bench.compared(sys.argv[1].split(), "perf/others")}
