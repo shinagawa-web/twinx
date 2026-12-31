@@ -5347,9 +5347,9 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
-    let streamed_ssi = including && !adding && sub_apart && (large || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
+    let streamed_ssi = including && add_apart && sub_apart && (large && (!adding || resp.pool_missing.is_none()) || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
     let streamed_sub = subbing && (streamed_ssi || !including && (large || streams(r, &resp) || resp.slices.is_some())) && !encoded && !recharsets && !gzips(level, &resp);
-    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some()) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
+    let streamed_add = adding && (streamed_ssi || !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some())) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
     if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
@@ -5377,7 +5377,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let flow = (adding || including).then(Box::<Beside>::default);
     let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, &flow.0)).await.map(Box::new), _ => None };
     if let Some((flow, kept, ..)) = flow.as_deref().filter(|_| including) {
-        if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
+        if adding && !streamed_add { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
         if !level.add_trailer.is_empty() { kept.get_or_init(Box::default).copy_vars(&r.shared); }
         Box::pin(ssi(server, level, r, &mut resp, streamed_ssi, flow)).await;
     }
@@ -5594,8 +5594,14 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     if later {
         if before.is_some() { body = bytes.saturating_sub(head_len); }
         data += before.as_ref().map_or(0, |b| b.len()).min(body);
-        if written && (!cut || before.is_none() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
-            let after = match &flow { Some(flow) if let Some(reading) = reading.take() => Box::pin(reading.rest()).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
+        if written && (!cut || reading.is_some() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
+            let mut after = match reading.take() { Some(reading) => Box::pin(reading.rest()).await, None => Some(Vec::new()) };
+            if let (Some(after_body), Some(flow)) = (&mut after, flow.as_ref().filter(|_| adding && !cut && !level.addition[1].is_empty())) {
+                match Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await {
+                    Some(added) => after_body.extend(added),
+                    None => after = None,
+                }
+            }
             if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, bytes).follow(&flow.0, false); }
             if let Some(after) = after {
                 let (mut size, mut tail) = (Vec::new(), Vec::new());
