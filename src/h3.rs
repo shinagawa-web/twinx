@@ -345,7 +345,7 @@ impl quinn::crypto::Session for Refused {
         true
     }
 
-    fn read_handshake(&mut self, _: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+    fn read_handshake(&mut self, _: &[u8], _: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
         Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x46), frame: None, reason: self.reason.clone() })
     }
 
@@ -437,10 +437,13 @@ impl quinn::crypto::Session for Tls {
         self.tls.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
-        #[allow(deprecated)]
-        let read = self.tls.read_hs(buf);
-        read.map_err(|e| match self.tls.alert() {
+    fn read_handshake(&mut self, buf: &[u8], space: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
+        let space = match space {
+            quinn_proto::SpaceId::Initial => rustls::quic::Space::Initial,
+            quinn_proto::SpaceId::Handshake => rustls::quic::Space::Handshake,
+            quinn_proto::SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
+        self.tls.read_hs_in_space(buf, space).map_err(|e| match self.tls.alert() {
             Some(alert) => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(alert.into()), frame: None, reason: e.to_string() },
             None => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION, frame: None, reason: format!("TLS error: {e}") },
         })?;
@@ -664,7 +667,7 @@ impl quinn::crypto::Session for Tracked {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+    fn read_handshake(&mut self, buf: &[u8], space: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
         if let Some((_, _, _, hello, _)) = &mut self.hello {
             hello.extend_from_slice(buf);
             let length = hello.get(1..4).map(|l| usize::from(l[0]) << 16 | usize::from(l[1]) << 8 | usize::from(l[2]));
@@ -676,10 +679,10 @@ impl quinn::crypto::Session for Tracked {
             let chosen = crypto.loaded(crypto.chosen(&hello)?, &hello, client)?;
             if !Arc::ptr_eq(&chosen.2, &crypto.default.2) { self.inner = session(&chosen, version, &params, crypto.id_limit); }
             self.early_data = chosen.1;
-            return self.read_handshake(&hello);
+            return self.read_handshake(&hello, space);
         }
         crate::tls::take_resumed();
-        let (read, signed) = crate::tls::with_signed(self.signed, || self.inner.read_handshake(buf));
+        let (read, signed) = crate::tls::with_signed(self.signed, || self.inner.read_handshake(buf, space));
         self.signed = signed;
         self.reused |= crate::tls::take_resumed();
         read
@@ -2739,6 +2742,54 @@ mod tests {
         assert_eq!(code(crypto.chosen(&hello(Some("localhost")))), Some(quinn_proto::TransportErrorCode::crypto(0x70)));
         assert!(crypto.chosen(&hello(Some("Virtual."))).is_ok_and(|q| Arc::ptr_eq(&q.0, &virtual_.0) && q.1));
         assert!(crypto.chosen(&hello(Some("bare"))).is_ok_and(|q| Arc::ptr_eq(&q.0, &default.0) && !q.1));
+    }
+
+    #[test]
+    fn a_handshake_message_split_over_two_packet_number_spaces_is_an_error() {
+        use quinn::crypto::{ClientConfig, ServerConfig, Session};
+        use quinn_proto::SpaceId::{Data, Handshake, Initial};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let params = quinn_proto::transport_parameters::TransportParameters::read(quinn::Side::Server, &mut &[][..]).unwrap();
+        let written = |session: &mut dyn Session| {
+            let mut out = Vec::new();
+            session.write_handshake(&mut out);
+            out
+        };
+        let peers = || {
+            let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+            let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+            let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+            client.alpn_protocols = vec![b"h3".to_vec()];
+            let client = Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap());
+            let server = Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 });
+            let (mut client, mut server) = (client.start_session(1, "localhost", &params).unwrap(), server.start_session(1, &params));
+            let hello = written(&mut *client);
+            let (start, end) = hello.split_at(hello.len() / 2);
+            server.read_handshake(start, Initial).unwrap();
+            server.read_handshake(end, Initial).unwrap();
+            client.read_handshake(&written(&mut *server), Initial).unwrap();
+            let flight = written(&mut *server);
+            (client, server, flight)
+        };
+        let halves = |session: &mut dyn Session, message: &[u8], second| {
+            let (start, end) = message.split_at(message.len() / 2);
+            session.read_handshake(start, Handshake).unwrap();
+            session.read_handshake(end, second).map(|_| session.is_handshaking()).map_err(|e| e.code)
+        };
+        let unexpected = Err(quinn_proto::TransportErrorCode::crypto(10));
+
+        let (mut client, _, flight) = peers();
+        assert_eq!(halves(&mut *client, &flight, Data), unexpected);
+
+        for (second, result) in [(Handshake, Ok(false)), (Data, unexpected)] {
+            let (mut client, mut server, flight) = peers();
+            assert_eq!(halves(&mut *client, &flight, Handshake), Ok(false));
+            let mut finished = written(&mut *client);
+            finished.extend(written(&mut *client));
+            assert_eq!(halves(&mut *server, &finished, second), result);
+        }
     }
 
     #[test]

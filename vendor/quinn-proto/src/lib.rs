@@ -78,6 +78,7 @@ mod packet;
 pub use packet::{
     ConnectionIdParser, FixedLengthConnectionIdParser, LongType, PacketDecodeError, PartialDecode,
     ProtectedHeader, ProtectedInitialHeader,
+    SpaceId, // twinx patch (#3702)
 };
 
 mod shared;
