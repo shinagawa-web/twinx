@@ -1208,7 +1208,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             if blank_first(&buf) || origin.is_none() && twinx_engine::request::absolute_refused(&buf, false) { break (end.unwrap_or(buf.len()), None, 0, None, ahead) }
             let first_buffer = config.servers[at].level.header_buffer;
             let fits = overflow(&buf[..end.unwrap_or(buf.len())], first_buffer, &mut scan, buffers);
-            let fits = if h3 { fits.or(Ok(buf.len() + first_buffer)) } else { fits };
+            let fits = if origin.is_some() { fits.or(Ok(buf.len() + first_buffer)) } else { fits };
             let max = match (fits, end) {
                 (Err((status, at)), _) => break (at, Some(status), 0, None, ahead),
                 (Ok(limit), Some(end)) => break (end, None, u32::try_from(limit.saturating_sub(end)).unwrap_or(u32::MAX), None, ahead),
@@ -1294,7 +1294,7 @@ fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origi
     let at = default_at(&config, listen, crate::tls::over_quic(addrs.3.as_deref()));
     let sni = addrs.3.as_deref().filter(|s| s.alpn == "h3");
     let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, crate::tls::over_quic(addrs.3.as_deref()), host, &Steps::default()).0 }.level.large_header_buffers;
-    let room = origin.fields.as_ref().and_then(|f| Some((spare_room(f, config.servers[at].level.header_buffer, buffers).or(sni.map(|_| 0))?, f.ended)));
+    let room = origin.fields.as_ref().map(|f| (spare_room(f, config.servers[at].level.header_buffer, buffers).unwrap_or(0), f.ended));
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
     let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
