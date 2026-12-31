@@ -11,8 +11,8 @@ perf/run.sh --pr 123 --scenario "static 4k" --scenario "TLS, full handshakes"
 perf/run.sh --pr 123            # measure the head of a twinx pull request against nginx (not recorded)
 perf/run.sh --ref main          # a twinx commit or branch against nginx (not recorded)
 perf/run.sh --ref main --base v0.15.0
-perf/run.sh --binary target/release/twinx "my build"  # a twinx already built against nginx (not recorded)
                                 # two versions of twinx, and nginx, in the same rounds (not recorded)
+perf/run.sh --binary target/release/twinx "my build"  # a twinx already built against nginx (not recorded)
 ```
 
 Every run measures nginx 1.30.6 beside twinx. With `--base`, a tag, a commit or a branch, it measures a second twinx, the base, too, on the same machine and in the same container; the base may be the same version, which shows how much two measurements of one binary differ. In the results it is `base` beside `nginx` and `twinx`.
