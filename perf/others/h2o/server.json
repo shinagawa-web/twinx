@@ -1,5 +1,5 @@
 {
   "name": "h2o",
-  "command": ["h2o", "-c", "@prefix@/conf/h2o.conf"],
+  "command": ["sh", "-c", "if [ -f conf/prepare.sh ]; then . conf/prepare.sh; fi; exec h2o -c @prefix@/conf/h2o.conf"],
   "version": ["h2o", "--version"]
 }
