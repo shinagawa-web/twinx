@@ -10022,11 +10022,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn served_by(directives: &str) -> (tokio::net::TcpStream, JoinHandle<()>) {
+        let (client, task, _) = served_and_watched(directives).await;
+        (client, task)
+    }
+
+    async fn served_and_watched(directives: &str) -> (tokio::net::TcpStream, JoinHandle<()>, std::net::TcpStream) {
         let text = format!("http {{ {directives} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (Stream::Tcp(stream), client) = pair().await else { unreachable!() };
+        let socket = socket2::SockRef::from(&stream).try_clone().unwrap().into();
         let addr = "127.0.0.1:80".parse().unwrap();
-        (client, crate::clock::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())))
+        (client, crate::clock::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())), socket)
     }
 
     async fn nodelay_after(directives: &str, tls: bool, sent: &[u8]) -> bool {
@@ -10327,13 +10333,16 @@ pub(crate) mod tests {
     async fn timed(name: &str, parts: &[(u64, &str)]) -> (Vec<f64>, Duration) {
         let log = std::env::temp_dir().join(format!("twinx-timed-{name}-{}", std::process::id()));
         let (file, body) = (log.display(), "b".repeat(2500));
-        let (mut client, task) = served_by(&format!("log_format f $request_time; server {{ access_log {file} f; location / {{ return 200 ok; }} location /slow {{ limit_rate 1000; return 200 {body}; }} }}")).await;
+        let (mut client, task, socket) = served_and_watched(&format!("log_format f $request_time; server {{ access_log {file} f; location / {{ return 200 ok; }} location /slow {{ limit_rate 1000; return 200 {body}; }} }}")).await;
         let mut sent = Instant::now();
         for (wait, part) in parts {
             tokio::time::sleep(Duration::from_millis(*wait)).await;
             client.write_all(part.as_bytes()).await.unwrap();
             sent = Instant::now();
+            while socket.peek(&mut [0]).is_err() { std::hint::spin_loop() }
+            while socket.peek(&mut [0]).is_ok() { tokio::task::yield_now().await }
         }
+        drop(socket);
         client.read_to_end(&mut Vec::new()).await.unwrap();
         let took = sent.elapsed();
         drop(client);
