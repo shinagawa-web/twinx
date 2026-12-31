@@ -2323,7 +2323,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
-        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         tokio::task::LocalSet::new().block_on(&rt, async {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

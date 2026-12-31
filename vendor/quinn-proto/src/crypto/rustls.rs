@@ -104,7 +104,9 @@ impl crypto::Session for TlsSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+        #[allow(deprecated)] // twinx patch (#3700)
+        let read = self.inner.read_hs(buf);
+        read.map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -583,6 +585,7 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(feature = "rustls-ring")]
+    #[allow(deprecated)] // twinx patch (#3700)
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }

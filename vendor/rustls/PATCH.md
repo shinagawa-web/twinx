@@ -33,7 +33,11 @@ gives the name.
 of the client's list that it has, as up to 0.23.48. Upstream takes P-384 before
 X25519 and P-256 since 0.23.49, whatever the order of the client or of
 `kx_groups`. A client that sends a key share for X25519 and also lists P-384
-would then be asked for a second ClientHello.
+would then be asked for a second ClientHello. `NamedGroup::rank` in
+`src/msgs/enums.rs` is unused since, so it has an `#[allow(dead_code)]`.
+
+Tests in `src/tls.rs`: `the_group_of_the_key_share_needs_no_second_client_hello`
+and `an_upstream_is_offered_an_x25519_key_share`.
 
 ### When this copy can go
 

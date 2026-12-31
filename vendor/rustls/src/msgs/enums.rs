@@ -263,6 +263,7 @@ impl NamedGroup {
     /// Which named groups servers prefer for key exchange.
     ///
     /// Returns a rank as a `u8`, with lower values indicating higher preference.
+    #[allow(dead_code)] // twinx patch
     pub(crate) fn rank(self) -> u8 {
         use NamedGroup::*;
         match self {

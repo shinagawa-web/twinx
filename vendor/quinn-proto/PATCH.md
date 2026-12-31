@@ -242,6 +242,12 @@ quinn closes a connection dropped in its handshake with the application code 0.
 Upstream sends that as APPLICATION_ERROR in Initial and Handshake packets, while
 nginx sends NO_ERROR when `client_header_timeout` ends a handshake.
 
+## Change 13: two calls deprecated by rustls 0.23.49 are allowed (#3700)
+
+`src/crypto/rustls.rs`: `read_hs()` and `ring::default_provider()` are still
+used, each with an `#[allow(deprecated)]`. Nothing else changes. Both places
+carry a comment naming #3700.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
