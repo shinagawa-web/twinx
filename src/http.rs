@@ -5286,9 +5286,9 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
-    let streamed_sub = subbing && !including && (large || streams(r, &resp) || resp.slices.is_some()) && !encoded && !recharsets && !gzips(level, &resp);
+    let streamed_ssi = including && !adding && sub_apart && (large || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
+    let streamed_sub = subbing && (streamed_ssi || !including && (large || streams(r, &resp) || resp.slices.is_some())) && !encoded && !recharsets && !gzips(level, &resp);
     let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some()) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
-    let streamed_ssi = including && !adding && !subbing && (large || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
     if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
