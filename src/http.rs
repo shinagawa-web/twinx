@@ -13214,6 +13214,10 @@ pub(crate) mod tests {
     }
 
     fn cached_as_asked(addr: SocketAddr, name: &str, uris: &[&str]) -> Vec<(u128, String)> {
+        cached_and_told(addr, name, uris, || ())
+    }
+
+    fn cached_and_told(addr: SocketAddr, name: &str, uris: &[&str], began: impl Fn()) -> Vec<(u128, String)> {
         let dir = log_path(name);
         let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; proxy_cache z; proxy_cache_valid 200 1m; server {{ location / {{ proxy_pass http://{addr}; }} }} }}", dir.display());
         let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
@@ -13229,7 +13233,7 @@ pub(crate) mod tests {
                 let first = |text: &[u8]| text.windows(2).any(|w| w == b"ab");
                 while !(uri.ends_with('!') && first(&text)) {
                     match within(Some(Duration::from_secs(4)), client.read(&mut buf)).await.unwrap().unwrap() { 0 => break, n => text.extend_from_slice(&buf[..n]) }
-                    if first(&text) && got.is_empty() { got.push((started.elapsed().as_millis(), String::new())); }
+                    if first(&text) && got.is_empty() { got.push((started.elapsed().as_millis(), undated(&text))); began(); }
                 }
                 got.push((started.elapsed().as_millis(), undated(&text)));
                 if uri.ends_with('!') { drop(client); tokio::time::sleep(Duration::from_millis(800)).await; }
@@ -13250,11 +13254,20 @@ pub(crate) mod tests {
     #[test]
     fn answers_being_cached_are_sent_as_they_come() {
         let _busy = serving_on();
-        let (addr, counts) = plays(&after_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", &["2\r\nab\r\n", "2\r\ncd\r\n0\r\n\r\n"], 500), true);
-        let got = cached_as_asked(addr, "streamed-cache", &["/", "/"]);
-        assert!(got[0].0 < 400 && got[1].0 >= 500 && got[1].1.ends_with("\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"), "{got:?}");
-        assert!(got[2].1.ends_with("\r\n\r\n4\r\nabcd\r\n0\r\n\r\n") && got[2].0 < 400, "{got:?}");
-        assert_eq!(counts.lock().unwrap()[0], 1);
+        let (began, begun) = std::sync::mpsc::channel();
+        let (addr, count) = listening(move |_, mut s, count: &Arc<Mutex<usize>>| {
+            *count.lock().unwrap() += 1;
+            let (mut got, mut part) = (Vec::new(), [0; 1024]);
+            while head_end(&got).is_none() {
+                match s.read(&mut part) { Ok(n @ 1..) => got.extend_from_slice(&part[..n]), _ => return }
+            }
+            s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n").unwrap();
+            if begun.recv().is_ok() { s.write_all(b"2\r\ncd\r\n0\r\n\r\n").unwrap(); }
+        });
+        let got = cached_and_told(addr, "streamed-cache", &["/"; 5], || began.send(()).unwrap());
+        assert!(got[0].1.contains("\r\n\r\n2\r\nab") && got[1].1.ends_with("\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"), "{got:?}");
+        assert!(got[2..].iter().all(|g| g.1.ends_with("\r\n\r\n4\r\nabcd\r\n0\r\n\r\n")) && got[2..].iter().any(|g| g.0 < 400), "{got:?}");
+        assert_eq!(*count.lock().unwrap(), 1);
     }
 
     #[test]
