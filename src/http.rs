@@ -13651,13 +13651,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn sends(pieces: &[Vec<u8>], closes: bool) -> (SocketAddr, Told<usize>) {
+        sends_after(pieces, closes, || thread::sleep(Duration::from_millis(50)))
+    }
+
+    pub(crate) fn sends_after(pieces: &[Vec<u8>], closes: bool, wait: impl Fn() + Send + 'static) -> (SocketAddr, Told<usize>) {
         let pieces = pieces.to_vec();
         listening(move |_, mut s, came: &Arc<Mutex<usize>>| {
             *came.lock().unwrap() += 1;
             let mut got = Vec::new();
             while got.len() < 24 + 27 + 13 + 9 { let mut part = [0; 1024]; let n = s.read(&mut part).unwrap(); assert!(n > 0); got.extend_from_slice(&part[..n]); }
             for (i, piece) in pieces.iter().enumerate() {
-                if i > 0 { thread::sleep(Duration::from_millis(50)); }
+                if i > 0 { wait(); }
                 if s.write_all(piece).is_err() { break }
             }
             if !closes { while s.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {} }
