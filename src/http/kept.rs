@@ -193,7 +193,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
             let server = listener.accept().await.unwrap().0;
-            let _task = crate::clock::spawn_local(serving(config, server, false, (address, address, (address, 0)), Busy::new()));
+            let _task = crate::clock::spawn_local(serving(config, server.into(), false, (address, address, (address, 0)), Busy::new()));
             let mut ask = async |body: &str| {
                 client.write_all(b"GET /f HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
                 let mut got = Vec::new();
