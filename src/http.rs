@@ -14465,7 +14465,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap()];
-        let config = Arc::new(rustls::ServerConfig::builder_with_protocol_versions(&[version]).with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let config = Arc::new(rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_protocol_versions(&[version]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
         listening(move |i, mut s, came: &Arc<Mutex<Vec<(usize, String)>>>| {
             let (came, config, mut tls) = (came.clone(), config.clone(), None);
             thread::spawn(move || {
