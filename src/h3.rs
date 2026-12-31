@@ -586,7 +586,7 @@ fn asked_name(hello: &[u8]) -> Option<String> {
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
-        let name = asked_name(hello);
+        let name = crate::tls::hello_name(hello).as_deref().and_then(twinx_engine::request::valid_host);
         let found = self.by_name.search(|i| &self.servers[i].names, name.as_deref(), &Default::default());
         let found = found.map_err(|failed| quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: failed.0 })?;
         let server = found.map_or(fallback, |(i, _, _)| &self.servers[i]);

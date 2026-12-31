@@ -1010,7 +1010,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
             let logs = Cell::new(&server.error_log);
             let failed = |text: &str| session.error(logs.get(), INFO, &format!("{text} while SSL handshaking"), true);
             let choose = |name: Option<&str>| {
-                let found = match name.map_or(Ok(None), |n| on.named(n, &session.steps)) {
+                let found = match name.and_then(twinx_engine::request::valid_host).map_or(Ok(None), |n| on.named(&n, &session.steps)) {
                     Ok(found) => found,
                     Err(failed) => { session.error(&server.error_log, ALERT, &format!("{} while SSL handshaking", failed.0), true); return None }
                 };
@@ -1018,11 +1018,11 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                 logs.set(&chosen.error_log);
                 *session.server_name.borrow_mut() = chosen.server_name.clone();
                 if chosen.reject_handshake { return Some(None) }
+                *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                 let owner = if chosen.tls.is_some() { chosen } else { on.default() };
                 let tls = owner.tls.as_ref()?;
                 let config = match &owner.cert_vars {
                     Some((files, prefix)) => {
-                        *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                         let now = crate::vars::Now::default();
                         let value = |p: &[Piece]| crate::vars::text(&session.eval(p, &now));
                         match tls.with_files(&files.iter().map(|(c, k)| (crate::tls::certificate_path(prefix, &value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
@@ -1045,7 +1045,6 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
                     if !captures.is_empty() { *session.captures.borrow_mut() = captures }
                     if let crate::stream::Stream::Server(s, _) = &stream {
                         session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed));
-                        *session.ssl_server_name.borrow_mut() = s.get_ref().1.server_name().map(str::to_string);
                         *session.ssl_protocol.borrow_mut() = s.get_ref().1.protocol_version().map(|v| format!("{v:?}").replace('_', "."));
                         *session.ssl_cipher.borrow_mut() = s.get_ref().1.negotiated_cipher_suite().map(|c| crate::tls_names::cipher(u16::from(c.suite())));
                         *session.ssl_alpn.borrow_mut() = Some(String::from_utf8_lossy(s.get_ref().1.alpn_protocol().unwrap_or_default()).into_owned());

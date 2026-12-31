@@ -1,0 +1,33 @@
+# rustls, patched for twinx
+
+Upstream: rustls 0.23.46 from crates.io
+(sha256 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`).
+Every file here but this one is the published crate, byte for byte, except the
+change below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+When a published advisory is fixed in this copy, its GHSA id is written in this
+file, because `harness/vendored_advisories.py` stops a release on any other one.
+
+## Change: a server name that is no host name is no error (#2789)
+
+`src/server/hs.rs`, `process_client_hello`: a ClientHello whose server name is
+not a valid host name (`.wild.example`, `a..example`, `.`) goes on as one
+without a server name. Upstream ends the handshake with `illegal_parameter`.
+
+### Why
+
+nginx goes on with the handshake and picks the server by the name as it was
+sent. `Accepted` and the connection give no name for such a ClientHello, so
+twinx reads it from the ClientHello itself (`sni` and `hello_name` in
+`src/tls.rs`) for `http`, `stream` and HTTP/3. As in nginx, `.wild.example` gets
+the server of `*.wild.example`; `a..wild.example` and `.` get the default server.
+
+`$ssl_server_name` holds the name as it was sent in `http` and `stream`. Over
+HTTP/3 it comes from the connection, so it is empty for such a name, where nginx
+gives the name.
+
+`harness/nginx-tests/extra/twinx_ssl_name_not_a_host.t` tests `http` and `stream`.
+
+### When this copy can go
+
+rustls 0.24 has `ServerConfig::invalid_sni_policy`, and its `IgnoreAll` is meant
+for this. It was read in 0.24.0-dev.4, not tried.

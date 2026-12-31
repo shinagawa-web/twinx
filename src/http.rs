@@ -2688,8 +2688,7 @@ impl Rest {
 }
 
 fn negotiated<'a>(config: &'a Config, listen: SocketAddr, ssl: &crate::tls::Session) -> Option<&'a Server> {
-    let sni = ssl.server_name.as_str();
-    let name = sni.strip_suffix('.').unwrap_or(sni).to_ascii_lowercase();
+    let name = valid_host(&ssl.server_name)?;
     route::named(config, &listen, ssl.quic, Some(&name), &Steps::default()).ok().flatten().map(|(server, ..)| server)
 }
 
