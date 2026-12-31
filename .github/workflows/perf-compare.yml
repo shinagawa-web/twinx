@@ -23,7 +23,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       cpu: "0xd84"
-      ref: main
+      sha: ${{ steps.what.outputs.sha }}
+      built: ${{ steps.what.outputs.built }}
       base: ${{ steps.what.outputs.base }}
       others: ${{ steps.what.outputs.others }}
       groups: ${{ steps.what.outputs.groups }}
@@ -32,21 +33,50 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Take the latest twinx release as the base, the other servers, and the groups they have configurations in
+      - name: Take main's commit, the latest twinx release as the base, the other servers, and the groups they have configurations in
         id: what
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          sha=$(gh api repos/shinagawa-web/twinx/commits/main -q .sha)
           base=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
           others=$(cd perf/others && ls */server.json | cut -d/ -f1 | paste -sd ' ')
           groups=$(PYTHONPATH=perf/lib python3 -c '
           import json, sys, bench
           wanted = {q["group"] for q in bench.compared(sys.argv[1].split(), "perf/others")}
           print(json.dumps([g for g in bench.GROUPS if g in wanted]))' "$others")
-          { echo "base=$base"; echo "others=$others"; echo "groups=$groups"; } | tee -a "$GITHUB_OUTPUT"
+          { echo "sha=$sha"; echo "built=main ${sha:0:7}, built with PGO"; echo "base=$base"; echo "others=$others"; echo "groups=$groups"; } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: what
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.what.outputs.sha }}
+          persist-credentials: false
+
+      - name: Load the kernel's TLS module
+        run: sudo modprobe tls && test -r /proc/net/tls_stat
+
+      - name: Build twinx as release.yml does
+        run: |
+          image=$(python3 -c "import sys; sys.path.insert(0, 'harness'); import run_tests; print(run_tests.RUST_IMAGE)")
+          tree="$RUNNER_TEMP/tree"
+          mkdir -p "$tree"
+          git archive HEAD | tar -x -C "$tree"
+          packaging/pgo/build.sh "$image" "$tree" dist/twinx
+          sha256sum dist/twinx
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: twinx-built
+          path: dist/twinx
+          if-no-files-found: error
 
   measure:
-    needs: what
+    needs: [what, build]
     strategy:
       fail-fast: false
       matrix:

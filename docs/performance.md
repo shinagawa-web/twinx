@@ -11,6 +11,7 @@ perf/run.sh --pr 123 --scenario "static 4k" --scenario "TLS, full handshakes"
 perf/run.sh --pr 123            # measure the head of a twinx pull request against nginx (not recorded)
 perf/run.sh --ref main          # a twinx commit or branch against nginx (not recorded)
 perf/run.sh --ref main --base v0.15.0
+perf/run.sh --binary target/release/twinx "my build"  # a twinx already built against nginx (not recorded)
                                 # two versions of twinx, and nginx, in the same rounds (not recorded)
 ```
 
@@ -90,7 +91,7 @@ With `profile` checked, which is taken only with scenarios named, each of them i
 
 ## Other servers
 
-`perf/run.sh <tag> --other haproxy` measures a server of `perf/others/` in the same rounds as nginx and twinx, with the same CPUs, workers and load, and only the scenarios it has a configuration for. `.github/workflows/perf-compare.yml` does so for all of them when they change on the branch `compare-servers`, with the latest twinx release.
+`perf/run.sh <tag> --other haproxy` measures a server of `perf/others/` in the same rounds as nginx and twinx, with the same CPUs, workers and load, and only the scenarios it has a configuration for. `.github/workflows/perf-compare.yml` does so for all of them when they change on the branch `compare-servers`, with the latest twinx release and twinx main. A job of that run builds main once with `packaging/pgo/build.sh`, as `release.yml` builds a release, and every group measures that binary through `perf/run.sh --binary <file> <label>`.
 
 - A server is a directory of `perf/others/`. Its `server.json` has its name, its command and the command that prints its version; its `Dockerfile` adds its program, pinned by digest, to the measuring image, given as the argument `PERF`.
 - A scenario is a directory in it, named as the scenario with everything but letters and digits made a hyphen: `return-64-connections`. Its files are put in `@prefix@/conf`. In them, `@prefix@` is the server's directory, `@port@` its port and `@workers@` the number of workers or threads it gets.

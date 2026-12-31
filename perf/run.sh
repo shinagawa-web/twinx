@@ -19,7 +19,7 @@
 # Writes perf/results/<arch>/<tag>.json. With --pr, --ref, --base, --group, --scenario or --other, only
 # perf/work/<what>/<arch>/<group, or scenarios, or what>.json, which is not committed.
 set -euo pipefail
-pr= ref=
+pr= ref= binary= label=
 if [ "${1:-}" = --pr ]; then
   pr=${2:?usage: perf/run.sh --pr <number> [bench arguments]}
   [[ "$pr" =~ ^[0-9]+$ ]] || { echo "not a pull request number: $pr" >&2; exit 2; }
@@ -30,8 +30,14 @@ elif [ "${1:-}" = --ref ]; then
   [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* ]] || { echo "not a commit or branch: $ref" >&2; exit 2; }
   name=ref-${ref//\//-}
   shift 2
+elif [ "${1:-}" = --binary ]; then
+  binary=${2:?usage: perf/run.sh --binary <file> <label> [bench arguments]}
+  label=${3:?usage: perf/run.sh --binary <file> <label> [bench arguments]}
+  [ -f "$binary" ] || { echo "not a file: $binary" >&2; exit 2; }
+  name=binary
+  shift 3
 else
-  name=${1:?usage: perf/run.sh <tag> [--group <group>] [bench arguments], or perf/run.sh --pr <number>, or perf/run.sh --ref <commit or branch>}
+  name=${1:?usage: perf/run.sh <tag> [--group <group>] [bench arguments], or perf/run.sh --pr <number>, or perf/run.sh --ref <commit or branch>, or perf/run.sh --binary <file> <label>}
   shift
 fi
 tag=$name group= named= base= rest=()
@@ -68,7 +74,7 @@ else
   arch=$(uname -m)
 fi
 work=$root/work/$name/$arch
-if [ -n "$pr$ref$base$group$named" ]; then
+if [ -n "$pr$ref$binary$base$group$named" ]; then
   results=$work
 else
   results=$root/results/$arch
@@ -106,6 +112,10 @@ elif [ -n "$ref" ]; then
   head=$(gh api "repos/$repo/commits/$ref" -q .sha)
   fetch twinx "$head"
   labels=(--twinx-label "$ref ${head:0:7}")
+elif [ -n "$binary" ]; then
+  install -m 755 "$binary" "$work/twinx"
+  kind=binary at=$binary
+  labels=(--twinx-label "$label")
 else
   fetch twinx "$tag"
   labels=()
