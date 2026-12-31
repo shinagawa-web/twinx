@@ -1,9 +1,9 @@
 # rustls, patched for twinx
 
-Upstream: rustls 0.23.46 from crates.io
-(sha256 `48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`).
+Upstream: rustls 0.23.49 from crates.io
+(sha256 `4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f`).
 Every file here but this one is the published crate, byte for byte, except the
-change below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+two changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 When a published advisory is fixed in this copy, its GHSA id is written in this
 file, because `harness/vendored_advisories.py` stops a release on any other one.
 
@@ -26,6 +26,18 @@ HTTP/3 it comes from the connection, so it is empty for such a name, where nginx
 gives the name.
 
 `harness/nginx-tests/extra/twinx_ssl_name_not_a_host.t` tests `http` and `stream`.
+
+## Change: the key exchange group is the first of the client's list (#3700)
+
+`src/server/hs.rs`, `choose_suite_and_kx_group`: the server takes the first group
+of the client's list that it has, as up to 0.23.48. Upstream takes P-384 before
+X25519 and P-256 since 0.23.49, whatever the order of the client or of
+`kx_groups`. A client that sends a key share for X25519 and also lists P-384
+would then be asked for a second ClientHello. `NamedGroup::rank` in
+`src/msgs/enums.rs` is unused since, so it has an `#[allow(dead_code)]`.
+
+Tests in `src/tls.rs`: `the_group_of_the_key_share_needs_no_second_client_hello`
+and `an_upstream_is_offered_an_x25519_key_share`.
 
 ### When this copy can go
 

@@ -438,7 +438,9 @@ impl quinn::crypto::Session for Tls {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
-        self.tls.read_hs(buf).map_err(|e| match self.tls.alert() {
+        #[allow(deprecated)]
+        let read = self.tls.read_hs(buf);
+        read.map_err(|e| match self.tls.alert() {
             Some(alert) => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(alert.into()), frame: None, reason: e.to_string() },
             None => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION, frame: None, reason: format!("TLS error: {e}") },
         })?;
@@ -2302,7 +2304,7 @@ mod tests {
     #[test]
     fn with_retry_an_unvalidated_address_is_retried_and_a_new_token_validates_the_next_connection() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2338,7 +2340,7 @@ mod tests {
     #[test]
     fn after_shutdown_starts_an_open_connection_still_answers_and_a_new_initial_gets_no_connection() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2477,7 +2479,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
@@ -2536,7 +2538,7 @@ mod tests {
 
     fn over_quic_with<F: std::future::Future<Output = ()>>(config: Arc<Config>, alpn: &[u8], user: impl FnOnce(Connection) -> F) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2567,7 +2569,7 @@ mod tests {
         let _alone = crate::http::tests::alone();
         let dir = std::env::temp_dir().join(format!("twinx-h3-drain-{}", std::process::id()));
         let config = configured(&dir, "location / { return 200 ok; }");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2597,7 +2599,7 @@ mod tests {
         let _alone = crate::http::tests::alone();
         let dir = std::env::temp_dir().join(format!("twinx-h3-lost-{}", std::process::id()));
         let config = configured(&dir, "client_header_timeout 30s; location / { return 200 ok; }");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2714,7 +2716,7 @@ mod tests {
         let quic = |early: bool| {
             let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
             let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
-            let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+            let tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
             quic_of(tls, early)
         };
         let exact = |n: &str| vec![crate::conf::ServerName::Exact(n.into())];
@@ -2742,7 +2744,7 @@ mod tests {
     #[test]
     fn a_resumed_quic_session_is_reused_and_takes_early_data() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -3476,7 +3478,7 @@ mod tests {
 
     fn quic_server() -> (quinn_proto::ServerConfig, rustls::ClientConfig) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();

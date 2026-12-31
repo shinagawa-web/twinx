@@ -581,8 +581,10 @@ impl rustls::server::StoresServerSessions for Builtin {
     }
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+#[allow(deprecated)]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    let kx_groups = crate::tls_names::GROUPS.iter().map(|g| g.0).collect::<Vec<_>>();
+    Arc::new(CryptoProvider { kx_groups: groups(&kx_groups), ..rustls::crypto::ring::default_provider() })
 }
 
 fn suites(ids: &[u16]) -> Vec<rustls::SupportedCipherSuite> {
@@ -2202,8 +2204,8 @@ fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rust
     let provider = match (suites, groups) {
         (None, None) => provider(),
         (suites, groups) => {
-            let base = rustls::crypto::ring::default_provider();
-            Arc::new(CryptoProvider { cipher_suites: suites.unwrap_or(base.cipher_suites.clone()), kx_groups: groups.unwrap_or(base.kx_groups.clone()), ..base })
+            let base = provider();
+            Arc::new(CryptoProvider { cipher_suites: suites.unwrap_or(base.cipher_suites.clone()), kx_groups: groups.unwrap_or(base.kx_groups.clone()), ..(*base).clone() })
         }
     };
     Ok(ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).map_err(|e| e.to_string())?.dangerous().with_custom_certificate_verifier(verifier))
@@ -3005,6 +3007,37 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn the_group_of_the_key_share_needs_no_second_client_hello() {
+        let dir = dir();
+        let files = [(&*dir.join("c.pem"), &*dir.join("k.pem"))];
+        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
+        let tls = server((&files, None), None, &[], options).unwrap();
+        let commanded = Commanded { groups: Some(vec![0x001d, 0x0017, 0x0018]), ..Commanded::default() };
+        let client = client_suites((false, false, [false, true]), commanded, None, None).unwrap();
+        let mut c = rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+        let mut s = rustls::ServerConnection::new(tls.config.clone()).unwrap();
+        let mut wire = Vec::new();
+        c.write_tls(&mut wire).unwrap();
+        s.read_tls(&mut &wire[..]).unwrap();
+        s.process_new_packets().unwrap();
+        assert_eq!(s.handshake_kind(), Some(rustls::HandshakeKind::Full));
+        assert_eq!(s.negotiated_key_exchange_group().map(|g| g.name()), Some(rustls::NamedGroup::X25519));
+    }
+
+    #[test]
+    fn an_upstream_is_offered_an_x25519_key_share() {
+        let suites = Commanded { suites: Some(crate::tls_names::SUITES.to_vec()), ..Commanded::default() };
+        for commanded in [Commanded::default(), suites] {
+            let client = client_suites((false, false, [true, true]), commanded, None, None).unwrap();
+            let mut c = rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap();
+            let mut hello = Vec::new();
+            c.write_tls(&mut hello).unwrap();
+            let share = [0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20];
+            assert!(hello.windows(share.len()).any(|w| w == share));
+        }
+    }
+
+    #[test]
     fn loads_the_certificate_a_connection_names() {
         let dir = dir();
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
@@ -3115,7 +3148,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         }
         let names = |all: &[&dyn rustls::crypto::SupportedKxGroup]| all.iter().map(|g| (u16::from(g.name()), format!("{:?}", g.name()))).collect::<Vec<_>>();
         let known: Vec<_> = GROUPS.iter().map(|g| (g.0, g.1.to_string())).collect();
-        for all in [rustls::crypto::ring::ALL_KX_GROUPS, provider().kx_groups.as_slice(), groups(&curves("auto").unwrap()).as_slice()] { assert_eq!(names(all), known) }
+        let sorted = |mut all: Vec<(u16, String)>| { all.sort(); all };
+        assert_eq!(sorted(names(rustls::crypto::ring::ALL_KX_GROUPS)), sorted(known.clone()));
+        for all in [provider().kx_groups.as_slice(), groups(&curves("auto").unwrap()).as_slice()] { assert_eq!(names(all), known) }
         for protocols in [[false, false], [true, false], [false, true], [true, true]] {
             assert_eq!(client((true, true, protocols), None, None).map(drop), usable(protocols));
             for suite in SUITES.iter().filter(|&&id| protocols[usize::from(tls13(id))]) {
