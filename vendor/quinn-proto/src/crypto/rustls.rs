@@ -12,13 +12,13 @@ use rustls::{
     self, CipherSuite,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version}, // twinx patch (#3702)
 };
 #[cfg(feature = "platform-verifier")]
 use rustls_platform_verifier::BuilderVerifierExt;
 
 use crate::{
-    ConnectError, ConnectionId, Side, TransportError, TransportErrorCode,
+    ConnectError, ConnectionId, Side, SpaceId, TransportError, TransportErrorCode, // twinx patch (#3702)
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
@@ -103,9 +103,15 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        #[allow(deprecated)] // twinx patch (#3700)
-        let read = self.inner.read_hs(buf);
+    // twinx patch (#3702)
+    fn read_handshake(&mut self, buf: &[u8], space: SpaceId) -> Result<bool, TransportError> {
+        // twinx patch (#3702)
+        let space = match space {
+            SpaceId::Initial => Space::Initial,
+            SpaceId::Handshake => Space::Handshake,
+            SpaceId::Data => Space::ApplicationData,
+        };
+        let read = self.inner.read_hs_in_space(buf, space); // twinx patch (#3702)
         read.map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
