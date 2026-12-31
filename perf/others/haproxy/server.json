@@ -1,5 +1,5 @@
 {
   "name": "HAProxy",
-  "command": ["haproxy", "-W", "-db", "-f", "@prefix@/conf/haproxy.cfg"],
+  "command": ["sh", "-c", "exec haproxy -W -db -f \"$0\" > logs/access.log", "@prefix@/conf/haproxy.cfg"],
   "version": ["haproxy", "-v"]
 }
