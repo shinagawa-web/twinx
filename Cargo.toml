@@ -45,6 +45,7 @@ disallowed_methods = "deny"
 [patch.crates-io]
 quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+rustls = { path = "vendor/rustls" }
 
 [profile.release]
 codegen-units = 1
