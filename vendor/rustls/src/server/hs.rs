@@ -652,10 +652,7 @@ impl ExpectClientHello {
             }
 
             match preferred_group {
-                // Higher `rank()` means worse, so overwrite if `preferred` > current `skxg`
-                Some(preferred) if preferred.name().rank() > skxg.name().rank() => {
-                    preferred_group = Some(skxg)
-                }
+                // twinx patch
                 None => preferred_group = Some(skxg),
                 Some(_) => {}
             }
