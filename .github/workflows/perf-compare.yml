@@ -23,7 +23,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       cpu: "0xd84"
-      tag: ${{ steps.what.outputs.tag }}
+      ref: main
+      base: ${{ steps.what.outputs.base }}
       others: ${{ steps.what.outputs.others }}
       groups: ${{ steps.what.outputs.groups }}
     steps:
@@ -31,18 +32,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Take the latest twinx release, the other servers, and the groups they have configurations in
+      - name: Take the latest twinx release as the base, the other servers, and the groups they have configurations in
         id: what
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
+          base=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
           others=$(cd perf/others && ls */server.json | cut -d/ -f1 | paste -sd ' ')
           groups=$(PYTHONPATH=perf/lib python3 -c '
           import json, sys, bench
           wanted = {q["group"] for q in bench.compared(sys.argv[1].split(), "perf/others")}
           print(json.dumps([g for g in bench.GROUPS if g in wanted]))' "$others")
-          { echo "tag=$tag"; echo "others=$others"; echo "groups=$groups"; } | tee -a "$GITHUB_OUTPUT"
+          { echo "base=$base"; echo "others=$others"; echo "groups=$groups"; } | tee -a "$GITHUB_OUTPUT"
 
   measure:
     needs: what
@@ -71,12 +72,37 @@ jobs:
         run: |
           jq -r '.machine.cpu' parts/*.json | tee cpus
           [ "$(wc -l < cpus)" -eq "$(jq length <<<"$GROUPS_WANTED")" ] || { echo "::error::not every group was measured"; exit 1; }
+          cat > rows.jq <<'EOF'
+          def cell: if . == null then "" else tostring | gsub("\\s+"; " ") | gsub("<"; "&lt;") | gsub("\\|"; "\\|") end;
+          def row: "| " + (map(cell) | join(" | ")) + " |";
+          def no_configuration: .not_measured == "it has no configuration for this scenario";
+          .labels as $labels
+          | (["nginx", "twinx", "base"] + (.servers - ["nginx", "twinx", "base"])) as $order
+          | .scenarios[] | . as $scenario
+          | $order[] as $server | .servers[$server] | select(. != null and (no_configuration | not)) | .median as $m
+          | (if $server == "twinx" or $server == "base" then "twinx " else "" end + $labels[$server]) as $label
+          | if $table == "figures" then
+              [$scenario.name, $label, $m.rps, $m.p50_ms, $m.p99_ms, $m.cpu_ms_per_1k_requests, $m.peak_rss_mb,
+               if .not_measured then "not measured" else (.error_sums | add) end]
+            elif .not_measured then
+              [$label, $scenario.name, "all", .not_measured]
+            elif $m.errors then
+              [$label, $scenario.name, "\($m.errors | length) of \($scenario.rounds)", ($m.errors | unique | join("; "))]
+            else empty end
+          | row
+          EOF
+          jq -r --arg table reasons -f rows.jq parts/*.json | sort > reasons
           {
-            echo '| Scenario | Server | Requests/s | p50 ms | p99 ms | CPU ms per 1000 requests | CPU % | Peak memory MB | Errors | Not measured |'
-            echo '|---|---|---|---|---|---|---|---|---|---|'
-            jq -r '.labels as $l | .scenarios[] | .name as $n | .servers | to_entries[] | .value as $v | $v.median as $m
-              | [$n, $l[.key], $m.rps, $m.p50_ms, $m.p99_ms, $m.cpu_ms_per_1k_requests, $m.cpu_percent, $m.peak_rss_mb,
-                 ($v.error_sums | add), ($v.not_measured // ($m.errors // [] | join("; ")))]
-              | "| " + (map(tostring) | join(" | ")) + " |"' parts/*.json
+            echo '| Scenario | Server | Requests/s | p50 ms | p99 ms | CPU ms per 1000 requests | Peak memory MB | Errors |'
+            echo '|---|---|---|---|---|---|---|---|'
+            jq -r --arg table figures -f rows.jq parts/*.json
+            printf '\n### Not measured\n\n'
+            if [ -s reasons ]; then
+              echo '| Server | Scenario | Rounds | Reason |'
+              echo '|---|---|---|---|'
+              cat reasons
+            else
+              echo 'Every server was measured in every round of each scenario it has a configuration for.'
+            fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
           jq -c '{nginx, others, machine}, (.scenarios[] | {name, headers: (.servers | map_values(.headers_not_as_nginx // empty))})' parts/*.json
