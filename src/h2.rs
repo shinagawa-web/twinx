@@ -74,6 +74,7 @@ fn grow(out: &mut Vec<u8>, comes: usize) {
 
 const TABLE_SIZE: usize = 4096;
 const UNREAD_ALLOWANCE: u64 = 1 << 20;
+const MOST_ANSWERS: usize = 10000;
 
 pub(crate) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::tls::Session>>);
@@ -924,6 +925,9 @@ struct Connection {
     budget: usize,
     goes_on: bool,
     shorts: Option<(usize, usize)>,
+    answers: Vec<usize>,
+    unwritten: usize,
+    overrun: bool,
 }
 
 impl Connection {
@@ -1035,10 +1039,18 @@ impl Connection {
                     if let Some(s) = self.streams.get(&sid).filter(|s| !s.bad) { s.heard_body.left.set(true); }
                     self.close(sid);
                 }
-                if kind == PING && flags & ACK == 0 { frame(&mut self.out, PING, ACK, 0, p); self.received += 17; }
-                Ok(())
+                if kind == PING && flags & ACK == 0 { self.acknowledge(PING, p) } else { Ok(()) }
             }
         }
+    }
+
+    fn acknowledge(&mut self, kind: u8, p: &[u8]) -> Result<(), u32> {
+        self.overrun = self.answers.len() + self.unwritten >= MOST_ANSWERS;
+        if self.overrun { return Err(INTERNAL_ERROR) }
+        frame(&mut self.out, kind, ACK, 0, p);
+        self.answers.push(self.out.len());
+        self.received += 9 + p.len() as u64;
+        Ok(())
     }
 
     fn header_block(&mut self, flags: u8, p: &[u8]) -> Result<(), u32> {
@@ -1167,8 +1179,7 @@ impl Connection {
             if id == 4 { delta = i64::from(value) - self.window; }
             if id == 5 { self.frame_size = value as usize; }
         }
-        frame(&mut self.out, SETTINGS, ACK, 0, &[]);
-        self.received += 9;
+        self.acknowledge(SETTINGS, &[])?;
         self.window += delta;
         self.streams.values_mut().for_each(|s| s.send += delta);
         Ok(())
@@ -1318,6 +1329,43 @@ impl Connection {
     }
 }
 
+struct Hearing { hears: bool, heard: bool, failed: Option<u32> }
+
+impl Hearing {
+    fn poll(&mut self, c: &mut Connection, stream: &mut Stream, buf: &mut Vec<u8>, cx: &mut Context) -> Poll<()> {
+        while self.hears && !c.paused && !c.flooded() && c.ready.len() < c.concurrent {
+            match ready!(std::pin::pin!(lend(stream, buf, usize::MAX)).poll(cx)) {
+                Ok(n) if n > 0 => c.received += n as u64,
+                _ => { self.hears = false; break }
+            }
+            self.heard = true;
+            self.failed = c.read(buf).err();
+            self.hears = self.failed.is_none();
+        }
+        if c.overrun { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    async fn write(&mut self, c: &mut Connection, stream: &mut Stream, buf: &mut Vec<u8>, out: &[u8], time: Option<Duration>) -> bool {
+        let (ends, mut at) = (std::mem::take(&mut c.answers), 0);
+        c.unwritten = ends.len();
+        loop {
+            let done = at == out.len();
+            let step = within(time, std::future::poll_fn(|cx| {
+                let step = if done { Pin::new(&mut *stream).poll_flush(cx).map_ok(|()| 0) } else { Pin::new(&mut *stream).poll_write(cx, &out[at..]) };
+                if let Poll::Ready(step) = step { return Poll::Ready(Some(step)) }
+                self.poll(c, stream, buf, cx).map(|()| None)
+            })).await.flatten();
+            match step {
+                Some(Ok(_)) if done => return true,
+                Some(Ok(n)) if n > 0 => at += n,
+                Some(Err(e)) if !done && e.kind() == std::io::ErrorKind::Interrupted => {}
+                _ => return false,
+            }
+            c.unwritten = ends.len() - ends.partition_point(|&end| end <= at);
+        }
+    }
+}
+
 pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mut addrs: Addrs, _busy: Option<Busy>) {
     let level = &crate::http::server_when_read(&config, addrs.0, addrs.3.as_deref(), None).level;
     let first_timeout = crate::http::default_server(&config, addrs.0).level.client_header_timeout;
@@ -1326,7 +1374,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false };
     if crate::http::short::over_h2(&config, addrs.0) {
         let own = &crate::http::default_server(&config, addrs.0).level;
         c.shorts = Some((own.header_buffer, own.large_header_buffers.1));
@@ -1339,6 +1387,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     loop {
         if crate::http::shutting() && !c.goaway { c.goaway(); }
         let read = if failed.is_some() { Ok(()) } else if preface { c.read(&mut buf) } else if buf.len() < PREFACE.len() { Ok(()) } else if buf.starts_with(PREFACE) { preface = true; buf.drain(..PREFACE.len()); c.read(&mut buf) } else { Err(PROTOCOL_ERROR) };
+        if c.overrun { return }
         if c.flooded() {
             frame(&mut c.out, GOAWAY, 0, 0, &[c.last_sid.to_be_bytes(), NO_ERROR.to_be_bytes()].concat());
             if write_all(&mut stream, &c.out, send).await { crate::http::close(&mut stream, None).await; }
@@ -1406,9 +1455,12 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
         }
         reads = false;
         let out = std::mem::take(&mut c.out);
-        if !out.is_empty() && !write_all(&mut stream, &out, send).await { return }
+        let mut hearing = Hearing { hears: preface && failed.is_none(), heard: false, failed: None };
+        if !out.is_empty() && !hearing.write(&mut c, &mut stream, &mut buf, &out, send).await { return }
         give(out);
         c.written();
+        failed = failed.or(hearing.failed);
+        if hearing.heard { continue }
         let asking = c.block.as_ref().is_some_and(|b| !b.3 && c.dropped != Some(b.0));
         if c.goaway && c.streams.is_empty() && !asking { return crate::http::close(&mut stream, lingers).await }
         let refused = c.block.as_ref().is_some_and(|b| b.3);
@@ -4645,7 +4697,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
