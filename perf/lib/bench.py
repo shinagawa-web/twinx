@@ -252,6 +252,8 @@ def answer(port, q, whole=False):
         cmd += ["--haproxy-clientip", "203.0.113.7"]
     if q.get("cert"):
         cmd += ["--cert", cert_of(q)[0], "--key", cert_of(q)[1]]
+    if whole and os.path.exists(f"{WORK}/answer"):
+        os.remove(f"{WORK}/answer")
     out = subprocess.run(cmd + [url(port, q)], capture_output=True, text=True)
     if out.returncode:
         raise RuntimeError(f"curl: {out.stderr.strip()}")
@@ -265,9 +267,14 @@ def answer(port, q, whole=False):
         if port == PORTS["nginx"] and got.get(k) != v:
             raise RuntimeError(f"{k} is {got.get(k)}, not {v}")
     if whole:
-        with open(f"{WORK}/answer", "rb") as f:
-            got["body"] = hashlib.sha256(f.read()).hexdigest()
-        os.remove(f"{WORK}/answer")
+        body = b""
+        if os.path.exists(f"{WORK}/answer"):
+            with open(f"{WORK}/answer", "rb") as f:
+                body = f.read()
+            os.remove(f"{WORK}/answer")
+        elif got["length"]:
+            raise RuntimeError(f"curl: no file for a body of {got['length']} bytes")
+        got["body"] = hashlib.sha256(body).hexdigest()
         return got
     return {k: got.get(k) for k in q["expect"]}
 
