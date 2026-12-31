@@ -64,6 +64,10 @@ impl Entry {
         modified.into_iter().chain(header("etag").filter(|e| !e.is_empty()).map(|e| ("If-None-Match", e))).collect()
     }
 
+    pub fn intercepted(&self) -> bool {
+        self.line.as_deref() == Some("")
+    }
+
     pub fn fresh(&self) -> bool {
         self.until >= crate::clock::seconds()
     }
