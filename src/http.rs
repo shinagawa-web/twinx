@@ -2130,6 +2130,7 @@ fn code_whole(coder: &mut Coder, data: &[u8]) -> Option<Vec<u8>> {
 pub type Next<'t> = std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>> + 't>>;
 
 pub trait Through {
+    fn flush(&mut self, _: bool) {}
     fn feed(&mut self, data: &[u8]);
     fn end(&mut self);
     fn next(&mut self) -> Next<'_>;
@@ -3511,12 +3512,6 @@ impl<'a, 's: 'a> SsiRead<'a, 's> {
             }
         }
     }
-
-    async fn rest(mut self: Box<Self>) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        while let Some(piece) = self.piece().await { out.extend(piece); }
-        sent_page(self.at, self.failed.take().map_or(Ok(out), Err))
-    }
 }
 
 impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
@@ -3526,6 +3521,61 @@ impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
 
     fn end(&mut self) {
         if self.failed.is_none() { self.held.extend(std::mem::replace(&mut self.parser, crate::ssi::Parser::new(0)).finish()); }
+    }
+
+    fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
+}
+
+struct SsiCoded<'a, 's> { read: SsiRead<'a, 's>, coder: Option<Box<Coder>>, part: Option<Vec<u8>>, flush: bool, ended: bool, closed: bool }
+
+impl<'a, 's: 'a> SsiCoded<'a, 's> {
+    fn new(read: SsiRead<'a, 's>, coder: Option<Box<Coder>>) -> SsiCoded<'a, 's> {
+        SsiCoded { read, coder, part: None, flush: false, ended: false, closed: false }
+    }
+
+    async fn piece(&mut self) -> Option<Vec<u8>> {
+        let Some(coder) = &mut self.coder else { return self.read.piece().await };
+        loop {
+            if !coder.ready().is_empty() {
+                let out = coder.ready().to_vec();
+                coder.written();
+                return Some(out)
+            }
+            if self.part.is_none() { self.part = self.read.piece().await; }
+            match &self.part {
+                Some(part) => if coder.code(part, self.flush, false).unwrap_or(true) { self.part = None; },
+                None if self.ended && !self.closed && self.read.failed.is_none() => {
+                    self.closed = true;
+                    let _ = coder.end();
+                }
+                None => return None,
+            }
+        }
+    }
+
+    async fn rest(mut self: Box<Self>) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(piece) = self.piece().await { out.extend(piece); }
+        if let Some(coder) = self.coder.as_mut().filter(|_| !self.ended) {
+            loop {
+                let all = coder.code(&[], false, true).unwrap_or(true);
+                out.extend_from_slice(coder.ready());
+                coder.written();
+                if all { break }
+            }
+        }
+        sent_page(self.read.at, self.read.failed.take().map_or(Ok(out), Err))
+    }
+}
+
+impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
+    fn flush(&mut self, flush: bool) { self.flush = flush; }
+
+    fn feed(&mut self, data: &[u8]) { self.read.feed(data); }
+
+    fn end(&mut self) {
+        self.read.end();
+        self.ended = true;
     }
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
@@ -5195,7 +5245,7 @@ async fn follow_error_pages<'a>(server: &'a Server, r: &Request, (mut resp, mut 
     ((resp, level, last), Followed { redirected, pages, spent, unsatisfied, closes })
 }
 
-type Beside<'a> = (Passings<'a>, std::cell::OnceCell<Box<crate::vars::Shared>>, RefCell<crate::ssi::Vars>);
+type Beside<'a> = (Passings<'a>, std::cell::OnceCell<Box<crate::vars::Shared>>, RefCell<crate::ssi::Vars>, RefCell<Option<Box<Coder>>>);
 
 async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, parsed: Result<(), u16>, begun: Begun<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
     let ((mut resp, mut level, mut last), Followed { mut redirected, mut pages, mut spent, unsatisfied, mut closes }) = match begun {
@@ -5237,7 +5287,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
     let streamed_sub = subbing && !including && (large || streams(r, &resp) || resp.slices.is_some()) && !encoded && !recharsets && !gzips(level, &resp);
     let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
-    let streamed_ssi = including && !adding && !subbing && (large || streams(r, &resp)) && !encoded && !recharsets && !gzips(level, &resp) && !may_hold_up(level, &resp);
+    let streamed_ssi = including && !adding && !subbing && (large || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
     if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
@@ -5264,7 +5314,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     header_filters(level, r, &mut resp, added, subbing.then_some(streamed_sub));
     let flow = (adding || including).then(Box::<Beside>::default);
     let before = match &flow { Some(flow) if adding => Box::pin(addition(server, level, r, &mut resp, streamed_add, &flow.0)).await.map(Box::new), _ => None };
-    if let Some((flow, kept, _)) = flow.as_deref().filter(|_| including) {
+    if let Some((flow, kept, ..)) = flow.as_deref().filter(|_| including) {
         if adding { flow.replace_with(|added| vec![Passing::Unsent(Flow::new(std::mem::take(added).into()))]); }
         if !level.add_trailer.is_empty() { kept.get_or_init(Box::default).copy_vars(&r.shared); }
         Box::pin(ssi(server, level, r, &mut resp, streamed_ssi, flow)).await;
@@ -5278,6 +5328,15 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         resp.body.extend("<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n".repeat(6).bytes());
     }
     match resp.rest.as_ref().map(|rest| rest.length).or(resp.told) {
+        _ if streamed_ssi => if gzips(level, &resp) {
+            resp.vary = true;
+            if gzip_ok(r, level, Some(&resp)) {
+                recoded(&mut resp);
+                let coder = Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), None).shaped((level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers));
+                if let Some(flow) = &flow { flow.3.replace(Some(Box::new(coder))); }
+                resp.headers.push(("Content-Encoding".into(), "gzip".into()));
+            }
+        },
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
             if gzip_ok(r, level, Some(&resp)) {
@@ -5431,7 +5490,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     }
     let mut reading = flow.as_ref().filter(|_| streamed_ssi && !silent).map(|flow| {
         let sent = lend(&mut Response { generated: resp.generated, refused: resp.refused, ..copy(&resp) }).0;
-        Box::new(SsiRead::new(server, (level, r), sent, &flow.2, flushed((level, r), &resp, (chunked, h2), head_len, out.len())))
+        Box::new(SsiCoded::new(SsiRead::new(server, (level, r), sent, &flow.2, flushed((level, r), &resp, (chunked, h2), head_len, out.len())), flow.3.take()))
     });
     let later = before.is_some() || reading.is_some();
     let ended = |resp: &Response, to: &mut Vec<u8>| if later { Vec::new() } else { ending(resp, to) };
@@ -6080,6 +6139,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 goes |= through.is_none() && !part.is_empty() || all && flush && !head.is_empty();
             }
             if let Some(t) = &mut through {
+                t.flush(flush);
                 t.feed(part);
                 if last && incoming.resp.cut.is_none() { t.end(); }
                 if coder.is_none() { release(&mut incoming.buffers, &mut lent, owned, end); }
