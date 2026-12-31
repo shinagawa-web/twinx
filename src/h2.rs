@@ -2340,7 +2340,7 @@ impl<F: Fn(Part)> Drop for Telling<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{CHUNKED, DELIMITED, GZ, LENGTH, Pieces, after_head, at_once, files, letters, listening, log_path, logged, member, passing, pieces_after, plays, sends, served_by, serves_files, serving_on, with_length};
+    use crate::http::tests::{CHUNKED, DELIMITED, GZ, LENGTH, Pieces, after_head, at_once, files, letters, listening, log_path, logged, member, passing, pieces_after, plays, sends_after, served_by, serves_files, serving_on, with_length};
     use crate::stream::within;
 
     fn encoded(s: &[u8], lower: bool) -> Vec<u8> {
@@ -4456,11 +4456,12 @@ mod tests {
         literals(&mut block, [(b"x-t".to_vec(), b"1".to_vec())].iter());
         let trailer = framed(HEADERS, END_HEADERS | END_STREAM, 1, &block);
         for (last, want) in [(vec![framed(DATA, 0, 1, b"cd"), trailer], vec![OK4, "ab", "cd", "x-t: 1;|"]), (vec![framed(DATA, END_STREAM, 1, b"cd")], vec![OK4, "ab", "cd|"])] {
-            let (addr, _came) = sends(&[[&head[..], &framed(DATA, 0, 1, b"ab")].concat(), last.concat()], false);
+            let (seen, sees) = std::sync::mpsc::channel();
+            let (addr, _came) = sends_after(&[[&head[..], &framed(DATA, 0, 1, b"ab")].concat(), last.concat()], false, move || for _ in 0..2 { let _ = sees.recv_timeout(Duration::from_secs(10)); });
             crate::stream::block_on(async {
                 let mut c = Client::new(&passing(addr, "proxy_http_version 2; proxy_pass_trailers on;"), 1 << 20).await;
                 c.get(1, "GET").await;
-                let all = c.all(1).await;
+                let all = c.all_telling(1, || { let _ = seen.send(()); }).await;
                 assert_eq!(texts(&all).join(" ").replace(" |", "|"), want.join(" "));
                 c.close().await;
             });
