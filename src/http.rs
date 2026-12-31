@@ -5279,14 +5279,15 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t)).filter(|to| charset_from(level, r, t, to).is_some())).is_some();
     let gzipped = |resp: &Response| resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let sub_apart = !subbing || !encoded && !recharsets && !gzips(level, &resp);
-    let piecewise = [200, 206].contains(&resp.status) && !adding && sub_apart && !including && !(level.gunzip && gzipped(&resp));
+    let add_apart = !adding || !subbing && !gzips(level, &resp);
+    let piecewise = [200, 206].contains(&resp.status) && add_apart && sub_apart && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
         let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
     let streamed_sub = subbing && !including && (large || streams(r, &resp) || resp.slices.is_some()) && !encoded && !recharsets && !gzips(level, &resp);
-    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp)) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
+    let streamed_add = adding && !including && (large && resp.pool_missing.is_none() || streams(r, &resp) || resp.slices.is_some()) && (!subbing || streamed_sub) && !(recharsets && level.gunzip && gzipped(&resp)) && !gzips(level, &resp);
     let streamed_ssi = including && !adding && !subbing && (large || streams(r, &resp)) && !encoded && !recharsets && !may_hold_up(level, &resp);
     if (adding && !streamed_add || subbing && !streamed_sub || including && !streamed_ssi) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
@@ -5450,7 +5451,6 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let head_len = out.len();
     if let Some(flow) = &flow { flushed((level, r), &resp, (chunked, h2), head_len, head_len).follow(&flow.0, false); }
     let body_len = if r.method == "HEAD" || silent || resp.aborted { 0 } else { resp.bytes().len() };
-    if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let ending = |resp: &Response, to: &mut Vec<u8>| {
         let mut trailers = if resp.proxied { r.shared.trailers.borrow().clone() } else { Vec::new() };
         let mut view = None;
@@ -5488,6 +5488,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         in_chunk(chunked, before.len(), &mut size, &mut tail);
         out.extend([&size[..], &before[..], &tail].concat());
     }
+    if chunked && body_len > 0 { out.extend_from_slice(format!("{body_len:x}\r\n").as_bytes()); }
     let mut reading = flow.as_ref().filter(|_| streamed_ssi && !silent).map(|flow| {
         let sent = lend(&mut Response { generated: resp.generated, refused: resp.refused, ..copy(&resp) }).0;
         Box::new(SsiCoded::new(SsiRead::new(server, (level, r), sent, &flow.2, flushed((level, r), &resp, (chunked, h2), head_len, out.len())), flow.3.take()))
@@ -5511,7 +5512,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         let mut tail = Vec::new();
         if chunked && body_len > 0 { tail.extend_from_slice(b"\r\n"); }
         let slices = resp.slices.take().filter(|_| r.method != "HEAD" && !silent && !headed && !cut);
-        trailers = if chunked && !cut && slices.is_none() { ending(&resp, &mut tail) } else { Vec::new() };
+        trailers = if chunked && !cut && !later && slices.is_none() { ending(&resp, &mut tail) } else { Vec::new() };
         (bytes, body) = (out.len() + body_len + tail.len(), body_len + if cut { out.len() - head_len + tail.len() } else { 0 });
         let mut pace = pace;
         written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut pace, send_timeout(level)).await;
@@ -5521,7 +5522,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
             let (more, piece) = Box::pin(sent_slices(stream, s, chunked, &mut pace, (level, r), (&mut written, &mut cut))).await;
             (bytes, body, data) = (bytes + more, body + piece, data + piece);
             cut |= written && !coded && data as u64 != window;
-            if written && !cut && chunked {
+            if written && !cut && chunked && !later {
                 let mut tail = Vec::new();
                 trailers = ending(&resp, &mut tail);
                 written = send_watched(stream, &[&tail], &mut pace, send_timeout(level)).await;
@@ -5530,6 +5531,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
         }
     }
     if later {
+        if before.is_some() { body = bytes.saturating_sub(head_len); }
         data += before.as_ref().map_or(0, |b| b.len()).min(body);
         if written && (!cut || before.is_none() && resp.cut.as_ref().is_some_and(|c| !c.malformed)) {
             let after = match &flow { Some(flow) if let Some(reading) = reading.take() => Box::pin(reading.rest()).await, Some(flow) if !level.addition[1].is_empty() => Box::pin(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default(), &flow.0)).await, _ => Some(Vec::new()) };
