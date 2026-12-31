@@ -10651,12 +10651,13 @@ pub(crate) mod tests {
     #[test]
     fn binds_a_socket_for_each_worker_with_reuseport() {
         let addr = TcpListener::bind("127.0.0.84:0").unwrap().local_addr().unwrap();
+        let wait = |e: Option<&str>| if e.is_none() { thread::sleep(Duration::from_millis(500)) };
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
-            let listeners = bind(&config, &[], |_| {}).unwrap();
+            let listeners = bind(&config, &[], wait).unwrap();
             let reuse: Vec<bool> = listeners.iter().map(|l| socket2::SockRef::from(&l.0).reuse_port().unwrap()).collect();
-            assert_eq!(bind(&config, &listeners, |_| {}).unwrap().len(), listeners.len());
+            assert_eq!(bind(&config, &listeners, wait).unwrap().len(), listeners.len());
             reuse
         };
         assert_eq!(bound("worker_processes 2;", "reuseport"), [true, true]);
