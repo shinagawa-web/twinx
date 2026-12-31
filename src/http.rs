@@ -3322,13 +3322,22 @@ async fn sub_answer<'a>(server: &'a Server, r: &Request, mut sub: Request, vars:
     let runs = stub.as_ref().is_some_and(|stub| stub_runs(at, &resp, stub));
     let sliced = resp.slices.is_some();
     let mut logged = if sliced { sub_line(at, &done, &r.method, &mut resp, false) } else { None };
-    let to = to.take().filter(|_| !in_memory && stub.is_none() && goes_on(at, &resp)).and_then(|to| Some((to, resp.rest.take()?)));
-    let (mut got, stubbed, limit) = match to {
-        Some((to, rest)) => {
+    let to = to.take().filter(|_| !in_memory && stub.is_none() && goes_on(at, &resp));
+    let (mut got, stubbed, limit) = match (to, resp.rest.take(), resp.slices.take()) {
+        (Some(to), Some(rest), _) => {
             Box::pin(pass(&mut Stream::Pipe(to.into()), rest, &mut resp, (&[], false), Pace::new(0, 0, 0), (at, &done), (None, |_: &Response, _: &mut Vec<u8>| Vec::new()))).await;
             (Ok(Vec::new()), false, usize::MAX)
         }
-        None => sub_read(server, (at, &done), &mut resp, vars, in_memory, flow).await,
+        (Some(to), None, Some(slices)) => {
+            let (mut stream, mut pace, mut cut) = (Stream::Pipe(to.into()), Pace::new(0, 0, 0), false);
+            let mut written = send_watched(&mut stream, &[&std::mem::take(&mut resp.body)], &mut pace, None).await;
+            Box::pin(sent_slices(&mut stream, slices, false, &mut pace, (at, &done), (&mut written, &mut cut))).await;
+            (if cut { Err(None) } else { Ok(Vec::new()) }, false, usize::MAX)
+        }
+        (_, rest, slices) => {
+            (resp.rest, resp.slices) = (rest, slices);
+            sub_read(server, (at, &done), &mut resp, vars, in_memory, flow).await
+        }
     };
     if let Some(stub) = stub.filter(|_| stubbed && got.is_ok()) {
         got = stub_output(server, (at, &done), &mut resp, (stub, runs), vars, flow).await;
@@ -3341,7 +3350,7 @@ async fn sub_answer<'a>(server: &'a Server, r: &Request, mut sub: Request, vars:
 fn goes_on(at: &Level, resp: &Response) -> bool {
     let gunzips = at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let plain = resp.rest.as_ref().is_some_and(|rest| rest.store.is_none() && rest.slot.is_none() && rest.trailers.is_none());
-    resp.proxied && plain && !resp.aborted && resp.slices.is_none() && resp.pool_missing.is_none() && !gunzips && !subs(at, resp) && !ssis(at, resp)
+    resp.proxied && (plain || resp.slices.is_some()) && !resp.aborted && resp.pool_missing.is_none() && !gunzips && !subs(at, resp) && !ssis(at, resp)
 }
 
 struct Stub { text: Vec<u8>, ctype: Option<Cow<'static, str>> }
@@ -4185,14 +4194,14 @@ async fn held_slices(level: &Level, r: &Request, resp: &mut Response, held: u64)
 }
 
 async fn sent_slices(stream: &mut Stream, mut s: Box<Slices>, chunked: bool, pace: &mut Pace, (level, r): (&Level, &Request), (written, cut): (&mut bool, &mut bool)) -> (usize, usize) {
-    let (mut bytes, mut data) = (0, 0);
+    let (mut bytes, mut data, time) = (0, 0, send_timeout(level).filter(|_| !included(stream)));
     while s.next < s.end && *written {
         let Ok(piece) = next_slice(level, r, &mut s).await else { *cut = true; break };
         let piece = through(&mut s.coders, piece, s.next >= s.end);
         if piece.is_empty() { continue }
         let (mut size, mut tail) = (Vec::new(), Vec::new());
         in_chunk(chunked, piece.len(), &mut size, &mut tail);
-        *written = send_watched(stream, &[&size, &piece, &tail], pace, send_timeout(level)).await;
+        *written = send_watched(stream, &[&size, &piece, &tail], pace, time).await;
         (bytes, data) = (bytes + size.len() + piece.len() + tail.len(), data + piece.len());
     }
     (bytes, data)
