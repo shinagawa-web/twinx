@@ -1,0 +1,82 @@
+name: perf-compare
+
+on:
+  push:
+    branches: [compare-servers]
+    paths:
+      - perf/others/**
+      - perf/lib/**
+      - perf/run.sh
+      - .github/workflows/perf-compare.yml
+      - .github/workflows/perf-group.yml
+      - .github/workflows/perf-try.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-compare
+  cancel-in-progress: true
+
+jobs:
+  what:
+    runs-on: ubuntu-24.04
+    outputs:
+      cpu: "0xd84"
+      tag: ${{ steps.what.outputs.tag }}
+      others: ${{ steps.what.outputs.others }}
+      groups: ${{ steps.what.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Take the latest twinx release, the other servers, and the groups they have configurations in
+        id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
+          others=$(cd perf/others && ls -d */ | tr -d / | paste -sd ' ')
+          groups=$(PYTHONPATH=perf/lib python3 -c '
+          import json, sys, bench
+          wanted = {q["group"] for q in bench.compared(sys.argv[1].split(), "perf/others")}
+          print(json.dumps([g for g in bench.GROUPS if g in wanted]))' "$others")
+          { echo "tag=$tag"; echo "others=$others"; echo "groups=$groups"; } | tee -a "$GITHUB_OUTPUT"
+
+  measure:
+    needs: what
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.what.outputs.groups) }}
+    uses: ./.github/workflows/perf-group.yml
+    with:
+      group: ${{ matrix.group }}
+      what: ${{ toJSON(needs.what.outputs) }}
+
+  table:
+    needs: [what, measure]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+
+      - name: Print what each server did in each scenario
+        env:
+          GROUPS_WANTED: ${{ needs.what.outputs.groups }}
+        run: |
+          jq -r '.machine.cpu' parts/*.json | tee cpus
+          [ "$(wc -l < cpus)" -eq "$(jq length <<<"$GROUPS_WANTED")" ] || { echo "::error::not every group was measured"; exit 1; }
+          {
+            echo '| Scenario | Server | Requests/s | p50 ms | p99 ms | CPU ms per 1000 requests | CPU % | Peak memory MB | Errors | Not measured |'
+            echo '|---|---|---|---|---|---|---|---|---|---|'
+            jq -r '.labels as $l | .scenarios[] | .name as $n | .servers | to_entries[] | .value as $v | $v.median as $m
+              | [$n, $l[.key], $m.rps, $m.p50_ms, $m.p99_ms, $m.cpu_ms_per_1k_requests, $m.cpu_percent, $m.peak_rss_mb,
+                 ($v.error_sums | add), ($v.not_measured // ($m.errors // [] | join("; ")))]
+              | "| " + (map(tostring) | join(" | ")) + " |"' parts/*.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '{nginx, others, machine}, (.scenarios[] | {name, headers: (.servers | map_values(.headers_not_as_nginx // empty))})' parts/*.json

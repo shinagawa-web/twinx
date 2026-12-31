@@ -34,6 +34,7 @@ jobs:
       ONLY: ${{ fromJSON(inputs.what).only }}
       NAMES: ${{ fromJSON(inputs.what).names }}
       PROFILE: ${{ fromJSON(inputs.what).profile }}
+      OTHERS: ${{ fromJSON(inputs.what).others }}
     steps:
       - name: Go on only on the wanted CPU model
         id: cpu
@@ -77,6 +78,7 @@ jobs:
           if [ -n "$NAMES" ]; then
             pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
           fi
+          for o in $OTHERS; do pick+=(--other "$o"); done
           perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${BASE:+--base "$BASE"} ${PROFILE:+--profile}
           mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
           [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/

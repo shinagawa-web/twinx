@@ -1,7 +1,7 @@
 """Measures nginx, twinx and, with --base, a second twinx under the same load, in one container.
 
     python3 /perf/bench.py --twinx /twinx/twinx --tag v0.4.0 --out /results/v0.4.0.json [--group tls] [--scenario <name>]... [--quick]
-        [--base /twinx/base --base-label <text>] [--profile]
+        [--base /twinx/base --base-label <text>] [--other haproxy]... [--profile]
 
 The servers run the same configuration, pinned to the machine's first CPU, or to as many as
 the scenario has workers; wrk, the slow clients and the upstreams run on the others.
@@ -14,6 +14,8 @@ the same run much less.
 With --base, a second twinx, of another version or the same, is measured in turn with them as "base".
 Every measurement records latency percentiles, errors, CPU time and its kernel
 share, memory, threads, socket queues and TCP counters.
+With --other, a server of perf/others/ is measured in turn with them too, and only the scenarios
+that one of those servers has a configuration for are measured.
 With --profile, twinx runs one more round of each scenario under perf record, not
 measured, and the symbols it spent its CPU in are written to profile/ beside --out.
 """
@@ -37,11 +39,12 @@ import time
 import certs
 import udp
 import websocket
-from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, DNS, ECHO, MTIME, POST_SIZE, SCENARIOS, SLOW,
+from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, DNS, ECHO, GROUPS, MTIME, POST_SIZE, SCENARIOS, SLOW,
                        SLOW_UPSTREAM, SLOW_UPSTREAM_DELAY, TEXT)
 
 WORK = "/work"
 PORTS = {"nginx": 8080, "base": 8081, "twinx": 8082}
+OTHERS, OTHERS_PORT = "/others", 8140
 TICK = os.sysconf("SC_CLK_TCK")
 AFTER_CLIENTS = 2
 
@@ -184,6 +187,36 @@ def write_conf(name, q, prefix, workers):
         before=put(q.get("before", "")), http=put(q.get("http", "")), server=put(q["server"]))
 
 
+def slug(q):
+    """The name of scenario q as a directory of perf/others/<server>/."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", q["name"]).strip("-")
+
+
+def compared(names, root=OTHERS):
+    """The scenarios that one of the other servers has a configuration for."""
+    known = {slug(q) for q in SCENARIOS}
+    have = {name: {d.name for d in os.scandir(f"{root}/{name}") if d.is_dir()} for name in names}
+    for name, found in have.items():
+        if found - known:
+            raise SystemExit(f"{name} has configurations for no scenario: {', '.join(sorted(found - known))}")
+    return [q for q in SCENARIOS if any(slug(q) in found for found in have.values())]
+
+
+def other_conf(name, q, prefix, workers):
+    """The configuration files of scenario q for another server, by name; None when it has none."""
+    where = f"{OTHERS}/{name}/{slug(q)}"
+    if not os.path.isdir(where):
+        return None
+    values = {"@prefix@": prefix, "@port@": str(PORTS[name]), "@workers@": str(workers)}
+    conf = {}
+    for file in sorted(os.listdir(where)):
+        text = open(f"{where}/{file}").read()
+        for k, v in values.items():
+            text = text.replace(k, v)
+        conf[file] = text
+    return conf
+
+
 def definition(q):
     """What scenario q is, short: measurements of it compare with others while this stays the same."""
     return hashlib.sha256(json.dumps({k: v for k, v in q.items() if k != "feature"}, sort_keys=True).encode()).hexdigest()[:16]
@@ -193,9 +226,9 @@ def http_version(q):
     return "--http3-only" if q.get("h3") else "--http2" if q.get("tool") == "h2load" else "--http1.1"
 
 
-def answer(port, q):
-    """What the server answers to the scenario's request, of what expect has; raises
-    RuntimeError when it does not."""
+def answer(port, q, whole=False):
+    """What the server answers to the scenario's request, of what expect has, or, with whole,
+    all of its headers and a digest of its body; raises RuntimeError when it does not."""
     if q.get("tool") == "websocket":
         try:
             return asyncio.run(websocket.probe(port, q["path"]))
@@ -208,7 +241,7 @@ def answer(port, q):
             raise RuntimeError(f"{type(e).__name__}: {e}")
     head = f"{WORK}/head"
     cmd = ["curl", "-sSk", "--max-time", "10", http_version(q),
-           "-D", head, "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{http_version}"]
+           "-D", head, "-o", f"{WORK}/answer" if whole else "/dev/null", "-w", "%{http_code} %{size_download} %{http_version}"]
     for h in q.get("headers", []) + (["Connection: close"] if q.get("close") else []):
         cmd += ["-H", h]
     if q.get("chunked"):
@@ -231,7 +264,22 @@ def answer(port, q):
     for k, v in q.get("nginx_too", {}).items():
         if port == PORTS["nginx"] and got.get(k) != v:
             raise RuntimeError(f"{k} is {got.get(k)}, not {v}")
+    if whole:
+        with open(f"{WORK}/answer", "rb") as f:
+            got["body"] = hashlib.sha256(f.read()).hexdigest()
+        os.remove(f"{WORK}/answer")
+        return got
     return {k: got.get(k) for k in q["expect"]}
+
+
+def against(got, nginx, expect):
+    """What another server answered otherwise than nginx: what makes it another answer (the
+    status, the version, the body and the headers the scenario expects), and the headers that
+    may differ. Connection may: HTTP/1.1 keeps a connection without it."""
+    differ = {k: [nginx.get(k), got.get(k)] for k in sorted({*nginx, *got}) if nginx.get(k) != got.get(k)
+              and not (k == "date" and k in nginx and k in got)}
+    must = ({"status", "version", "length", "body"} | set(expect)) - {"connection"}
+    return {k: v for k, v in differ.items() if k in must}, {k: v for k, v in differ.items() if k not in must}
 
 
 def url(port, q):
@@ -244,6 +292,13 @@ def cert_of(q):
 
 
 def start(binary, prefix, conf, cpu, name):
+    if isinstance(conf, dict):
+        for file, text in conf.items():
+            open(f"{prefix}/conf/{file}", "w").write(text)
+        stderr = f"{prefix}/logs/stderr"
+        proc = subprocess.Popen(["taskset", "-c", cpu_list(cpu)] + [a.replace("@prefix@", prefix) for a in binary],
+                                cwd=prefix, stdout=subprocess.DEVNULL, stderr=open(stderr, "wb"))
+        return Other(name, binary, prefix, conf, cpu, proc, stderr)
     open(f"{prefix}/conf/nginx.conf", "w").write(conf)
     stderr = f"{prefix}/logs/stderr"
     proc = subprocess.Popen(
@@ -369,6 +424,25 @@ class Server:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+class Other(Server):
+    """A server that is neither nginx nor twinx: its processes are all those below the first."""
+
+    def children(self):
+        parents = {}
+        for p in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                state, parent = open(f"/proc/{p}/stat").read().rsplit(")", 1)[1].split()[:2]
+            except OSError:
+                continue
+            if state not in "ZX":
+                parents[int(p)] = int(parent)
+        found, below = [], {self.proc.pid}
+        while below:
+            below = {p for p, parent in parents.items() if parent in below}
+            found += sorted(below)
+        return found
 
 
 def sockets(port):
@@ -811,6 +885,8 @@ def main():
     parser.add_argument("--twinx-label", help="what --twinx is, for the summary (default: the tag)")
     parser.add_argument("--base", help="a second twinx, measured in the same rounds")
     parser.add_argument("--base-label", help="what --base is, for the summary (default: base)")
+    parser.add_argument("--other", action="append", default=[], help="a server of perf/others/, measured in the same rounds; "
+                        "can be given more than once")
     parser.add_argument("--group", help="only the scenarios of this group")
     parser.add_argument("--only", help="only the scenarios whose name this regular expression is found in")
     parser.add_argument("--scenario", action="append", help="only the scenario of this exact name; can be given more than once")
@@ -823,6 +899,10 @@ def main():
         raise SystemExit("no such scenario: " + "; ".join(unknown))
 
     binaries = {"nginx": args.nginx, **({"base": args.base} if args.base else {}), "twinx": args.twinx}
+    others = {name: json.load(open(f"{OTHERS}/{name}/server.json")) for name in args.other}
+    for i, (name, other) in enumerate(others.items()):
+        PORTS[name] = OTHERS_PORT + i
+        binaries[name] = other["command"]
     names = list(binaries)
 
     rounds, seconds, warmup = (1, 2, 1) if args.quick else (5, 3, 1)
@@ -830,7 +910,7 @@ def main():
     server_cpu, load_cpu = cpus(mine)
     os.sched_setaffinity(0, load_cpu)
 
-    wanted = [q for q in SCENARIOS if args.group in (None, q["group"])
+    wanted = [q for q in (compared(others) if others else SCENARIOS) if args.group in (None, q["group"])
               and (not args.only or re.search(args.only, q["name"]))
               and (not args.scenario or q["name"] in args.scenario)]
     if not wanted:
@@ -888,11 +968,15 @@ def main():
         """Starts the servers for a round of a scenario and checks their answers. Returns, for each,
         its idle state and listen backlog, or why it is not measured. reference is nginx's answer, for
         when nginx is not among them."""
-        state = {}
+        state, nginx_whole = {}, None
         for name in names:
             prefix = f"{WORK}/{name}"
+            conf = other_conf(name, q, prefix, len(server_cpu)) if name in others else write_conf(name, q, prefix, len(server_cpu))
+            if conf is None:
+                state[name] = {"not_measured": "it has no configuration for this scenario"}
+                continue
             write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
-            servers[name] = start(binaries[name], prefix, write_conf(name, q, prefix, len(server_cpu)), server_cpu, name)
+            servers[name] = start(binaries[name], prefix, conf, server_cpu, name)
             try:
                 servers[name].wait()
                 state[name] = {}
@@ -911,11 +995,17 @@ def main():
                     answer(PORTS[name], q)
                 except RuntimeError:
                     pass
+            whole = bool(others) and q.get("tool") not in ("websocket", "udp")
             try:
-                got = answer(PORTS[name], q)
+                got = answer(PORTS[name], q, whole and name in others)
+                if whole and name == "nginx":
+                    nginx_whole = answer(PORTS[name], q, True)
             except RuntimeError as e:
                 got = str(e)
-            if name == "nginx":
+            if whole and name in others and isinstance(got, dict) and nginx_whole:
+                other_answer, state[name]["headers_not_as_nginx"] = against(got, nginx_whole, q["expect"])
+                got, want = other_answer, {}
+            elif name == "nginx":
                 reference = got
                 want = dict(q["expect"])
                 if isinstance(got, dict):
@@ -1093,7 +1183,8 @@ def main():
         "only": args.only,
         "names": args.scenario,
         "servers": names,
-        "labels": {"nginx": "nginx", **({"base": args.base_label or "base"} if args.base else {}), "twinx": args.twinx_label or args.tag},
+        "labels": {"nginx": "nginx", **({"base": args.base_label or "base"} if args.base else {}), "twinx": args.twinx_label or args.tag,
+                   **{name: other["name"] for name, other in others.items()}},
         "date": time.strftime("%Y-%m-%d", time.gmtime()),
         "machine": {"arch": platform.machine(), "cpu": model, "server_cpus": cpus(mine)[0], "load_cpus": cpus(mine)[1]},
         "nginx": nginx_version,
@@ -1102,6 +1193,9 @@ def main():
         "panics": panics,
         "scenarios": scenarios,
     }
+    if others:
+        result["others"] = {name: {**other, "version": subprocess.run(other["version"], capture_output=True, text=True).stdout.strip()}
+                            for name, other in others.items()}
     with open(args.out, "w") as f:
         json.dump(result, f, indent=1)
 

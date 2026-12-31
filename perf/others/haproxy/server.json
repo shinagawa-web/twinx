@@ -1,0 +1,5 @@
+{
+  "name": "HAProxy",
+  "command": ["haproxy", "-W", "-db", "-f", "@prefix@/conf/haproxy.cfg"],
+  "version": ["haproxy", "-v"]
+}

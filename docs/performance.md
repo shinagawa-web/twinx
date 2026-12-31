@@ -88,6 +88,15 @@ Measurements run in the `perf` workflow (`.github/workflows/perf.yml`; Actions, 
 
 With `profile` checked, which is taken only with scenarios named, each of them is run once more after its rounds, on twinx alone, under `perf record` (Debian's `linux-perf` in the measuring image), and nothing of that round goes into the measurements. `perf report --stdio --no-children --sort sym` of it, the symbols that took 1% of the samples or more, the most first, is kept in `aarch64/profile/<scenario>.txt` of the artifact, and the first 10 lines of each are in the run's summary. For it, and only then, the container gets `CAP_PERFMON` and the runner's `kernel.perf_event_paranoid` is set to -1 and `kernel.kptr_restrict` to 0. `perf/run.sh --profile` does the same, given those two settings on the machine.
 
+## Other servers
+
+`perf/run.sh <tag> --other haproxy` measures a server of `perf/others/` in the same rounds as nginx and twinx, with the same CPUs, workers and load, and only the scenarios it has a configuration for. `.github/workflows/perf-compare.yml` does so for all of them when they change on the branch `compare-servers`, with the latest twinx release.
+
+- A server is a directory of `perf/others/`. Its `server.json` has its name, its command and the command that prints its version; its `Dockerfile` adds its program, pinned by digest, to the measuring image, given as the argument `PERF`.
+- A scenario is a directory in it, named as the scenario with everything but letters and digits made a hyphen: `return-64-connections`. Its files are put in `@prefix@/conf`. In them, `@prefix@` is the server's directory, `@port@` its port and `@workers@` the number of workers or threads it gets.
+- Its answer must have nginx's status, HTTP version and body, and the headers that the scenario expects, but for `Connection`. The other headers that differ are recorded as `headers_not_as_nginx`.
+- CPU time, memory and threads are summed over all processes below the one started.
+
 ## One CPU model
 
 GitHub's aarch64 runners have one of two CPU models, by chance, and results from one do not compare with those from the other: twinx had 0.68 and 0.69 of nginx's requests per second in `return` on CPU part 0xd84, and 0.52 on 0xd49 (#2421). So the `perf` workflow measures on 0xd84 only, the faster one, which 7 of 20 runners had. The wanted part is written in one place, the output `cpu` of the job `what` in `perf.yml`.

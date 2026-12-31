@@ -7,6 +7,8 @@
 # with --scenario <name>, given once for each, only the scenarios of those exact names.
 # With --base <tag, commit or branch>, a second twinx, the same version or another, is
 # measured in the same rounds.
+# With --other <server>, given once for each, a server of perf/others/ is measured in the same
+# rounds, and only the scenarios that one of them has a configuration for.
 #
 # A tag: fetches its binary for this architecture from its release or, when the
 # release has none, builds it from the tag's source in twinx's pinned Rust image.
@@ -14,7 +16,7 @@
 # Then runs nginx, twinx, the base and perf/lib/bench.py in one container with no network.
 # On macOS everything runs in the Lima VM named by $VM (default twinx), in the directory
 # $VM_DIR of its home (default perf-run).
-# Writes perf/results/<arch>/<tag>.json. With --pr, --ref, --base, --group or --scenario, only
+# Writes perf/results/<arch>/<tag>.json. With --pr, --ref, --base, --group, --scenario or --other, only
 # perf/work/<what>/<arch>/<group, or scenarios, or what>.json, which is not committed.
 set -euo pipefail
 pr= ref=
@@ -41,6 +43,10 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --group) group=${2:?--group takes a group}; rest+=(--group "$group"); shift 2 ;;
     --scenario) named=scenarios; rest+=(--scenario "${2:?--scenario takes the name of a scenario}"); shift 2 ;;
+    --other)
+      [[ "${2:?--other takes a server of perf/others/}" =~ ^[a-z0-9-]+$ && -f "$(dirname "$0")/others/$2/server.json" ]] ||
+        { echo "not a server of perf/others/: $2" >&2; exit 2; }
+      named=${named:-others}; rest+=(--other "$2"); shift 2 ;;
     *) rest+=("$1"); shift ;;
   esac
 done
@@ -157,6 +163,16 @@ rm -rf "$work/out" && mkdir -p "$work/out"
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
   docker build -q -t "$image" lib >/dev/null
+# Each other server adds its program to the image of the one before it.
+before=
+for a in "$@"; do
+  if [ "$before" = --other ]; then
+    docker build -q -t "twinx-perf-with-$a" --build-arg "PERF=$image" "others/$a" >/dev/null
+    image=twinx-perf-with-$a
+  fi
+  before=$a
+done
+[ ! -d others ] || mounts+=(-v "$PWD/others:/others:ro")
 caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
