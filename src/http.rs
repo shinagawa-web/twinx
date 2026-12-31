@@ -2712,7 +2712,7 @@ pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
     let Some(ssl) = ssl.filter(|s| !s.server_name.is_empty() && verify > 0) else { return false };
     match host {
-        Some(host) => !ssl.server_name.eq_ignore_ascii_case(host),
+        Some(host) => valid_host(&ssl.server_name).is_some_and(|name| !name.eq_ignore_ascii_case(host)),
         None => {
             let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
             let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
@@ -11808,6 +11808,8 @@ pub(crate) mod tests {
         let (two, one) = ("127.0.0.1:8080", "127.0.0.1:8081");
         assert!(on(two, ssl("a"), Some("b"), 2));
         assert!(!on(two, ssl("A"), Some("a"), 2));
+        assert!(!on(two, ssl("A."), Some("a"), 2));
+        assert!(!on(two, ssl("a..b"), Some("a"), 2));
         assert!(!on(two, ssl("a"), Some("b"), 0));
         assert!(!on(two, ssl(""), Some("b"), 1));
         assert!(!on(two, None, Some("b"), 1));
