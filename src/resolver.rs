@@ -404,7 +404,7 @@ fn arpa(ip: IpAddr) -> String {
 }
 
 pub fn service_name(service: &str, host: &str) -> String {
-    if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") }
+    if service.contains('.') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") }
 }
 
 fn state(found: &Result<(Vec<IpAddr>, Instant), u16>) -> Option<u16> {

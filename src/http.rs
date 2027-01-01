@@ -1402,7 +1402,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let level = found.1;
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && expects(&r);
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0 || framing.is_ok_and(|n| n != Some(0)) && a_page_reads_body(server, found, &r)) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
@@ -2135,6 +2135,7 @@ pub trait Through {
     fn feed(&mut self, data: &[u8]);
     fn end(&mut self);
     fn next(&mut self) -> Next<'_>;
+    fn failed(&self) -> bool { false }
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::pending()) }
 }
 
@@ -2721,14 +2722,10 @@ pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: 
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
     let Some(ssl) = ssl.filter(|s| !s.server_name.is_empty() && verify > 0) else { return false };
-    match host {
-        Some(host) => valid_host(&ssl.server_name).is_some_and(|name| !name.eq_ignore_ascii_case(host)),
-        None => {
-            let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
-            let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
-            (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
-        }
-    }
+    if host.is_some_and(|host| valid_host(&ssl.server_name).is_none_or(|name| name.eq_ignore_ascii_case(host))) { return false }
+    let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
+    let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
+    (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
 }
 
 fn log_misdirected(config: &Config, listen: SocketAddr, r: &mut Request) {
@@ -3028,14 +3025,25 @@ async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Re
 }
 
 fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> bool {
-    let Some(page) = error_page_for(&level.error_page, status, true) else { return false };
+    error_page_for(&level.error_page, status, true).is_some_and(|page| leads_to_body(server, page, r))
+}
+
+fn a_page_reads_body(server: &Server, (prefix, level, _): Found<'_>, r: &Request) -> bool {
+    let later = |page: &&ErrorPage| !level.script.is_empty() || page.codes.iter().any(|c| !matches!(c, 400 | 408 | 413 | 414 | 421 | 494..=497));
+    let mut pages = level.error_page.iter().filter(later).peekable();
+    if pages.peek().is_none() { return false }
+    prepare(server, level, prefix, r);
+    pages.any(|page| leads_to_body(server, page, r))
+}
+
+fn leads_to_body(server: &Server, page: &ErrorPage, r: &Request) -> bool {
     let url = page.url.render(r, &Sent::default());
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
     let to = match error_page_target(page, &url, named.is_some()) {
         ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) => return false,
         _ => named.map_or_else(|| route::search(server, url.split('?').next().unwrap_or_default(), &r.shared.steps).0.1, |l| &l.level),
     };
-    reads_body(to, &server.level.script)
+    reads_body(to, &server.level.script) || named.is_some() && r.method == "PUT" && to.dav_methods & 1 != 0
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
@@ -3593,6 +3601,8 @@ impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 
+    fn failed(&self) -> bool { self.failed.is_some() }
+
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::poll_fn(|cx| { self.poll_all(cx); Poll::Pending })) }
 }
 
@@ -3649,6 +3659,8 @@ impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
     }
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
+
+    fn failed(&self) -> bool { self.read.failed() }
 
     fn ahead(&mut self) -> Onwards<'_> { self.read.ahead() }
 }
@@ -6340,6 +6352,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 }
                 if given.is_none() { break }
             }
+            if through.as_ref().is_some_and(|t| t.failed()) && incoming.rest.as_ref().is_some_and(|rest| rest.store.is_none()) { return Some(true) }
             match &mut coder { Some(c) => c.written(), None if through.is_none() => release(&mut incoming.buffers, &mut lent, owned, end), None => {} }
         }
     }
@@ -12030,6 +12043,7 @@ pub(crate) mod tests {
         assert!(on(two, ssl("a"), None, 1) && on(two, ssl("B."), None, 1));
         assert!(!on(two, ssl("a"), None, 0) && !on(two, ssl("c"), None, 1) && !on(two, ssl(""), None, 1) && !on(two, None, None, 1));
         assert!(!on(one, ssl("a"), None, 1));
+        assert!(!on(one, ssl("a"), Some("b"), 2) && !on(two, ssl("c"), Some("b"), 2));
         assert!(String::from_utf8(special(421).body).unwrap().contains("<title>421 Misdirected Request</title>"));
     }
 

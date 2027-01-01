@@ -262,6 +262,33 @@ carry a comment naming #3702.
 rustls 0.23.47 deprecated `read_hs()` for `read_hs_in_space()`, which refuses a
 handshake message that starts in one packet number space and goes on in another.
 
+## Change 15: sent packets are kept in a ring (#3630)
+
+`src/connection/sent_packets.rs` (new): `SentPackets` takes the place of the
+`BTreeMap` in `PacketSpace::sent_packets`. It holds the packets in a `VecDeque`
+indexed by packet number. When fewer than one in four slots would hold a packet
+and there are more than 64 slots, the oldest packets move to a map, so a packet
+that stays unacknowledged does not make the ring grow.
+
+`src/connection/mod.rs`, `Connection::set_due_loss_timer` (new):
+`PacketBuilder::finish_and_track` only notes that the loss detection timer is
+due, and `Connection::poll_transmit` sets it once for all packets of a
+transmit. It does so before the bytes count in `total_sent`: after that, a
+server at its anti-amplification limit would stop the timer.
+
+`src/connection/send_buffer.rs`, `SendBuffer::ack`: an acknowledgement of the
+oldest data, with no other range waiting, does not go through the range set.
+
+These places carry a comment. The tests are in `sent_packets.rs`,
+`send_buffer.rs` (`acked_in_any_order`) and `src/tests/mod.rs`
+(`generated_loss_and_reordering`,
+`loss_timer_is_set_when_amplification_limit_is_reached`).
+
+### Why
+
+A large answer sends and acknowledges many packets in order. Each took a search
+in the map, a new setting of the timer and a pass through the range set.
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -282,6 +309,8 @@ memory and cover the patches instead:
   (change 10)
 - `a_request_received_with_its_reset_is_read_first_and_credited_once` (change 11)
 - `a_handshake_message_split_over_two_packet_number_spaces_is_an_error` (change 14)
+- `an_answer_with_lost_and_reordered_packets_arrives_whole` (change 15)
+- `the_loss_timer_is_set_when_the_amplification_limit_is_reached` (change 15)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -310,6 +339,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    commit of #2492) and the padding change (`git show` the patch commit of
    #2438 that changes `src/frame.rs`) and the close timer of a first packet
    (`git show` the patch commit of #2707) and the data before a reset
-   (`git show` the patch commit of #2802), each in its own commit,
+   (`git show` the patch commit of #2802) and the ring of sent packets
+   (`git show` the patch commit of #3630), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

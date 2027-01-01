@@ -584,10 +584,6 @@ type Client = ((SocketAddr, SocketAddr), SocketAddr, u64);
 
 thread_local! { static ACCEPTING: Cell<Option<Client>> = const { Cell::new(None) } }
 
-fn asked_name(hello: &[u8]) -> Option<String> {
-    crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase())
-}
-
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
@@ -603,7 +599,7 @@ impl Crypto {
 
     fn loaded(&self, chosen: &Quic, hello: &[u8], client: Option<Client>) -> Result<Quic, quinn_proto::TransportError> {
         let Some((loads, (addrs, listen, number))) = chosen.3.as_ref().zip(client) else { return Ok(chosen.clone()) };
-        match loads.0.load(&chosen.2, addrs, &asked_name(hello).unwrap_or_default()) {
+        match loads.0.load(&chosen.2, addrs, &crate::tls::hello_name(hello).unwrap_or_default()) {
             Some(Ok(tls)) => return Ok((chosen.0.clone(), chosen.1, tls, None)),
             Some(Err(crate::tls::Unloaded::File(e))) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
             Some(Err(crate::tls::Unloaded::OtherKey(e))) => {
@@ -3644,6 +3640,67 @@ mod tests {
         server.conn.as_mut().unwrap().1.ping();
         assert!(quic_send(&mut server, &mut client, now));
         assert_eq!((client.inbound.len(), server.conn.as_ref().unwrap().1.stats().frame_tx.acks), (1, acks + 1));
+    }
+
+    #[test]
+    fn an_answer_with_lost_and_reordered_packets_arrives_whole() {
+        const SIZE: usize = 300_000;
+        let (mut client, mut server, mut now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let id = server.conn.as_mut().unwrap().1.streams().open(quinn_proto::Dir::Uni).unwrap();
+        let answer: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let (mut written, mut got, mut count) = (0, Vec::new(), 0);
+        for _ in 0..2000 {
+            written += server.conn.as_mut().unwrap().1.send_stream(id).write(&answer[written..]).unwrap_or(0);
+            quic_send(&mut server, &mut client, now);
+            client.inbound.retain(|_| {
+                count += 1;
+                count % 7 != 0
+            });
+            for pair in client.inbound.chunks_exact_mut(2) {
+                pair.swap(0, 1);
+            }
+            quic_receive(&mut client, &mut server, now);
+            quic_send(&mut client, &mut server, now);
+            server.inbound.reverse();
+            quic_receive(&mut server, &mut client, now);
+            now += std::time::Duration::from_millis(10);
+            for peer in [&mut client, &mut server] {
+                let conn = &mut peer.conn.as_mut().unwrap().1;
+                if conn.poll_timeout().is_some_and(|at| at <= now) {
+                    conn.handle_timeout(now);
+                }
+            }
+            let mut stream = client.conn.as_mut().unwrap().1.recv_stream(id);
+            if let Ok(mut chunks) = stream.read(true) {
+                while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                    got.extend_from_slice(&chunk.bytes);
+                }
+                let _ = chunks.finalize();
+            };
+            if got.len() == SIZE {
+                break;
+            }
+        }
+        assert!(got == answer, "{} of {SIZE}", got.len());
+        assert!(server.conn.as_ref().unwrap().1.stats().path.lost_packets > 10);
+    }
+
+    #[test]
+    fn the_loss_timer_is_set_when_the_amplification_limit_is_reached() {
+        let (mut client, mut server, mut now) = quic_peers(None);
+        quic_send(&mut client, &mut server, now);
+        quic_receive(&mut server, &mut client, now);
+        let mut sent = 0;
+        while quic_send(&mut server, &mut client, now) {
+            sent = client.inbound.iter().map(|(_, data)| data.len()).sum();
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            let at = conn.poll_timeout().unwrap();
+            assert!(at < now + std::time::Duration::from_secs(20), "after {sent} bytes");
+            now = at;
+            conn.handle_timeout(now);
+        }
+        assert!(sent >= 3 * 1200);
     }
 
     #[test]
