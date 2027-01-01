@@ -298,11 +298,12 @@ class AggregateReason(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             parts, out = Path(tmp) / "parts", Path(tmp) / "out"
             (parts / "shard-1").mkdir(parents=True)
-            (parts / "unit").mkdir()
+            for part in ("unit-1", "unit-2"):
+                (parts / part).mkdir()
+                (parts / part / "unit-status").write_text("test=success\nci_tests=success\n")
             out.mkdir()
             (parts / "shard-1" / "pr-status").write_text("build=success\ntest=skipped\n")
             (parts / "shard-1" / "results.json").write_text("{")
-            (parts / "unit" / "unit-status").write_text("test=success\njudge_tests=success\n")
             run = self.run_aggregate(parts, out)
             self.assertNotEqual(run.returncode, 0)
             comment = (out / "comment.md").read_text()
@@ -1339,21 +1340,22 @@ class BuildCopyTest(unittest.TestCase):
             self.assertEqual(status, ["test=failure", "ci_tests=success"])
             self.assertIn("ci-tests-ran", run.stdout)
 
-    def run_unit_tests(self, compile, failing=""):
+    def run_unit_tests(self, compile, failing="", part="", listed="a: test\nb: test\nc: test\n"):
         with tempfile.TemporaryDirectory() as tmp:
             artifact = {name: json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
                                           "target": {"name": name}, "manifest_path": f"/crates/{name}/Cargo.toml",
                                           "executable": f"/target/{name}"}) for name in ("lib", "main", "twinx")}
             script = "\n".join([
-                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "run_test_binaries", "timed")),
+                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "part_of_tests", "run_test_binaries", "timed")),
                 f"compile_unit_tests() {{ {compile}; }}",
                 'cargo_in() { echo "ran doc-tests"; }',
-                'rust_in() { touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
+                'rust_in() { [ "${5:-}" != --list ] || { printf "%s" "$LISTED"; return; }; touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
                 'unit_tests /tree && echo passed || echo failed'])
             run = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
                                  env={**os.environ, "CI_DIR": tmp, "TWINX_UNIT_THREADS": "8", "TWINX_UNIT_PROFILE": "unit",
                                       "FAILING": failing, "LIB": artifact["lib"], "MAIN": artifact["main"],
-                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own"})
+                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own",
+                                      "UNIT_PART": part, "LISTED": listed})
             return [line for line in run.stdout.splitlines() if not line.startswith("ci: ")]
 
     def test_every_test_binary_runs_and_a_failure_of_one_fails(self):
@@ -1368,6 +1370,31 @@ class BuildCopyTest(unittest.TestCase):
                          ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --skip _own",
                           "ran doc-tests", "passed"])
         self.assertEqual(self.run_unit_tests('echo "$TWINX"', "twinx")[-1], "failed")
+
+    def test_the_two_parts_run_every_test_once(self):
+        both = 'echo "$LIB"; echo "$TWINX"'
+        self.assertEqual(self.run_unit_tests(both, part="1/2"),
+                         ["ran /target/twinx in /crates/twinx --exact b", "ran doc-tests", "passed"])
+        self.assertEqual(self.run_unit_tests(both, part="2/2"),
+                         ["ran /target/lib in /crates/lib", "ran /target/twinx in /crates/twinx _own",
+                          "ran /target/twinx in /crates/twinx --exact a c", "passed"])
+        for part in ("1/2", "2/2"):
+            self.assertEqual(self.run_unit_tests(both, "twinx", part)[-1], "failed")
+            self.assertEqual(self.run_unit_tests(both, part=part, listed="")[-1], "failed")
+
+    def test_a_failure_in_either_part_of_the_unit_tests_fails(self):
+        for first, second, test in (("success", "success", "success"), ("failure", "success", "failure"),
+                                    ("success", "failure", "failure"), ("success", "", "failure")):
+            with tempfile.TemporaryDirectory() as tmp:
+                parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+                out.mkdir()
+                for name, text in (("shard-1/pr-status", "build=success\ntest=skipped\n"), ("shard-1/results.json", "{"),
+                                   ("unit-1/unit-status", f"test={first}\nci_tests=success\n"),
+                                   ("unit-2/unit-status", f"test={second}\nci_tests=skipped\n")):
+                    (parts / name).parent.mkdir(parents=True, exist_ok=True)
+                    (parts / name).write_text(text)
+                AggregateReason.run_aggregate(self, parts, out)
+                self.assertEqual((out / "pr-status").read_text(), f"build=success\ntest={test}\nci_tests=success\n")
 
     def test_a_test_binary_runs_while_the_next_one_is_compiled(self):
         waits = ('echo "$LIB"; for _ in $(seq 50); do [ ! -f "$CI_DIR/lib-started" ] || { echo "$MAIN"; return 0; }; '
@@ -1927,6 +1954,40 @@ class VendoredAdvisories(unittest.TestCase):
         self.assertLess(job.index("actions/checkout@"), job.index("python3 harness/vendored_advisories.py"))
 
 
+class ReleasePublish(unittest.TestCase):
+    NEEDS = ("release-tag", "build", "engine-wasm", "image-check", "nginx-minors")
+
+    def condition(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "release.yml").read_text()
+        job = workflow.split("\n  publish:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertIn(f"    needs: [{', '.join(self.NEEDS)}]\n", job)
+        return " ".join(re.search(r"^    if: (?:>-\s+)?\$\{\{(.*?)\}\}$", job, re.M | re.S)[1].split())
+
+    def runs(self, new="true", dry_run=False, cancelled=False, **results):
+        results = {name: results.get(name.replace("-", "_"), "success") for name in self.NEEDS}
+        text = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m[1]]), self.condition())
+        text = text.replace("needs.release-tag.outputs.new", repr(new)).replace("inputs.dry_run", repr(dry_run))
+        text = text.replace("cancelled()", repr(cancelled)).replace("failure()", repr("failure" in results.values()))
+        return eval(re.sub(r"!(?!=)", " not ", text).replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+
+    def test_only_when_every_needed_job_succeeded(self):
+        self.assertTrue(self.runs())
+        for name in self.NEEDS:
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=name, result=result):
+                    self.assertFalse(self.runs(**{name.replace("-", "_"): result}))
+
+    def test_an_existing_tag_skips_only_the_minors(self):
+        self.assertTrue(self.runs(new="false", nginx_minors="skipped"))
+        for result in ("failure", "cancelled"):
+            self.assertFalse(self.runs(new="false", nginx_minors=result))
+        self.assertFalse(self.runs(new="false", nginx_minors="skipped", image_check="skipped"))
+
+    def test_not_in_a_dry_run_or_a_cancelled_run(self):
+        self.assertFalse(self.runs(dry_run=True))
+        self.assertFalse(self.runs(cancelled=True))
+
+
 class ReleaseCounts(unittest.TestCase):
     def failing(self, nginx, twinx, planned=None):
         def result(states):
@@ -1955,19 +2016,44 @@ class ReleaseCounts(unittest.TestCase):
         self.assertTrue(self.failing(nginx, [("-t, a", "not ok"), *twinx]))
         self.assertTrue(self.failing(nginx, [("check, b", "ok")]))
 
+    def checked(self, nginx, twinx, record=None):
+        with tempfile.TemporaryDirectory() as directory:
+            harness = Path(directory) / "harness"
+            (harness / "nginx-tests" / "extra").mkdir(parents=True)
+            (harness / "nginx-not-passing").mkdir()
+            for module in ("release_counts.py", "run_tests.py", "ci.py"):
+                shutil.copy(Path(release_counts.__file__).parent / module, harness)
+            write_harness(harness, {DONE: "judged"})
+            if record:
+                (harness / "nginx-not-passing" / f"{DONE}.json").write_text(json.dumps(record))
+            for target, files in (("nginx", nginx), ("twinx", twinx)):
+                (harness.parent / f"nginx-tests-{target}-aarch64.json").write_text(json.dumps({"files": files}))
+            return subprocess.run([sys.executable, harness / "release_counts.py", directory, "aarch64"],
+                                  capture_output=True, text=True)
+
     def test_a_release_stops_when_a_file_fails(self):
         def written(states):
-            return json.dumps({"files": {DONE: {"planned": len(states), "tests": states}}})
-        with tempfile.TemporaryDirectory() as directory:
-            dist = Path(directory)
-            (dist / "nginx-tests-nginx-aarch64.json").write_text(written({"1 a": "ok", "2 b": "ok"}))
-            for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
-                                ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
-                (dist / "nginx-tests-twinx-aarch64.json").write_text(written(twinx))
-                done = subprocess.run([sys.executable, release_counts.__file__, str(dist), "aarch64"],
-                                      capture_output=True, text=True)
-                self.assertEqual(done.returncode, code)
-                self.assertEqual(DONE in done.stderr, code == 1)
+            return {DONE: {"planned": len(states), "tests": states}}
+        for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
+                            ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
+            done = self.checked(written({"1 a": "ok", "2 b": "ok"}), written(twinx))
+            self.assertEqual(done.returncode, code)
+            self.assertEqual(DONE in done.stderr, code == 1)
+
+    def test_a_release_stops_when_a_file_did_not_run_on_nginx(self):
+        none = {DONE: {"planned": None, "skip_all": None, "tests": {}, "exit": 1}}
+        passed = {DONE: {"planned": 1, "skip_all": None, "tests": {"1 a": "ok"}, "exit": 0}}
+        failed = {DONE: {"planned": 1, "skip_all": None, "tests": {"1 a": "not ok"}, "exit": 1}}
+        skipped = {DONE: {"planned": 0, "skip_all": "no x", "tests": {}, "exit": 0}}
+        late = {DONE: {**passed[DONE], "exit": None, "timed_out": True}}
+        for nginx, twinx in ((none, failed), ({}, failed), (none, none), ({}, {}), (skipped, failed), (late, passed)):
+            with self.subTest(nginx=nginx, twinx=twinx):
+                done = self.checked(nginx, twinx)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(f"1 files did not run on nginx on aarch64: {DONE}", done.stderr)
+        self.assertEqual(self.checked(passed, passed).returncode, 0)
+        self.assertEqual(self.checked(none, failed, {"did_not_run": "exit 1"}).returncode, 0)
+        self.assertEqual(self.checked(skipped, failed, {"skip_all": "no x"}).returncode, 0)
 
     def test_one_failing_of_a_name_that_occurs_twice(self):
         nginx = [("a", "ok"), ("a", "ok")]

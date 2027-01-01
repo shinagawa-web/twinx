@@ -43,7 +43,8 @@ use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Hashed, Held, Peer, Upstream};
 use crate::vars::{Field, ProxyHost, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
-use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
+use crate::conduit::{Lease, Stop as Halt};
+use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_arrived, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
 const SERVER_LINE: &str = concat!("Server: twinx/", env!("CARGO_PKG_VERSION"), "\r\n");
@@ -142,11 +143,11 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let plan: Vec<(SocketAddr, Module, usize)> = addrs.into_iter().flat_map(|(addr, module)| (0..clones(addr)).map(move |n| (addr, module, n))).collect();
     let mut bound: Vec<Option<TcpListener>> = plan.iter().map(|_| None).collect();
     let in_use = os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
-    let mut datagram = false;
+    let (mut datagram, mut udp) = (false, Vec::new());
     for _ in 0..5 {
         let mut failed = false;
         if !datagram {
-            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config)) {
+            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config, &mut udp)) {
                 Ok(()) => datagram = true,
                 Err(e) if e.ends_with(&in_use) => { busy(Some(&e)); failed = true }
                 Err(e) => return Err(e),
@@ -555,6 +556,7 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
+    drop(crate::stream_udp::swap(Vec::new()));
     while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
     if BUSY.get() == 0 { return }
     HALTED.store(true, Ordering::SeqCst);
@@ -802,6 +804,10 @@ fn status_line(answer: &[u8]) -> &[u8] {
     &after[after.iter().take_while(|&&b| b == b' ').count()..]
 }
 
+fn cgi_line(headers: &crate::vars::Lines, status: u16) -> Option<Box<Box<[u8]>>> {
+    headers.named("status").next().map(crate::vars::raw).filter(|l| l.len() > 3 && !usual(l, status)).map(|l| Box::new((&*l).into()))
+}
+
 fn usual(line: &[u8], status: u16) -> bool {
     line.strip_prefix(digits(&mut [0; 20], status.into())).and_then(|l| l.strip_prefix(b" ")) == Some(reason(status).as_bytes())
 }
@@ -883,6 +889,7 @@ pub(crate) struct Origin {
     pub received: Option<Rc<Heard>>,
     pub fields: Option<crate::h2::AskedHead>,
     pub sending: Option<Arc<std::sync::OnceLock<Answering>>>,
+    pub ahead: Option<(Box<Ahead>, crate::clock::Stamp)>,
 }
 
 #[derive(Debug)]
@@ -1100,7 +1107,8 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
     let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
         short::Found::Scripted(server, level, records, asked) => {
-            let named = (asked.path, asked.host, &server.name[..]);
+            let Cow::Borrowed(path) = asked.path else { return None };
+            let named = (path, asked.host, &server.name[..]);
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
             return Some((level, true, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
@@ -1157,7 +1165,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
-        let mut phase = Phase::default();
+        let mut phase = origin.as_mut().and_then(|o| o.ahead.as_mut()).map(|(begun, _)| std::mem::take(&mut begun.phase)).unwrap_or_default();
         let known = Cell::new(None::<Box<(String, (usize, usize))>>);
         let h3 = ssl.as_ref().is_some_and(|s| s.alpn == "h3");
         let sni = ssl.as_deref().filter(|_| h3 || !matches!(stream, Stream::Pipe(_)));
@@ -1278,6 +1286,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         }
         drop(known);
         if let Some(begun) = &mut ahead { phase = std::mem::take(&mut begun.phase); }
+        if let Some((begun, at)) = origin.as_mut().and_then(|o| o.ahead.take()) { (ahead, started) = (Some(begun), at); }
         if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between, texts };
         let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase, ahead };
@@ -1289,16 +1298,18 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
     }
 }
 
-fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
+fn begun(config: Arc<Config>, mut stream: Stream, addrs: crate::h2::Addrs, mut origin: Box<Origin>) -> Result<Turns, impl Future<Output = ()>> {
     let listen = addrs.0;
     let at = default_at(&config, listen, crate::tls::over_quic(addrs.3.as_deref()));
     let sni = addrs.3.as_deref().filter(|s| s.alpn == "h3");
     let buffers = |host: Option<&str>| if sni.is_some() { server_when_read(&config, listen, sni, None) } else { server(&config, listen, crate::tls::over_quic(addrs.3.as_deref()), host, &Steps::default()).0 }.level.large_header_buffers;
     let room = origin.fields.as_ref().map(|f| (spare_room(f, config.servers[at].level.header_buffer, buffers).unwrap_or(0), f.ended));
     let Some((room, ended)) = room else { return Err(Box::pin(connection(config, stream, addrs, Busy::new(), Some(origin), Vec::new(), None))) };
-    let (started, phase, mut buf) = (crate::clock::Stamp::now(), Phase::default(), Vec::new());
+    let (mut ahead, started) = origin.ahead.take().unzip();
+    let phase = ahead.as_mut().map(|a| std::mem::take(&mut a.phase)).unwrap_or_default();
+    let (started, mut buf) = (started.unwrap_or_else(crate::clock::Stamp::now), Vec::new());
     if room > 0 && !ended { crate::stream::read_ready(&mut stream, &mut buf, room); }
-    let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase, ahead: None };
+    let asked = Asked { default: at, end: 0, ends: Ends::default(), overflowed: None, room: 0, gone: None, started, pipelined: false, phase, ahead };
     let (connected, requests, nodelay) = (origin.connected, origin.number, nodelay_settled(&config, listen, addrs.3.is_some(), crate::tls::over_quic(addrs.3.as_deref())));
     Ok(Turns::begin(Client { config, stream, buf, addrs, fresh: Some(Busy::new()), origin: Some(origin), connected, requests, piped: false, nodelay, to_https: false, idle: None, between: None, texts: Default::default() }, asked))
 }
@@ -1401,7 +1412,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let level = found.1;
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && expects(&r);
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0 || framing.is_ok_and(|n| n != Some(0)) && a_page_reads_body(server, found, &r)) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
@@ -2134,6 +2145,7 @@ pub trait Through {
     fn feed(&mut self, data: &[u8]);
     fn end(&mut self);
     fn next(&mut self) -> Next<'_>;
+    fn failed(&self) -> bool { false }
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::pending()) }
 }
 
@@ -2720,14 +2732,10 @@ pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: 
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
     let Some(ssl) = ssl.filter(|s| !s.server_name.is_empty() && verify > 0) else { return false };
-    match host {
-        Some(host) => valid_host(&ssl.server_name).is_some_and(|name| !name.eq_ignore_ascii_case(host)),
-        None => {
-            let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
-            let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
-            (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
-        }
-    }
+    if host.is_some_and(|host| valid_host(&ssl.server_name).is_none_or(|name| name.eq_ignore_ascii_case(host))) { return false }
+    let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
+    let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
+    (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
 }
 
 fn log_misdirected(config: &Config, listen: SocketAddr, r: &mut Request) {
@@ -3027,14 +3035,25 @@ async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Re
 }
 
 fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> bool {
-    let Some(page) = error_page_for(&level.error_page, status, true) else { return false };
+    error_page_for(&level.error_page, status, true).is_some_and(|page| leads_to_body(server, page, r))
+}
+
+fn a_page_reads_body(server: &Server, (prefix, level, _): Found<'_>, r: &Request) -> bool {
+    let later = |page: &&ErrorPage| !level.script.is_empty() || page.codes.iter().any(|c| !matches!(c, 400 | 408 | 413 | 414 | 421 | 494..=497));
+    let mut pages = level.error_page.iter().filter(later).peekable();
+    if pages.peek().is_none() { return false }
+    prepare(server, level, prefix, r);
+    pages.any(|page| leads_to_body(server, page, r))
+}
+
+fn leads_to_body(server: &Server, page: &ErrorPage, r: &Request) -> bool {
     let url = page.url.render(r, &Sent::default());
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
     let to = match error_page_target(page, &url, named.is_some()) {
         ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) => return false,
         _ => named.map_or_else(|| route::search(server, url.split('?').next().unwrap_or_default(), &r.shared.steps).0.1, |l| &l.level),
     };
-    reads_body(to, &server.level.script)
+    reads_body(to, &server.level.script) || named.is_some() && r.method == "PUT" && to.dav_methods & 1 != 0
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
@@ -3592,6 +3611,8 @@ impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 
+    fn failed(&self) -> bool { self.failed.is_some() }
+
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::poll_fn(|cx| { self.poll_all(cx); Poll::Pending })) }
 }
 
@@ -3648,6 +3669,8 @@ impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
     }
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
+
+    fn failed(&self) -> bool { self.read.failed() }
 
     fn ahead(&mut self) -> Onwards<'_> { self.read.ahead() }
 }
@@ -4475,7 +4498,8 @@ fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
     if e.intercepted() { return special(e.status) }
     let told = [204, 304].contains(&e.status).then(|| fastcgi_length(&e.upstream));
     let (cached, file) = if told.is_some() { (None, None) } else { from_cache(&mut e) };
-    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
+    let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
+    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, status_line, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: String, statuses: String, last: usize, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -4922,7 +4946,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new(after)), before, start: seen.start };
         if let Some(why) = invalid.filter(|_| r.method != "HEAD" && (level.fastcgi_keep_conn || !buffered)) {
             log_at(level, r, "error", &format!("{why} while {}", if buffered { "reading upstream" } else { READING_HEAD }), &url());
-            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
+            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
         }
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
         let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr_log(level, r, &url())), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
@@ -4935,7 +4959,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => store.map(Box::new),
         };
         let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, part: None, to: Some(("fastcgi".into(), addr, String::new())), store, raw: Some(raw) };
-        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
+        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let mut body = out.split_off(at);
     recycle(out);
@@ -4958,7 +4982,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => if let Some(store) = store { store.put_body(&body); },
         }
     }
-    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, body, cut, told, fastcgi: true, ..Response::default() });
+    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, body, cut, told, fastcgi: true, ..Response::default() });
     if resp.cut.is_none() && resp.body.len() > level.fastcgi_buffers.0 * level.fastcgi_buffers.1 { hold(&mut resp, (level, r), (&url(), length)); }
     resp
 }
@@ -4969,7 +4993,7 @@ fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&
     let md5 = crate::cache::digest(&key);
     let to = Some((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()));
     let fields = fastcgi_fields(headers);
-    let line = error_page_for(&level.error_page, status, level.fastcgi_intercept_errors).map(|_| String::new());
+    let line = error_page_for(&level.error_page, status, level.fastcgi_intercept_errors).map(|_| String::new()).or_else(|| cgi_line(headers, status).map(|l| crate::vars::text(&l)));
     cache_entry(zone, (main.to_string(), key, md5), (level, r), (status, ctype.map(str::to_string), &fields), (length, line, headers), kept, to).map(Some)
 }
 
@@ -5263,7 +5287,7 @@ fn expire(level: &Level, r: &Request, resp: &mut Response, added: bool) {
 
 fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, subbing: Option<bool>) {
     let uncharset = subbing.map(|streamed| (resp.ctype.clone(), streamed));
-    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, resp, to); }
+    let table = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).and_then(|to| set_charset(level, r, resp, to));
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
     add_headers(level, r, resp, added, true);
     if level.userid.enable >= crate::userid::Enable::V1 {
@@ -5272,6 +5296,7 @@ fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, 
         resp.headers.extend(cookie.into_iter().map(field));
     }
     if let Some((ctype, streamed)) = uncharset { sub_filter(level, r, resp, ctype, streamed); }
+    if let Some(table) = table { recharset(resp, table); }
 }
 
 type Answered<'a> = (Box<Response>, &'a Level, Option<Box<Request>>);
@@ -6049,16 +6074,28 @@ impl Drop for Late {
     }
 }
 
-struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, waited: bool, why: String, late: Late }
+struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, wide: bool, splices: bool, filling: bool, waited: bool, why: String, late: Late }
+
+const WIDE: usize = 65536;
+const SPLICED: u64 = 65536;
+const SPLICED_BUFFER: usize = 65536;
+
+fn over_ip(stream: &Stream) -> bool {
+    stream.is_plain() && stream.socket(|s| s.local_addr().is_ok_and(|a| a.is_ipv4() || a.is_ipv6())) == Some(true)
+}
 
 impl Incoming<'_> {
     async fn next(&mut self, waits: bool) -> bool {
         let Some(from) = self.rest.as_mut() else { return false };
         let size = from.sizes.map_or_else(|n| n, |s| 65536.min(s.first.saturating_add(s.count.saturating_mul(s.size)))).max(1);
-        let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
+        let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.part_filled().filter(|_| self.filling).unwrap_or_else(|| self.buffers.room()) }.min(size);
         self.buf.clear();
-        if self.buf.capacity() == 0 { self.buf = body_buffer(); }
-        let got = if waits || self.intake.rate > 0 {
+        if self.buf.capacity() == 0 && !self.wide { self.buf = body_buffer(); }
+        let got = if self.wide {
+            let (mut read, waited) = (std::pin::pin!(read_arrived(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, size.max(WIDE))), &mut self.waited);
+            let read = std::future::poll_fn(|cx| { let got = read.as_mut().poll(cx); *waited |= got.is_pending(); got });
+            within(from.wait, std::pin::pin!(read)).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
+        } else if waits || self.intake.rate > 0 {
             let piece = read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref());
             if waits {
                 let (mut piece, waited) = (std::pin::pin!(piece), &mut self.waited);
@@ -6077,7 +6114,12 @@ impl Incoming<'_> {
         let n = got.unwrap_or(0);
         *self.read += n;
         if from.store.is_some() { from.keep(&part[..n]); }
+        if self.wide && self.buffers.data.capacity() == 0 {
+            self.buffers.data = if n > 16384 { body_buffer() } else { buffer() };
+            self.buffers.data.reserve(n);
+        }
         self.buffers.take(&part[..n]);
+        if self.wide { recycle_body(std::mem::take(&mut self.buf)); }
         self.came = true;
         if let Some(slot) = from.slot.as_ref().filter(|_| self.ended && !self.failed) { (self.failed, self.malformed) = ended_over_h2(slot); }
         if self.ended && all { self.buffers.let_go(); }
@@ -6086,6 +6128,111 @@ impl Incoming<'_> {
             self.spool.drop_unseen();
         }
         true
+    }
+
+    fn to_splice(&self) -> bool {
+        self.splices && !self.ended && self.spool.left() == 0 && self.buffers.due() >= SPLICED
+    }
+
+    fn stall(&mut self) {
+        if !self.splices { return }
+        if let Some(conn) = self.rest.as_mut().and_then(|from| from.conn.as_mut()) { conn.limit(); }
+    }
+
+    async fn splice(&mut self, stream: &Stream, pace: &mut Pace, passed: &mut usize) -> Result<(), Option<bool>> {
+        let (mut kept, mut patient): (Option<Lease>, bool) = (None, true);
+        let Some(from) = self.rest.as_ref() else { return Ok(()) };
+        let (Some(up), Some(client)) = (from.conn.as_ref().and_then(|c| c.stream.tcp()), stream.tcp()) else {
+            self.splices = false;
+            return Ok(())
+        };
+        self.buffers.lay_out();
+        let failed = loop {
+            let step = std::future::poll_fn(|cx| {
+                if kept.is_none() {
+                    if up.poll_read_ready(cx).is_pending() {
+                        self.waited = true;
+                        return Poll::Pending;
+                    }
+                    kept = Lease::take();
+                }
+                let Some(conduit) = kept.as_mut().and_then(Lease::conduit) else { return Poll::Ready(Halt::Impossible) };
+                let due = self.buffers.due() - conduit.held as u64;
+                let one = conduit.poll_pass(cx, up, client, due, |n| self.buffers.edge(n));
+                *self.read += one.read as usize;
+                *passed += one.written as usize;
+                pace.wrote(one.written as usize);
+                self.buffers.passed(one.written);
+                patient |= one.written > 0;
+                if matches!(one.stop, Halt::UpstreamWaits) && kept.as_mut().and_then(Lease::conduit).is_none_or(|c| c.held == 0) {
+                    (kept, self.waited) = (None, true);
+                    if one.read == 0 && one.written == 0 { return Poll::Pending }
+                }
+                Poll::Ready(one.stop)
+            });
+            let stop = unless_aborted(self.of.0, stream, within(from.wait, std::pin::pin!(step))).await.ok_or(None)?;
+            match stop.unwrap_or_else(|| Halt::UpstreamFailed(std::io::ErrorKind::TimedOut.into())) {
+                Halt::UpstreamWaits if kept.is_none() => {}
+                Halt::Turn => tokio::task::yield_now().await,
+                Halt::ClientWaits if patient => {
+                    patient = false;
+                    tokio::task::yield_now().await;
+                }
+                stop @ (Halt::ClientWaits | Halt::UpstreamWaits | Halt::PartHeld) => {
+                    if matches!(stop, Halt::ClientWaits) { self.stall(); }
+                    self.came = true;
+                    self.take_back(&mut kept)?;
+                    break None;
+                }
+                Halt::Done => break None,
+                Halt::UpstreamEnded => {
+                    self.ended = true;
+                    break None;
+                }
+                Halt::UpstreamFailed(e) => {
+                    self.ended = true;
+                    self.take_back(&mut kept)?;
+                    break Some(e);
+                }
+                Halt::ClientFailed(_) => return Err(Some(false)),
+                Halt::Impossible => {
+                    self.splices = false;
+                    return Ok(())
+                }
+            }
+        };
+        if let Some(e) = failed { (self.failed, self.why) = (true, read_failed(if self.unbuffered { "recv" } else { "readv" }, &e)); }
+        if self.ended { self.buffers.let_go(); }
+        if self.buffers.came() != Came::More { self.surplus(); }
+        Ok(())
+    }
+
+    fn take_back(&mut self, kept: &mut Option<Lease>) -> Result<(), Option<bool>> {
+        let Some(conduit) = kept.as_mut().and_then(Lease::conduit).filter(|c| c.held > 0) else { return Ok(()) };
+        let bytes = conduit.take_out().map_err(|_| Some(false))?;
+        self.hold(&bytes)
+    }
+
+    fn hold(&mut self, mut bytes: &[u8]) -> Result<(), Option<bool>> {
+        while !bytes.is_empty() {
+            let room = match self.buffers.room() {
+                0 if self.to_file()? => continue,
+                0 => bytes.len(),
+                room => room.min(bytes.len()),
+            };
+            self.buffers.take(&bytes[..room]);
+            bytes = &bytes[room..];
+        }
+        Ok(())
+    }
+
+    fn surplus(&mut self) {
+        let Some(up) = self.rest.as_ref().and_then(|from| from.conn.as_ref()).and_then(|c| c.stream.tcp()) else { return };
+        let mut more = [0; 4096];
+        if let Ok(n @ 1..) = up.try_read(&mut more) {
+            *self.read += n;
+            self.buffers.take(&more[..n]);
+        }
     }
 
     fn pause(&mut self) -> bool {
@@ -6195,7 +6342,18 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
     let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(kept_trailers(level));
     let whole_at = from.whole().filter(|_| from.slot.is_some());
-    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
+    let wide = from.sizes.is_err() && resp.proxied && from.slot.is_none() && !level.scgi && !level.uwsgi && through.is_none();
+    let looked_at = from.coder.is_some() || through.is_some() || from.store.is_some() || from.part.is_some();
+    let limits = |t: &Template| !t.0.is_empty() && t.fixed().is_none_or(|v| crate::conf::size(&v) != Ok(0));
+    let limited = of.1.shared.limit_rate.get().map_or_else(|| limits(&level.limit_rate), |rate| rate > 0);
+    let paced = from.rate > 0 || pace.rate != 0 || limited || limits(&level.proxy_limit_rate);
+    let long = !chunked && !from.chunked && from.framed().is_some_and(|n| n as u64 >= SPLICED);
+    let plain = resp.proxied && !resp.fastcgi && !level.scgi && !level.uwsgi && from.slot.is_none() && from.raw.is_none();
+    let splices = long && plain && !looked_at && !paced && over_ip(stream) && from.conn.as_ref().is_some_and(|c| over_ip(&c.stream));
+    let splices = splices && from.sizes.as_ref().map_or(true, |s| s.first.max(s.size) <= SPLICED_BUFFER);
+    #[cfg(test)]
+    let splices = splices && !crate::conduit::BARRED.get();
+    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, if wide { buffer() } else { body_buffer() });
     if let Some(((start, _), length)) = from.part.zip(from.length) { buffers.only(start, length); }
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
     let came = from.answer.len() > from.end;
@@ -6210,11 +6368,28 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
         _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
-    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, waited: !came, why: String::new(), late: Late(None) };
+    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, wide, splices, filling: false, waited: !came, why: String::new(), late: Late(None) };
     incoming.stand();
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
-        while incoming.buffers.came() == Came::More && !incoming.ended {
+        let mut handed = false;
+        if head.is_empty() && incoming.to_splice() {
+            handed = unbuffered && !incoming.buffers.data.is_empty();
+            incoming.filling = !unbuffered && !incoming.buffers.data.is_empty();
+            if incoming.filling {
+                incoming.came = false;
+            } else if handed {
+                incoming.buffers.hand_on();
+            } else {
+                if wide {
+                    recycle_body(std::mem::take(&mut lent));
+                    recycle_body(std::mem::take(&mut incoming.buffers.data));
+                }
+                if let Err(written) = Box::pin(incoming.splice(stream, pace, passed)).await { return written }
+            }
+        }
+        while !handed && incoming.buffers.came() == Came::More && !incoming.ended {
+            if incoming.filling && incoming.buffers.part_filled().is_none() { break }
             if incoming.buffers.room() == 0 || incoming.came && (unbuffered || incoming.intake.until.is_some() || whole_at.is_some_and(|n| *incoming.read >= n)) { break }
             if incoming.came {
                 if !incoming.next(false).await { break }
@@ -6233,8 +6408,14 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 if level.tcp_nodelay { set_nodelay(stream, of.1); }
                 head = &[];
             }
+            if wide {
+                recycle_body(std::mem::take(&mut lent));
+                if let Some(c) = &mut coder { c.let_go(); }
+                if incoming.buffers.data.is_empty() { recycle_body(std::mem::take(&mut incoming.buffers.data)); }
+            }
             unless_aborted(level, stream, std::pin::pin!(incoming.next(true))).await?;
         }
+        let filled = std::mem::take(&mut incoming.filling);
         if incoming.pause() { unless_aborted(level, stream, std::pin::pin!(incoming.finish())).await?; }
         if incoming.malformed {
             let headed = incoming.buffers.bad_trailer() && of.1.line.ends_with(" HTTP/2.0") && !head.is_empty();
@@ -6296,6 +6477,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                     let written = match sent {
                         Some(sent) => if sent { Ok(()) } else { Err(Some(false)) },
                         None => {
+                            incoming.stall();
                             let (mut done, mut first) = (pace.sent - before, [head, size.as_slice()]);
                             let part = if through.is_some() { given.as_deref().unwrap_or_default() } else if let Some(c) = &coder { c.ready() } else {
                                 if !owned {
@@ -6306,7 +6488,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                                         incoming.buffers.written(whole);
                                         (done, first) = (done - lead - whole, [&[][..]; 2]);
                                     }
-                                    if lent.capacity() == 0 { lent = body_buffer(); }
+                                    if lent.capacity() == 0 && !wide { lent = body_buffer(); }
                                     incoming.buffers.lend(length - whole, &mut lent);
                                     owned = true;
                                 }
@@ -6316,12 +6498,16 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                         }
                     };
                     *passed += (pace.sent - before).saturating_sub(lead).min(length);
-                    if let Err(written) = written { return written }
+                    if let Err(written) = written {
+                        if filled && written == Some(false) && !incoming.ended { incoming.next(false).await; }
+                        return written
+                    }
                     if level.tcp_nodelay && !head.is_empty() && !last { set_nodelay(stream, of.1); }
                     (head, begun) = (&[], true);
                 }
                 if given.is_none() { break }
             }
+            if through.as_ref().is_some_and(|t| t.failed()) && incoming.rest.as_ref().is_some_and(|rest| rest.store.is_none()) { return Some(true) }
             match &mut coder { Some(c) => c.written(), None if through.is_none() => release(&mut incoming.buffers, &mut lent, owned, end), None => {} }
         }
     }
@@ -7120,16 +7306,19 @@ fn charset_from(level: &Level, r: &Request, ctype: &str, to: &str) -> Option<Str
     crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(to))
 }
 
-fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
+fn set_charset<'a>(level: &'a Level, r: &Request, resp: &mut Response, to: String) -> Option<&'a [u8; 256]> {
     let ctype = resp.ctype.as_deref().unwrap_or_default();
     let from = charset_from(level, r, ctype, &to);
     let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
-    if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
+    if let Some(Err(from)) = table { error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")); return None }
     let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
-    if coded && table.is_some() { return }
+    if coded && table.is_some() { return None }
     let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
-    let Some(Ok(table)) = table else { return };
+    table.and_then(Result::ok)
+}
+
+fn recharset(resp: &mut Response, table: &[u8; 256]) {
     if resp.rest.is_some() || resp.file.is_some() || resp.slices.is_some() { return code_with(resp, Coder::recode(table)) }
     (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None);
 }
@@ -7813,13 +8002,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         (key, md5) = (name, looked.md5);
     }
     let keys = (key.into_owned(), main, md5);
-    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, scarce, far, no_cache))).await
+    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, refresh.flatten(), scarce, far, no_cache))).await
 }
 
 fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), headers: &crate::vars::Lines, (ignored, valid): (&[String], &[(Option<u16>, Duration)]), r: &Request) -> crate::cache::Found {
     *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
     let now = crate::clock::seconds();
-    let said = |headers: &crate::vars::Lines| crate::cache::said(headers, ignored, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
+    let said = |headers: &crate::vars::Lines| crate::cache::renews(headers, ignored, now);
     let told = said(headers).map(|(until, updating)| (until, updating, crate::cache::stale_if_error(headers, ignored)));
     let stored = || said(&e.upstream).or_else(|| crate::cache::validity(valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0)));
     let kept = || stored().map(|(until, updating)| (until, updating, crate::cache::stale_if_error_kept(headers, &e.upstream, ignored)));
@@ -7832,7 +8021,7 @@ fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), head
 
 type Unmasked = (Option<String>, Vec<Field>);
 
-async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, scarce, far, no_cache): (Option<Option<crate::cache::Held>>, bool, bool, bool)) -> Response {
+async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, refresh, scarce, far, no_cache): (Option<Option<crate::cache::Held>>, Option<crate::cache::Refresh<'_>>, bool, bool, bool)) -> Response {
     let (cache, masked) = cache.unzip();
     let cacheable = !matches!(locked, Some(None)) && !scarce && !far && !no_cache && !resp.unbuffered;
     let kept = cache.filter(|_| cacheable).and_then(|_| kept_for(&resp.upstream, (&level.proxy_ignore_headers, &level.proxy_cache_valid), resp.status));
@@ -7850,7 +8039,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
                 log_at(level, r, "crit", &msg, "");
                 return Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), logged: Some(resp.status), ..special(444) };
             }
-            Ok(store) => Store { raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, ..store },
+            Ok(store) => Store { raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, refreshed: refresh.map(crate::cache::Refresh::keep), ..store },
         };
         if !unsatisfiable { store_body(&mut resp, store); }
     } else if cache.is_none() {
@@ -8044,7 +8233,8 @@ impl<'a> From<&'a PlainPass> for Pass<'a> {
 
 pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
     let Some(url) = p.url else {
-        let rest = || escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
+        let as_sent = || !r.internal() && r.shared.unparsed.get().is_none() && !twinx_engine::script::has_escape(&r.target);
+        let rest = || { let rest = r.uri.get(prefix.len()..).unwrap_or_default(); if as_sent() { rest.to_string() } else { escape_uri(rest) } };
         return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{}{}", rest(), args(r))), p.ssl));
     };
     let url = url.render(r, &Sent::default());
@@ -8329,7 +8519,8 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         lend_timer(&mut conn.timer);
         time[1] = Some(crate::clock::since(start).as_millis());
         let version = &head[..head.bytes().position(|b| matches!(b, b'\r' | b'\n' | b' ')).unwrap_or(head.len())];
-        let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && code.is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
+        let line = if code.is_none() { crate::fastcgi::head(&answer[..end]).ok().flatten().and_then(|h| cgi_line(&h.0, status)) } else { Some(status_line(&answer)).filter(|l| !level.proxy_h2 && !usual(l, status)).map(|l| Box::new(l.into())) };
+        let mut resp = Response { status, proxied: true, status_line: line, ..Response::default() };
         const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
         resp.upstream = if let Some(given) = given { given.into() } else {
             let mut lines = crate::vars::Head::with_room(head.len());
@@ -9358,6 +9549,73 @@ pub(crate) mod tests {
             self.over.store(true, Ordering::SeqCst);
             let _ = TcpStream::connect(self.addr);
         }
+    }
+
+    #[test]
+    fn a_stream_begun_with_a_request_already_asked_goes_on_from_it() {
+        use tokio::io::AsyncReadExt;
+        let _alone = alone();
+        let log = std::env::temp_dir().join(format!("twinx-handed-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = backend.local_addr().unwrap();
+            let text = format!("events {{ }} http {{ log_format s '$status $request_time $server_protocol'; access_log {} s; error_log /dev/null; upstream b {{ server {up}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ proxy_pass http://b; }} }} }}", log.display());
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+            let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world";
+            let exchanged = async |fields: bool, ahead| {
+                let asked = if fields {
+                    let fields = [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")];
+                    crate::h2::request(fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), true, b"HTTP/2.0").unwrap().asked
+                } else { crate::h2::Asked::Text(b"GET / HTTP/2.0\r\nhost: a\r\n\r\n".to_vec()) };
+                let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead };
+                let (_taken, sent) = crate::h2::sending(1 << 20);
+                let got = RefCell::new((Vec::new(), None));
+                let shown: crate::h2::Encode = |status, _| status.to_string().into_bytes();
+                let tell = |part: crate::h2::Part| {
+                    let mut got = got.borrow_mut();
+                    got.0.extend(part.data);
+                    got.1 = part.head.map(|h| h.0).or(got.1.take());
+                };
+                crate::h2::exchange(config.clone(), (asked, shown), (None, || {}), (at, at, (at, 1), None), origin, tell, sent).await;
+                assert_eq!(got.into_inner(), (b"hello world".to_vec(), Some(b"200".to_vec())), "{fields}");
+            };
+            let (_, mut other) = tokio::join!(exchanged(true, None), async {
+                let mut other = backend.accept().await.unwrap().0;
+                other.read_buf(&mut Vec::new()).await.unwrap();
+                other.write_all(answer).await.unwrap();
+                other
+            });
+            for (fields, cut) in [(true, 30), (true, answer.len() - 3), (false, 30), (false, answer.len() - 3)] {
+                let counts = || [Stat::Requests, Stat::Writing].map(crate::shm::stat);
+                let ([requests, writing], started) = (counts(), crate::clock::Stamp::now());
+                let _client = tokio::net::TcpStream::connect(up).await.unwrap();
+                let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);
+                let (texts, peer) = (crate::vars::Texts::default(), (at, 1));
+                let begun = short_answer(&config, (&at, &at, &peer), 0, &mut stream, (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, Instant::now(), &started, &texts));
+                let (went, _) = tokio::join!(begun, async {
+                    let mut asked = Vec::new();
+                    while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
+                    assert_eq!(asked, b"GET / HTTP/1.1\r\nHost: b\r\n\r\n");
+                    other.write_all(&answer[..cut]).await.unwrap();
+                });
+                let (Some(ahead), _) = super::parted(went) else { panic!("{fields} {cut}") };
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::join!(exchanged(fields, Some((ahead, started))), async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    other.write_all(&answer[cut..]).await.unwrap();
+                });
+                assert_eq!(counts(), [requests + 1, writing], "{fields} {cut}");
+                assert!(other.try_read(&mut [0; 9]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "{fields} {cut}");
+                assert!(tokio::time::timeout(Duration::from_millis(10), backend.accept()).await.is_err(), "{fields} {cut}");
+                let logged = std::fs::read_to_string(&log).unwrap();
+                let words: Vec<_> = logged.lines().last().unwrap().split(' ').collect();
+                assert!(words[0] == "200" && words[1].parse::<f64>().unwrap() >= 0.08 && words[2] == "HTTP/2.0", "{logged}");
+            }
+            assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 5);
+        });
+        std::fs::remove_file(log).unwrap();
     }
 
     pub(crate) fn listening<T: Default + Send + 'static>(mut each: impl FnMut(usize, TcpStream, &Arc<Mutex<T>>) + Send + 'static) -> (SocketAddr, Told<T>) {
@@ -12012,6 +12270,7 @@ pub(crate) mod tests {
         assert!(on(two, ssl("a"), None, 1) && on(two, ssl("B."), None, 1));
         assert!(!on(two, ssl("a"), None, 0) && !on(two, ssl("c"), None, 1) && !on(two, ssl(""), None, 1) && !on(two, None, None, 1));
         assert!(!on(one, ssl("a"), None, 1));
+        assert!(!on(one, ssl("a"), Some("b"), 2) && !on(two, ssl("c"), Some("b"), 2));
         assert!(String::from_utf8(special(421).body).unwrap().contains("<title>421 Misdirected Request</title>"));
     }
 
@@ -12667,6 +12926,379 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn an_unbuffered_answer_that_is_there_goes_on_in_few_writes() {
+        let _busy = serving_on();
+        let data: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        let chunks = [data.chunks(50_000).flat_map(chunk).collect::<Vec<u8>>(), b"0\r\n\r\n".to_vec()].concat();
+        let length = LENGTH.replace("30000", &data.len().to_string());
+        for answer in [[length.as_bytes(), &data].concat(), [CHUNKED.as_bytes(), &chunks].concat()] {
+            block_on(async {
+                let (mut client, task, mut server) = asked_through(OFF, HTTP11).await;
+                let before = crate::stream::WRITES.get();
+                let sending = crate::clock::spawn_local(async move { server.write_all(&answer).await.unwrap(); server });
+                let mut got = Vec::new();
+                within(Some(Duration::from_secs(10)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                let writes = crate::stream::WRITES.get() - before;
+                let start = head_end(&got).unwrap();
+                let body = if answer_has_length(&got[..start]) { got[start..].to_vec() } else { dechunk(&got[start..], u64::MAX).unwrap().unwrap().0 };
+                assert!(body == data);
+                assert!(writes < 80, "{writes}");
+                drop(sending.await.unwrap());
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
+    }
+
+    fn numbered(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    fn spliced_of(answer: Vec<u8>, directives: &str, request: &str) -> (Vec<u8>, u64) {
+        block_on(async {
+            let (mut client, task, mut server) = asked_through(directives, request).await;
+            let before = crate::conduit::SPLICED.get();
+            let sending = crate::clock::spawn_local(async move { server.write_all(&answer).await.unwrap(); server.shutdown().await.unwrap(); server });
+            let mut got = Vec::new();
+            within(Some(Duration::from_secs(10)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+            drop(sending.await.unwrap());
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            (got, crate::conduit::SPLICED.get() - before)
+        })
+    }
+
+    #[test]
+    fn a_large_answer_with_a_length_is_spliced() {
+        let _busy = serving_on();
+        let data = numbered(1 << 20);
+        let length = LENGTH.replace("30000", &data.len().to_string());
+        for (directives, more) in [("", ""), (OFF, ""), ("", "beyond"), (OFF, "beyond")] {
+            let (access, errors) = (log_path("spliced"), log_path("spliced-errors"));
+            let logs = format!("{directives} access_log {} f; error_log {} info;", access.display(), errors.display());
+            let (got, spliced) = spliced_of([length.as_bytes(), &data, more.as_bytes()].concat(), &logs, HTTP11);
+            assert!(got[head_end(&got).unwrap()..] == data, "{directives} {more}");
+            assert!(spliced > 500_000, "{directives} {spliced}");
+            let (line, errors) = (logged(&access), logged(&errors));
+            assert!(line.starts_with(&format!("200 {} {} 200 {} ", data.len(), got.len(), data.len() + more.len())), "{line}");
+            assert_eq!(errors.contains(MORE), !more.is_empty(), "{errors}");
+        }
+    }
+
+    #[test]
+    fn other_answers_are_not_spliced() {
+        let _busy = serving_on();
+        let data = numbered(1 << 20);
+        let with_length = |n: usize| [LENGTH.replace("30000", &n.to_string()).as_bytes(), &data[..n]].concat();
+        let chunks = [CHUNKED.as_bytes(), &data.chunks(50_000).flat_map(chunk).collect::<Vec<u8>>(), b"0\r\n\r\n"].concat();
+        let gzip = HTTP11.replacen("\r\n\r\n", "\r\nAccept-Encoding: gzip\r\n\r\n", 1);
+        for off in ["", OFF] {
+            for (answer, directives, request) in [
+                (with_length(65536), "", HTTP11), (with_length(30000), "", HTTP11), (chunks.clone(), "", HTTP11),
+                (with_length(1 << 20), "gzip on;", &gzip), (with_length(1 << 20), "limit_rate 100m;", HTTP11), (with_length(1 << 20), "proxy_limit_rate 100m;", HTTP11),
+            ] {
+                let (got, spliced) = spliced_of(answer, &format!("{off} {directives}"), request);
+                assert!(got.starts_with(b"HTTP/1.1 200 OK"));
+                assert_eq!(spliced, 0, "{off} {directives}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_gets_all_of_a_spliced_answer() {
+        let _busy = serving_on();
+        let data = numbered(24 << 20);
+        let answer = [LENGTH.replace("30000", &data.len().to_string()).as_bytes(), &data].concat();
+        for directives in ["", OFF, "proxy_max_temp_file_size 0;"] {
+            block_on(async {
+                let (mut client, task, mut server) = asked_through(directives, HTTP11).await;
+                let (before, answer) = (crate::conduit::SPLICED.get(), answer.clone());
+                let sending = crate::clock::spawn_local(async move { server.write_all(&answer).await.unwrap(); server });
+                let mut got = vec![0; 1 << 20];
+                client.read_exact(&mut got).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let stopped = crate::conduit::SPLICED.get();
+                assert!(stopped > before, "{directives}");
+                within(Some(Duration::from_secs(20)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                assert!(got[head_end(&got).unwrap()..] == data, "{directives}");
+                drop(sending.await.unwrap());
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
+    }
+
+    async fn answers(server: &mut tokio::net::TcpStream, client: &mut tokio::net::TcpStream, body: &[u8], limits: bool) -> Vec<u8> {
+        let (before, mut got) = (crate::conduit::LIMITED.get().0, Vec::new());
+        let head = LENGTH.replace("30000", &body.len().to_string());
+        tokio::join!(async { server.write_all(head.as_bytes()).await.unwrap(); server.write_all(body).await.unwrap() }, async {
+            while limits && crate::conduit::LIMITED.get().0 == before { tokio::time::sleep(Duration::from_millis(5)).await; }
+            if limits { assert!(crate::conduit::locked(crate::conduit::LIMITED.get().1)); }
+            while head_end(&got).is_none_or(|end| got.len() < end + body.len()) { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+        });
+        assert!(got[head_end(&got).unwrap()..] == *body);
+        got
+    }
+
+    async fn asks_again(client: &mut tokio::net::TcpStream) {
+        client.write_all(b"GET /again HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+    }
+
+    fn more_than_a_client_holds() -> Vec<u8> {
+        let (block, size) = (numbered(1_000_003), held_by_sockets() + (1 << 20));
+        let mut data = block.repeat(size / block.len() + 1);
+        data.truncate(size);
+        data
+    }
+
+    #[test]
+    fn a_client_that_stalls_limits_its_upstream_for_that_answer_only() {
+        let _busy = serving_on();
+        let (data, next) = (&more_than_a_client_holds(), &numbered(1 << 20));
+        for off in ["proxy_buffering off;", "proxy_max_temp_file_size 0;"] {
+            let edge = same(edges(off, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n", |mut client, task, mut server| async move {
+                let (before, splices) = (crate::conduit::LIMITED.get().0, !crate::conduit::BARRED.get());
+                let mut all = within(Some(Duration::from_secs(60)), answers(&mut server, &mut client, data, splices)).await.unwrap();
+                assert_eq!(crate::conduit::LIMITED.get().0 - before, usize::from(splices));
+                asks_again(&mut client).await;
+                let mut asked = Vec::new();
+                while head_end(&asked).is_none() { assert!(within(Some(Duration::from_secs(5)), server.read_buf(&mut asked)).await.unwrap().unwrap() > 0); }
+                if splices { assert!(!crate::conduit::locked(crate::conduit::LIMITED.get().1)); }
+                all.extend(within(Some(Duration::from_secs(20)), answers(&mut server, &mut client, next, false)).await.unwrap());
+                drop(client);
+                within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                (all, String::new())
+            }), off);
+            assert_eq!(edge.line.lines().count(), 2, "{}", edge.line);
+        }
+    }
+
+    #[test]
+    fn an_upstream_that_stays_limited_is_not_kept() {
+        let _busy = serving_on();
+        let data = more_than_a_client_holds();
+        block_on(async {
+            let (mut client, _task, mut server) = asked_through(OFF, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n").await;
+            crate::conduit::STUCK.set(true);
+            within(Some(Duration::from_secs(60)), answers(&mut server, &mut client, &data, true)).await.unwrap();
+            let end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await;
+            crate::conduit::STUCK.set(false);
+            assert_eq!(end.unwrap().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn a_client_that_keeps_up_never_limits_its_upstream() {
+        let _busy = serving_on();
+        let data = numbered(400_000);
+        block_on(async {
+            let (mut client, _task, mut server) = asked_through(OFF, HTTP11).await;
+            let (limited, spliced) = (crate::conduit::LIMITED.get().0, crate::conduit::SPLICED.get());
+            server.write_all(LENGTH.replace("30000", &data.len().to_string()).as_bytes()).await.unwrap();
+            let (mut got, mut sent) = (Vec::new(), 0);
+            for piece in data.chunks(4096) {
+                server.write_all(piece).await.unwrap();
+                sent += piece.len();
+                while head_end(&got).is_none_or(|end| got.len() < end + sent) { assert!(within(Some(Duration::from_secs(5)), client.read_buf(&mut got)).await.unwrap().unwrap() > 0); }
+            }
+            assert!(got[head_end(&got).unwrap()..] == data);
+            assert!(crate::conduit::SPLICED.get() - spliced > 250_000);
+            assert_eq!(crate::conduit::LIMITED.get().0, limited);
+        });
+    }
+
+    #[test]
+    fn a_spliced_answer_cut_short_ends_as_one_that_is_not_spliced() {
+        let _busy = serving_on();
+        let data = numbered(500_000);
+        let answer = [LENGTH.replace("30000", "1000000").as_bytes(), &data].concat();
+        for off in ["", OFF] {
+            let [spliced, usual] = ["", "limit_rate 1000m;"].map(|more| {
+                let (access, errors) = (log_path("short"), log_path("short-errors"));
+                let (got, spliced) = spliced_of(answer.clone(), &format!("{off} {more} access_log {} f; error_log {} info;", access.display(), errors.display()), HTTP11);
+                assert_eq!(spliced > 0, more.is_empty());
+                let errors = logged(&errors);
+                let line = errors.lines().find(|l| l.contains(PREMATURE)).unwrap_or_else(|| panic!("{errors}"));
+                let told = line[line.find(PREMATURE).unwrap()..].split(", upstream: ").next().unwrap().to_string();
+                (got[head_end(&got).unwrap()..].to_vec(), logged(&access), told)
+            });
+            assert!(spliced.0 == data && spliced == usual, "{off} {} {} {:?} {:?}", spliced.0.len(), usual.0.len(), (&spliced.1, &spliced.2), (&usual.1, &usual.2));
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Edge { got: Vec<u8>, line: String, told: Vec<String>, up: String }
+
+    async fn until_quiet(client: &mut tokio::net::TcpStream, got: &mut Vec<u8>) {
+        while let Some(n) = within(Some(Duration::from_millis(300)), client.read_buf(got)).await { assert!(n.unwrap() > 0); }
+    }
+
+    fn without_dates(mut got: Vec<u8>) -> Vec<u8> {
+        while let Some(at) = got.windows(8).position(|w| w == b"\r\nDate: ") {
+            let end = at + 2 + got[at + 2..].windows(2).position(|w| w == b"\r\n").unwrap();
+            got.drain(at..end);
+        }
+        got
+    }
+
+    fn cuts_when_dropped(socket: &tokio::net::TcpStream) {
+        socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO)).unwrap();
+    }
+
+    fn told(errors: &std::path::Path) -> Vec<String> {
+        let port = |line: &str| match line.split_once("upstream: \"http://127.0.0.1:") {
+            Some((before, after)) => format!("{before}upstream: {}", after.trim_start_matches(|c: char| c.is_ascii_digit())),
+            None => line.to_string(),
+        };
+        logged(errors).lines().map(|l| port(l.split_once(" [").and_then(|(_, l)| l.split_once("#0: ")).map_or(l, |(_, l)| l))).collect()
+    }
+
+    fn edges<F: Future<Output = (Vec<u8>, String)>>(directives: &str, request: &str, run: impl Fn(tokio::net::TcpStream, JoinHandle<()>, tokio::net::TcpStream) -> F) -> [Edge; 2] {
+        [false, true].map(|barred| {
+            crate::conduit::BARRED.set(barred);
+            let (access, errors) = (log_path("edge"), log_path("edge-errors"));
+            let logs = format!("{directives} access_log {} f; error_log {} info;", access.display(), errors.display());
+            let before = crate::conduit::SPLICED.get();
+            let (got, up) = block_on(async {
+                let (client, task, server) = asked_through(&logs, request).await;
+                run(client, task, server).await
+            });
+            crate::conduit::BARRED.set(false);
+            let spliced = crate::conduit::SPLICED.get() - before;
+            assert!(if barred { spliced == 0 } else { spliced > 250_000 }, "{directives} {spliced}");
+            Edge { got: without_dates(got), line: logged(&access), told: told(&errors), up }
+        })
+    }
+
+    fn same([spliced, usual]: [Edge; 2], name: &str) -> Edge {
+        let brief = |e: &Edge| format!("{} bytes, {:?}, {:?}, {}", e.got.len(), e.line, e.told, e.up);
+        assert!(spliced == usual, "{name}\nspliced: {}\nusual:   {}", brief(&spliced), brief(&usual));
+        spliced
+    }
+
+    fn half_in_whole_buffers() -> Vec<u8> {
+        let mut answer = [LENGTH.replace("30000", "1000000").as_bytes(), &numbered(500_000)].concat();
+        answer.truncate(answer.len() / 4096 * 4096);
+        answer
+    }
+
+    const SIXTEEN: &str = "proxy_buffer_size 16k; proxy_buffers 4 16k;";
+
+    fn half_inside_a_buffer() -> Vec<u8> {
+        [LENGTH.replace("30000", "1000000").as_bytes(), &numbered(500_000)].concat()
+    }
+
+    fn a_stop_while_splicing(reset: bool, want: &str) {
+        let _busy = serving_on();
+        let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
+        for (answer, more, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
+            let directives = &format!("proxy_read_timeout 1s; {more}");
+            let edge = same(edges(directives, HTTP11, |mut client, task, mut server| async move {
+                let mut got = Vec::new();
+                tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                if reset {
+                    cuts_when_dropped(&server);
+                    drop(server);
+                    within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                } else {
+                    within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                    assert_eq!(within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
+                }
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+                (got, String::new())
+            }), directives);
+            assert!(edge.told.iter().any(|l| l.contains(want)), "{:?}", edge.told);
+            let body = edge.got.len() - head_end(&edge.got).unwrap();
+            assert_eq!(body, answer.len() / size * size - head_end(answer).unwrap(), "{directives}");
+        }
+    }
+
+    #[test]
+    fn an_upstream_that_stops_while_splicing_times_out_as_on_the_usual_path() {
+        a_stop_while_splicing(false, "timed out");
+    }
+
+    #[test]
+    fn an_upstream_that_resets_while_splicing_ends_as_on_the_usual_path() {
+        a_stop_while_splicing(true, "reset by peer");
+    }
+
+    #[test]
+    fn a_client_that_goes_while_splicing_is_noticed_as_on_the_usual_path() {
+        let _busy = serving_on();
+        let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
+        for ignores in ["", "proxy_ignore_client_abort on;"] {
+            for (answer, off) in [(whole, ""), (whole, OFF), (inside, ""), (inside, SIXTEEN), (inside, OFF)] {
+                for reset in [false, true] {
+                    let directives = format!("{ignores} {off}");
+                    let edge = same(edges(&directives, HTTP11, |mut client, task, mut server| async move {
+                        let mut got = Vec::new();
+                        tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                        if reset { cuts_when_dropped(&client); }
+                        drop(client);
+                        let (mut pieces, mut end) = (0, None);
+                        while end.is_none() && pieces < 10 {
+                            end = within(Some(Duration::from_millis(50)), server.read(&mut [0; 1])).await;
+                            if end.is_none() && server.write_all(&[b'x'; 4096]).await.is_ok() { pieces += 1; }
+                        }
+                        if end.is_none() { end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await; }
+                        drop(server);
+                        within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                        (got, format!("{pieces} pieces, {:?}", end.map(|e| e.map_err(|e| e.kind()))))
+                    }), &format!("{directives} {reset}"));
+                    assert_eq!(edge.told.iter().any(|l| l.contains("client prematurely closed connection")), ignores.is_empty(), "{:?}", edge.told);
+                    assert!(edge.up.ends_with("Some(Ok(0))"), "{}", edge.up);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_connections_are_used_again_after_a_spliced_answer() {
+        let _busy = serving_on();
+        let data = &numbered(1 << 20);
+        for directives in ["", OFF] {
+            let edge = same(edges(directives, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n", |mut client, task, mut server| async move {
+                let mut all = Vec::new();
+                for (i, length) in [data.len(), 11, data.len() - 1].into_iter().enumerate() {
+                    if i > 0 {
+                        client.write_all(format!("GET /{i} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes()).await.unwrap();
+                        let mut asked = Vec::new();
+                        while head_end(&asked).is_none() { assert!(within(Some(Duration::from_secs(5)), server.read_buf(&mut asked)).await.unwrap().unwrap() > 0); }
+                        assert!(asked.starts_with(format!("GET /{i} ").as_bytes()));
+                    }
+                    let (body, mut got) = (&data[data.len() - length..], Vec::new());
+                    let answer = [LENGTH.replace("30000", &length.to_string()).as_bytes(), body].concat();
+                    tokio::join!(async { server.write_all(&answer).await.unwrap() }, async {
+                        while head_end(&got).is_none_or(|end| got.len() < end + length) { assert!(within(Some(Duration::from_secs(5)), client.read_buf(&mut got)).await.unwrap().unwrap() > 0); }
+                    });
+                    assert!(&got[head_end(&got).unwrap()..] == body, "{directives} {i}");
+                    all.extend(got);
+                }
+                drop(client);
+                within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                (all, String::new())
+            }), directives);
+            assert_eq!(edge.line.lines().count(), 3, "{}", edge.line);
+        }
+    }
+
+    #[test]
+    fn unbuffered_pieces_with_a_pause_between_them_come_one_at_a_time() {
+        let _busy = serving_on();
+        let (one, two) = ("a".repeat(10000), "b".repeat(9000));
+        let length = LENGTH.replace("30000", "19000");
+        for (head, pieces) in [(length.as_str(), [one.clone(), two.clone()]), (CHUNKED, [chunk_of(&one), chunk_of(&two) + "0\r\n\r\n"])] {
+            let (addr, _count) = plays(&after_head(head, &pieces.each_ref().map(String::as_str), 300), false);
+            let got = block_on(arrivals(&passing(addr, OFF), HTTP11));
+            for (late, want) in [false, true].into_iter().zip([&one, &two]) {
+                let text: String = got.iter().filter(|g| (g.0 >= 250) == late).map(|g| g.1.as_str()).collect();
+                let letter = &want[..1];
+                let long = text.split(|c: char| !letter.contains(c)).map(str::len).filter(|n| *n > 1000).sum::<usize>();
+                assert_eq!(long, want.len(), "{head} {late}");
+            }
+        }
+    }
+
     fn answer_has_length(head: &[u8]) -> bool {
         head.windows(16).any(|w| w == b"Content-Length: ")
     }
@@ -12897,6 +13529,37 @@ pub(crate) mod tests {
         (0..1_500_000).flat_map(|i| format!("{i:010}\n").into_bytes()).collect()
     }
 
+    fn held_by_sockets() -> usize {
+        ["tcp_rmem", "tcp_wmem"].map(|name| {
+            let sizes = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).unwrap();
+            2 * sizes.split_whitespace().last().unwrap().parse::<usize>().unwrap()
+        }).iter().sum()
+    }
+
+    fn sends_on(most: usize) -> (SocketAddr, Told<[usize; 3]>) {
+        listening(move |_, mut s, counts: &Arc<Mutex<[usize; 3]>>| {
+            counts.lock().unwrap()[0] += 1;
+            let counts = counts.clone();
+            thread::spawn(move || {
+                let (mut got, mut part) = (Vec::new(), [0; 1024]);
+                while head_end(&got).is_none() {
+                    match s.read(&mut part) {
+                        Ok(n @ 1..) => got.extend_from_slice(&part[..n]),
+                        _ => { counts.lock().unwrap()[1] += 1; return }
+                    }
+                }
+                s.write_all(LENGTH.replace("30000", &most.to_string()).as_bytes()).unwrap();
+                let (piece, mut left) = (vec![b'x'; 65536], most);
+                while left > 0 {
+                    match s.write(&piece[..left.min(piece.len())]) {
+                        Ok(n @ 1..) => { left -= n; counts.lock().unwrap()[2] += n; }
+                        _ => { counts.lock().unwrap()[1] += 1; return }
+                    }
+                }
+            });
+        })
+    }
+
     #[test]
     fn slow_clients_do_not_hold_servers_back() {
         let _busy = serving_on();
@@ -12950,12 +13613,22 @@ pub(crate) mod tests {
             let started = Instant::now();
             let got = block_on(got_late(&http, HTTP11, || started.elapsed() > Duration::from_millis(400) && count.lock().unwrap()[0] == 1));
             assert!(data_of(&got) == (data.clone(), true) && count.lock().unwrap()[2] == 1);
-            let (addr, count) = plays(&vec![(0, with_length.clone())], false);
+            let most = 2 * held_by_sockets();
+            let (addr, count) = sends_on(most);
             block_on(async {
                 let (mut client, _task) = served_by(&passing(addr, directives)).await;
                 client.write_all(HTTP11.as_bytes()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                assert_eq!(*count.lock().unwrap(), [1, 0, 0], "{directives}");
+                let stalled = async {
+                    let (mut last, mut since) = (0, Instant::now());
+                    while last == 0 || since.elapsed() < Duration::from_millis(300) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let sent = count.lock().unwrap()[2];
+                        if sent != last { (last, since) = (sent, Instant::now()); }
+                    }
+                };
+                assert!(within(Some(Duration::from_secs(20)), stalled).await.is_some(), "{directives} {:?}", count.lock().unwrap());
+                let [connections, failed, sent] = *count.lock().unwrap();
+                assert!((connections, failed) == (1, 0) && sent < most, "{directives} {connections} {failed} {sent} {most}");
             });
         });
         assert!(dir.exists());
@@ -16453,7 +17126,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let level = location(s, &r.uri).1;
             let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
-            if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
+            if let Some(table) = destination(level, &r, ctype).and_then(|to| set_charset(level, &r, &mut resp, to)) { recharset(&mut resp, table); }
             (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
         };
         assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));
@@ -16971,6 +17644,30 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(parted(&got("GET /f HTTP/1.1", "Range: bytes=1-2\r\n")).0.starts_with("HTTP/1.1 200 "));
         let heads = ["GET", "HEAD"].map(|m| { let answer = got(&format!("{m} /f HTTP/1.1"), ""); undated(&answer[..head_end(&answer).unwrap()]) });
         assert_eq!(heads[1], heads[0].replace("Transfer-Encoding: chunked\r\n", ""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_file_is_kept_and_used_for_the_same_settings() {
+        let _busy = serving_on();
+        let dir = files("kept-gzip");
+        let locations: String = [("postpone", "postpone_gzipping 100"), ("direct", "gzip_no_buffer on"), ("buffers", "gzip_buffers 4 8k"), ("level", "gzip_comp_level 5")]
+            .map(|(path, line)| format!("location /{path} {{ alias {}/f; {line}; }}", dir.display())).concat();
+        let http = serves_files(&dir, &format!("gzip on; gzip_types *; {locations}"));
+        for data in [letters(20_000), letters(30_000)] {
+            std::fs::write(dir.join("f"), &data).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            for path in ["/f", "/postpone", "/buffers", "/direct", "/level"] {
+                for used in [0, 1, 1] {
+                    crate::kept::USED.set(0);
+                    let (head, body, _) = parted(&block_on(received(&http, &format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n"))));
+                    let mut plain = Vec::new();
+                    flate2::read::GzDecoder::new(body.as_slice()).read_to_end(&mut plain).unwrap();
+                    assert!(head.contains("\r\nContent-Encoding: gzip\r\n") && plain == data, "{path} {head}");
+                    assert_eq!(crate::kept::USED.get(), used, "{path} {}", data.len());
+                }
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

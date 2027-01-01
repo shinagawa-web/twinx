@@ -88,20 +88,34 @@ for line in sys.stdin:
 }
 
 start_tests() {
-  local name=$1 dir=$2
-  shift 2
-  timed "$name" rust_in "$tree" none "$dir" "$@" > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
+  local name=$1
+  shift
+  timed "$name" "$@" > "$CI_DIR/unit-$name.log" 2>&1 < /dev/null &
   pids+=($!) names+=("$name")
+}
+
+part_of_tests() {
+  local tree=$1 dir=$2 binary=$3 listed names
+  listed=$(rust_in "$tree" none "$dir" "$binary" --list --format terse --skip "$OWN_PROCESS") || return 1
+  mapfile -t names < <(sed -n 's/: test$//p' <<< "$listed" | awk -v part="${UNIT_PART%/*}" -v of="${UNIT_PART#*/}" 'NR % of == part - 1')
+  if [ "${#names[@]}" -eq 0 ]; then
+    echo "ci: no test in part $UNIT_PART" >&2
+    return 1
+  fi
+  rust_in "$tree" none "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --exact "${names[@]}"
 }
 
 run_test_binaries() {
   local tree=$1 name dir binary status=0 names=() pids=() i
   while IFS=$'\t' read -r name dir binary; do
-    if [ "$name" = twinx ]; then
-      start_tests twinx-own-process "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
-      start_tests twinx "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --skip "$OWN_PROCESS"
-    else
-      start_tests "$name" "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS"
+    if [ "$name" = twinx ] && [ -n "${UNIT_PART:-}" ]; then
+      [ "$UNIT_PART" = 1/2 ] || start_tests twinx-own-process rust_in "$tree" none "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
+      start_tests twinx part_of_tests "$tree" "$dir" "$binary"
+    elif [ "$name" = twinx ]; then
+      start_tests twinx-own-process rust_in "$tree" none "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
+      start_tests twinx rust_in "$tree" none "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --skip "$OWN_PROCESS"
+    elif [ "${UNIT_PART:-2/2}" = 2/2 ]; then
+      start_tests "$name" rust_in "$tree" none "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS"
     fi
   done
   echo "ci: the compiler ended at ${SECONDS} s"
@@ -109,9 +123,8 @@ run_test_binaries() {
     echo "ci: cargo built no test binary" >&2
     return 1
   fi
-  timed doc-tests cargo_in "$tree" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --doc \
-    > "$CI_DIR/unit-doc-tests.log" 2>&1 < /dev/null &
-  pids+=($!) names+=(doc-tests)
+  [ "${UNIT_PART:-1/2}" != 1/2 ] ||
+    start_tests doc-tests cargo_in "$tree" none test --workspace --profile "$TWINX_UNIT_PROFILE" --offline --doc
   for i in "${!pids[@]}"; do
     wait "${pids[$i]}" || { status=1; echo "ci: the tests of ${names[$i]} failed" >&2; }
     cat "$CI_DIR/unit-${names[$i]}.log"
@@ -305,16 +318,20 @@ unit() {
     printf 'test=skipped\nci_tests=skipped\n' > "$OUT/unit-status"
     return
   fi
-  local tree="$CI_DIR/pr" test=skipped ci_tests=failure
+  local tree="$CI_DIR/pr" test=skipped ci_tests=skipped ci_tests_pid=
   copy_tree "$tree"
-  timed test_ci.py ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
-  local ci_tests_pid=$!
+  if [ "${UNIT_PART:-1/2}" = 1/2 ]; then
+    timed test_ci.py ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
+    ci_tests_pid=$!
+  fi
   timed rust-image docker pull -q "$IMAGE"
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && unit_tests "$tree" && test=success || test=failure
   fi
-  wait "$ci_tests_pid" && ci_tests=success || ci_tests=failure
-  cat "$CI_DIR/ci-tests.log"
+  if [ -n "$ci_tests_pid" ]; then
+    wait "$ci_tests_pid" && ci_tests=success || ci_tests=failure
+    cat "$CI_DIR/ci-tests.log"
+  fi
   printf 'test=%s\nci_tests=%s\n' "$test" "$ci_tests" > "$OUT/unit-status"
 }
 
@@ -350,9 +367,10 @@ aggregate_parts() {
   else
     build=$(cat "$PARTS"/shard-*/pr-status | sed -n 's/^build=//p' | sort -u)
     case "$build" in success|skipped) ;; *) build=failure ;; esac
-    test=$(sed -n 's/^test=//p' "$PARTS/unit/unit-status")
+    test=$(sed -n 's/^test=//p' "$PARTS/unit-1/unit-status")
+    [ "$test" = "$(sed -n 's/^test=//p' "$PARTS/unit-2/unit-status")" ] || test=failure
     [ -n "$test" ] || test=failure
-    ci_tests=$(sed -n 's/^ci_tests=//p' "$PARTS/unit/unit-status")
+    ci_tests=$(sed -n 's/^ci_tests=//p' "$PARTS/unit-1/unit-status")
     [ -n "$ci_tests" ] || ci_tests=failure
     printf 'build=%s\ntest=%s\nci_tests=%s\n' "$build" "$test" "$ci_tests" > "$OUT/pr-status"
     python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import run_tests

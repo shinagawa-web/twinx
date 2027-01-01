@@ -121,7 +121,7 @@ enum Node {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Flags { caseless: bool, lines: bool, dotall: bool, spaced: bool }
+struct Flags { caseless: bool, lines: bool, dotall: bool, spaced: bool, class_spaced: bool }
 
 struct Parser<'a> {
     p: &'a [u8],
@@ -138,6 +138,7 @@ struct Parser<'a> {
     keeps: usize,
     references: Vec<Reference>,
     unsupported: Option<Invalid>,
+    ungreedy: bool,
 }
 
 type Reference = (Option<usize>, Option<String>, usize);
@@ -255,7 +256,7 @@ impl Parser<'_> {
         if let Some((min, max)) = self.counts()? {
             if matches!(item, Node::Assert(_) | Node::Keep) { self.at -= 1; return self.err("quantifier does not follow a repeatable item") }
             self.skip()?;
-            let greed = if self.eat("?") { Greed::Lazy } else if self.eat("+") { Greed::Possessive } else { Greed::Greedy };
+            let greed = if self.eat("+") { Greed::Possessive } else if self.eat("?") != self.ungreedy { Greed::Lazy } else { Greed::Greedy };
             self.possessive |= greed == Greed::Possessive;
             let empty = first(&item).1;
             item = Node::Repeat { body: Box::new(item), min, max, greed, empty, plain: before == (self.groups, self.keeps) };
@@ -300,7 +301,7 @@ impl Parser<'_> {
 
     fn group(&mut self) -> Parsed<Option<Node>> {
         if self.peek() == Some(b'*') && self.p.get(self.at + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b':') { return self.err("(*VERB) is not supported by twinx") }
-        let outer = self.flags;
+        let outer = (self.flags, self.ungreedy);
         let node = if !self.eat("?") { self.capture(None)? }
             else if self.eat(":") { self.alternatives(false)? }
             else if self.eat("|") { self.alternatives(true)? }
@@ -321,7 +322,7 @@ impl Parser<'_> {
             else if self.set_flags()? { return Ok(None) }
             else { self.alternatives(false)? };
         if !self.eat(")") { return self.err("missing closing parenthesis") }
-        self.flags = outer;
+        (self.flags, self.ungreedy) = outer;
         Ok(Some(if matches!(node, Node::Assert(_) | Node::Keep) { Node::Concat(vec![node]) } else { node }))
     }
 
@@ -335,11 +336,11 @@ impl Parser<'_> {
                 b'i' => self.flags.caseless = on,
                 b'm' => self.flags.lines = on,
                 b's' => self.flags.dotall = on,
-                b'x' => self.flags.spaced = on,
+                b'x' => (self.flags.spaced, self.flags.class_spaced) = (on, self.eat("x") && on && crate::nginx_version::since("1.21")),
                 b'-' if on && !reset => on = false,
                 b')' => return Ok(true),
                 b':' => return Ok(false),
-                b'U' => { self.unsupported.get_or_insert(Invalid { reason: "(?U is not supported by twinx".into(), at: self.at - 1 }); }
+                b'U' => { self.ungreedy = on; self.unsupported.get_or_insert(Invalid { reason: "(?U is not supported by twinx".into(), at: self.at - 1 }); }
                 b'J' | b'n' | b'C' => { self.at -= 1; return self.err(format!("(?{} is not supported by twinx", c as char)) }
                 b'-' => { self.at -= 1; return self.err("invalid hyphen in option setting") }
                 _ => { self.at -= 1; return self.err("unrecognized character after (? or (?-") }
@@ -514,8 +515,10 @@ impl Parser<'_> {
             }
             b'p' | b'P' if let Some(len) = property(&self.p[self.at..]) => {
                 self.unsupported.get_or_insert(Invalid { reason: format!("\\{} is not supported by twinx", c as char), at: self.at - 1 });
+                let token = String::from_utf8_lossy(&self.p[self.at - 2..self.at + len]).into_owned();
+                let Some(set) = crate::pattern::property_bytes(&token, self.flags.caseless) else { self.at -= 1; return self.err(format!("\\{} is not supported by twinx", c as char)) };
                 self.at += len;
-                Ok(ANY)
+                Ok(set_of(|c| set.contains(&c)))
             }
             b'p' | b'P' | b'X' | b'C' => { self.at -= 1; return self.err(format!("\\{} is not supported by twinx", c as char)) }
             c if c.is_ascii_alphabetic() && !crate::nginx_version::since("1.21") && !b"LlUu".contains(&c) => Err(c),
@@ -571,10 +574,17 @@ impl Parser<'_> {
         }
     }
 
+    fn class_blanks(&self, from: usize) -> usize {
+        if self.quoted || !self.flags.class_spaced { return from }
+        from + self.p[from..].iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+    }
+
     fn class(&mut self) -> Parsed<Node> {
+        self.at = self.class_blanks(self.at);
         let negative = self.eat("^");
         let (mut singles, mut sets, mut first) = ([0; 4], [0u64; 4], true);
         loop {
+            self.at = self.class_blanks(self.at);
             if !self.quoted && self.peek() == Some(b']') && !first { self.at += 1; break }
             let Some(item) = self.class_item()? else { continue };
             first = false;
@@ -586,9 +596,10 @@ impl Parser<'_> {
                 }
                 Err(c) => c,
             };
-            if self.quoted || self.peek() != Some(b'-') || matches!(self.p.get(self.at + 1), None | Some(b']')) { add(&mut singles, low); continue }
+            self.at = self.class_blanks(self.at);
+            if self.quoted || self.peek() != Some(b'-') || matches!(self.p.get(self.class_blanks(self.at + 1)), None | Some(b']')) { add(&mut singles, low); continue }
             self.at += 1;
-            let high = loop { if let Some(item) = self.class_item()? { break item } };
+            let high = loop { self.at = self.class_blanks(self.at); if let Some(item) = self.class_item()? { break item } };
             match high {
                 Ok(_) => return self.err("invalid range in character class"),
                 Err(high) if high < low => return self.err("range out of order in character class"),
@@ -882,14 +893,14 @@ pub type Spans = Vec<Option<std::ops::Range<usize>>>;
 impl Backtrack {
     pub fn new(pattern: &str, caseless: bool) -> Result<Backtrack, Invalid> {
         let bytes = crate::vars::bytes(pattern);
-        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, line_starts: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new(), unsupported: None };
+        let mut parser = Parser { p: &bytes, at: 0, flags: Flags { caseless, ..Flags::default() }, groups: 0, names: Vec::new(), depth: 0, possessive: false, line_starts: false, same: false, quoted: false, looks: 0, keeps: 0, references: Vec::new(), unsupported: None, ungreedy: false };
         let node = parser.alternatives(false)?;
         if parser.at < bytes.len() { return parser.err("unmatched closing parenthesis") }
         let Parser { groups, names: named, possessive, line_starts, same, references, unsupported, .. } = parser;
         if let Some((_, _, at)) = references.into_iter().find(|(n, name, _)| n.is_some_and(|n| n > groups) || name.as_ref().is_some_and(|name| !named.iter().any(|n| n.0 == *name))) {
             return Err(Invalid { reason: "reference to non-existent subpattern".into(), at });
         }
-        if let Some(unsupported) = unsupported { return Err(unsupported) }
+        if let Some(unsupported) = unsupported.filter(|_| !possessive) { return Err(unsupported) }
         let mut c = Compiler { ops: Vec::new(), groups, slots: (groups + 1) * 3, names: &named, work: 0, rounds: Vec::new(), marks: Vec::new(), inside: 0, words: 0 };
         c.emit(&node)?;
         c.push(Op::Done)?;

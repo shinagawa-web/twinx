@@ -88,19 +88,29 @@ impl Entry {
 }
 
 pub fn said(headers: &Lines, ignored: &[String], now: i64) -> Option<(Option<i64>, i64)> {
-    let (mut valid, mut updating, mut accel, mut no_cache, mut expired) = (None, 0, false, false, false);
+    let (cacheable, valid, updating) = times(headers, ignored, now);
+    cacheable.then_some((valid, updating))
+}
+
+pub fn renews(headers: &Lines, ignored: &[String], now: i64) -> Option<(i64, i64)> {
+    let (_, valid, updating) = times(headers, ignored, now);
+    valid.map(|v| (v, updating))
+}
+
+fn times(headers: &Lines, ignored: &[String], now: i64) -> (bool, Option<i64>, i64) {
+    let (mut cacheable, mut valid, mut updating, mut accel, mut no_cache, mut expired) = (true, None, 0, false, false, false);
     for (name, value) in headers.iter() {
         let name = name.to_ascii_lowercase();
         if ignored.contains(&name) { continue; }
         let lower = value.to_ascii_lowercase();
         match name.as_str() {
-            "set-cookie" => return None,
+            "set-cookie" => cacheable = false,
             "x-accel-expires" if !accel => {
                 accel = true;
                 let number = |v: &str| v.bytes().all(|c| c.is_ascii_digit()).then(|| v.parse::<i64>().ok()).flatten();
                 let n = match value.strip_prefix('@') {
                     Some(at) => number(at),
-                    None => match number(value) { Some(0) => return None, n => n.map(|n| now.saturating_add(n)) },
+                    None => match number(value) { Some(0) => { cacheable = false; continue } n => n.map(|n| now.saturating_add(n)) },
                 };
                 if let Some(n) = n { (valid, no_cache, expired) = (Some(n), false, false); }
             }
@@ -108,10 +118,10 @@ pub fn said(headers: &Lines, ignored: &[String], now: i64) -> Option<(Option<i64
                 if !(valid.is_some_and(|v| v != 0) && accel) {
                     if ["no-cache", "no-store", "private"].iter().any(|d| lower.contains(d)) { no_cache = true; continue; }
                     let age = lower.find("s-maxage=").map(|i| i + 9).or_else(|| lower.find("max-age=").map(|i| i + 8));
-                    match age.map(|age| seconds(&lower[age..])) { Some(None) => return None, Some(Some(0)) => { no_cache = true; continue } Some(Some(n)) => (valid, expired) = (Some(now.saturating_add(n)), false), None => {} }
+                    match age.map(|age| seconds(&lower[age..])) { Some(None) => { cacheable = false; continue } Some(Some(0)) => { no_cache = true; continue } Some(Some(n)) => (valid, expired) = (Some(now.saturating_add(n)), false), None => {} }
                 }
-                match lower.find("stale-while-revalidate=").map(|i| seconds(&lower[i + 23..])) { Some(None) => return None, Some(Some(n)) => updating = n, None => {} }
-                if let Some(None) = lower.find("stale-if-error=").map(|i| seconds(&lower[i + 15..])) { return None; }
+                match lower.find("stale-while-revalidate=").map(|i| seconds(&lower[i + 23..])) { Some(None) => { cacheable = false; continue } Some(Some(n)) => updating = n, None => {} }
+                if let Some(None) = lower.find("stale-if-error=").map(|i| seconds(&lower[i + 15..])) { cacheable = false; }
             }
             "expires" if valid.is_none() => match crate::expires::http_time(value).filter(|t| *t >= now) {
                 Some(t) => valid = Some(t),
@@ -120,7 +130,7 @@ pub fn said(headers: &Lines, ignored: &[String], now: i64) -> Option<(Option<i64
             _ => {}
         }
     }
-    (!no_cache && !expired).then_some((valid.filter(|&v| v != 0), updating))
+    (cacheable && !no_cache && !expired, valid.filter(|&v| v != 0), updating)
 }
 
 pub fn stale_if_error(headers: &Lines, ignored: &[String]) -> i64 {
@@ -133,7 +143,10 @@ pub fn stale_if_error_kept(renewal: &Lines, stored: &Lines, ignored: &[String]) 
 
 fn if_error(headers: &Lines, ignored: &[String], ending: &[&str]) -> Option<i64> {
     let controls = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control") && !ignored.iter().any(|i| i == "cache-control"));
-    controls.map(|h| h.1.to_ascii_lowercase()).filter(|lower| !ending.iter().any(|d| lower.contains(d))).filter_map(|lower| lower.find("stale-if-error=").and_then(|i| seconds(&lower[i + 15..]))).last()
+    controls.map(|h| h.1.to_ascii_lowercase()).filter(|lower| !ending.iter().any(|d| lower.contains(d))).filter_map(|lower| {
+        let value = |name: &str| lower.find(name).map(|i| seconds(&lower[i + name.len()..]));
+        match value("stale-while-revalidate=") { Some(None) => None, updating => value("stale-if-error=").flatten().or(updating.flatten()) }
+    }).last()
 }
 
 fn seconds(s: &str) -> Option<i64> {
@@ -1149,11 +1162,22 @@ mod tests {
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "max-age=1, stale-if-error=60")]).into(), none), 60);
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "stale-if-error=60")]).into(), &["cache-control".to_string()]), 0);
         assert_eq!(stale_if_error(&h(&[("Expires", "0")]).into(), none), 0);
+        let error = |value: &str| stale_if_error(&h(&[("Cache-Control", value)]).into(), none);
+        assert_eq!(error("max-age=1, stale-while-revalidate=60"), 60);
+        assert_eq!(error("stale-if-error=5, stale-while-revalidate=60"), 5);
+        assert_eq!(error("stale-while-revalidate=60, stale-if-error=0"), 0);
+        assert_eq!(error("stale-while-revalidate=x, stale-if-error=5"), 0);
         let kept = |renewal: &str, stored: &str| stale_if_error_kept(&h(&[("Cache-Control", renewal)]).into(), &h(&[("Cache-Control", stored)]).into(), none);
         assert_eq!(kept("public", "stale-if-error=60"), 60);
         assert_eq!(kept("stale-if-error=5", "stale-if-error=0"), 0);
         assert_eq!(kept("stale-if-error=5", "max-age=1"), 5);
         assert_eq!(kept("max-age=0, stale-if-error=5", "max-age=1"), 0);
+        let renews = |list: &[(&str, &str)]| renews(&h(list).into(), none, 1000);
+        assert_eq!(renews(&[("Set-Cookie", "a"), ("Cache-Control", "max-age=60, stale-while-revalidate=5")]), Some((1060, 5)));
+        assert_eq!(renews(&[("Cache-Control", "max-age=60"), ("X-Accel-Expires", "0")]), Some((1060, 0)));
+        assert_eq!(renews(&[("Cache-Control", "max-age=60"), ("Cache-Control", "no-cache")]), Some((1060, 0)));
+        assert_eq!(renews(&[("Cache-Control", "max-age=60, stale-while-revalidate=x")]), Some((1060, 0)));
+        assert_eq!(renews(&[("Set-Cookie", "a"), ("Cache-Control", "no-cache")]), None);
         let ignored = ["set-cookie".to_string(), "cache-control".to_string()];
         assert_eq!(super::said(&h(&[("Set-Cookie", "a"), ("Cache-Control", "no-cache")]).into(), &ignored, 1000), Some((None, 0)));
     }

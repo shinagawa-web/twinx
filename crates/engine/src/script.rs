@@ -303,6 +303,8 @@ fn plain_in_uri(c: u8) -> bool { c > 0x20 && c < 0x7f && !b"\"#%<>?\\^`{|}".cont
 
 pub fn escape_args(s: &str) -> String { escaped(s, plain_in_args) }
 
+pub fn has_escape(target: &str) -> bool { target[..target.find(['?', '#']).unwrap_or(target.len())].contains('%') }
+
 pub fn escape_uri(s: &str) -> String { escaped(s, plain_in_uri) }
 
 fn escaped(s: &str, plain: fn(u8) -> bool) -> String {
@@ -565,6 +567,11 @@ impl Env for Asked {
     fn redirect(&mut self, uri: String, target: String) {
         let old = std::mem::replace(&mut self.target, target);
         self.unparsed.get_or_insert(old);
+        self.uri = uri;
+    }
+
+    fn picked(&mut self, uri: String, target: String) {
+        if self.rewritten() { self.target = target }
         self.uri = uri;
     }
 

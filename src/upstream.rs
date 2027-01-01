@@ -93,6 +93,7 @@ pub struct Conn {
     pub seat: Option<crate::http::Seat>,
     pub timer: crate::stream::Timer,
     pub nodelay: bool,
+    limited: bool,
     pub ahead: Option<Box<Sent>>,
 }
 
@@ -101,7 +102,7 @@ pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub start: Instant, pub 
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
-        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false, ahead: None }
+        Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None, timer: Default::default(), nodelay: false, limited: false, ahead: None }
     }
 
     pub fn set_nodelay(&mut self) {
@@ -110,6 +111,18 @@ impl Conn {
         self.nodelay = tcp.set_nodelay(true).is_ok();
         #[cfg(test)]
         NODELAYS.set(NODELAYS.get() + usize::from(self.nodelay));
+    }
+
+    pub fn limit(&mut self) {
+        if self.limited { return }
+        let Some(tcp) = self.stream.tcp() else { return };
+        crate::conduit::limit(tcp);
+        self.limited = true;
+    }
+
+    fn unlimit(&mut self) -> bool {
+        self.limited = self.limited && !self.stream.tcp().is_some_and(crate::conduit::unlimit);
+        !self.limited
     }
 
     fn quiet(&mut self) -> bool {
@@ -779,7 +792,7 @@ impl Upstream {
         let Some(keepalive) = &self.keepalive else { return };
         let now = crate::clock::tick_instant();
         if u64::from(conn.requests) >= keepalive.requests || now.duration_since(conn.opened) > keepalive.time { return }
-        if CLOSING.get() || !conn.stream.drained() { return }
+        if CLOSING.get() || !conn.stream.drained() || !conn.unlimit() { return }
         let mut cache = self.cache.lock().unwrap();
         let fits = |w: &&mut Waiter| w.conn.is_none() && w.addr == addr && (!keepalive.local || w.tag == tag);
         if let Some(waiter) = cache.waiters.iter_mut().filter(|_| conn.h2.is_none()).find(fits) {
