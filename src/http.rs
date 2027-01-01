@@ -555,6 +555,7 @@ pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
+    drop(crate::stream_udp::swap(Vec::new()));
     while BUSY.get() > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
     if BUSY.get() == 0 { return }
     HALTED.store(true, Ordering::SeqCst);
