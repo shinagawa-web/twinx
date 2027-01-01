@@ -133,7 +133,10 @@ pub fn stale_if_error_kept(renewal: &Lines, stored: &Lines, ignored: &[String]) 
 
 fn if_error(headers: &Lines, ignored: &[String], ending: &[&str]) -> Option<i64> {
     let controls = headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control") && !ignored.iter().any(|i| i == "cache-control"));
-    controls.map(|h| h.1.to_ascii_lowercase()).filter(|lower| !ending.iter().any(|d| lower.contains(d))).filter_map(|lower| lower.find("stale-if-error=").and_then(|i| seconds(&lower[i + 15..]))).last()
+    controls.map(|h| h.1.to_ascii_lowercase()).filter(|lower| !ending.iter().any(|d| lower.contains(d))).filter_map(|lower| {
+        let value = |name: &str| lower.find(name).map(|i| seconds(&lower[i + name.len()..]));
+        match value("stale-while-revalidate=") { Some(None) => None, updating => value("stale-if-error=").flatten().or(updating.flatten()) }
+    }).last()
 }
 
 fn seconds(s: &str) -> Option<i64> {
@@ -1149,6 +1152,11 @@ mod tests {
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "max-age=1, stale-if-error=60")]).into(), none), 60);
         assert_eq!(stale_if_error(&h(&[("Cache-Control", "stale-if-error=60")]).into(), &["cache-control".to_string()]), 0);
         assert_eq!(stale_if_error(&h(&[("Expires", "0")]).into(), none), 0);
+        let error = |value: &str| stale_if_error(&h(&[("Cache-Control", value)]).into(), none);
+        assert_eq!(error("max-age=1, stale-while-revalidate=60"), 60);
+        assert_eq!(error("stale-if-error=5, stale-while-revalidate=60"), 5);
+        assert_eq!(error("stale-while-revalidate=60, stale-if-error=0"), 0);
+        assert_eq!(error("stale-while-revalidate=x, stale-if-error=5"), 0);
         let kept = |renewal: &str, stored: &str| stale_if_error_kept(&h(&[("Cache-Control", renewal)]).into(), &h(&[("Cache-Control", stored)]).into(), none);
         assert_eq!(kept("public", "stale-if-error=60"), 60);
         assert_eq!(kept("stale-if-error=5", "stale-if-error=0"), 0);

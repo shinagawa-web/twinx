@@ -44,14 +44,16 @@ pub fn test(config: &Config) -> Result<(), String> {
     opened(config).into_iter().try_for_each(|addr| crate::http::try_bind(addr, socket2::Type::DGRAM, !listening(config, addr).ipv6only_off, false))
 }
 
-pub fn bind(config: &Config) -> Result<(), String> {
+pub fn bind(config: &Config, bound: &mut Vec<(UdpSocket, SocketAddr)>) -> Result<(), String> {
     let addrs = opened(config);
     let listening = |addr: SocketAddr| listening(config, addr);
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let get = |addr: SocketAddr, n: usize| sockets.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, listening(addr)), |o| configure(&o.0, listening(addr)).and_then(|()| o.0.try_clone()));
-    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {} failed {}", crate::unix::show(&addr), crate::http::os_error(&e)))).collect::<Result<Vec<_>, _>>()?;
-    *sockets = bound;
+    for (addr, n) in addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).skip(bound.len()) {
+        bound.push((get(addr, n).map_err(|e| format!("bind() to {} failed {}", crate::unix::show(&addr), crate::http::os_error(&e)))?, addr));
+    }
+    *sockets = std::mem::take(bound);
     Ok(())
 }
 

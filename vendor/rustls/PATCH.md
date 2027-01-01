@@ -3,7 +3,7 @@
 Upstream: rustls 0.23.49 from crates.io
 (sha256 `4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f`).
 Every file here but this one is the published crate, byte for byte, except the
-two changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+three changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 When a published advisory is fixed in this copy, its GHSA id is written in this
 file, because `harness/vendored_advisories.py` stops a release on any other one.
 
@@ -38,6 +38,17 @@ would then be asked for a second ClientHello. `NamedGroup::rank` in
 
 Tests in `src/tls.rs`: `the_group_of_the_key_share_needs_no_second_client_hello`
 and `an_upstream_is_offered_an_x25519_key_share`.
+
+## Change: the suite of QUIC's first packets need not be configured (#3738)
+
+`src/crypto/mod.rs`, `CryptoProvider::quic_initial`: when the provider's list has
+no QUIC-compatible `TLS13_AES_128_GCM_SHA256`, the one of ring is taken. Upstream
+refuses the connection since 0.23.48. QUIC protects its first packets with this
+suite whatever suites are configured (RFC 9001, section 5.2), and nginx does so
+too when `ssl_conf_command Ciphersuites` leaves it out. The handshake still
+chooses only from the provider's list.
+
+`harness/nginx-tests/extra/twinx_h3_ciphersuites.t` tests it.
 
 ### When this copy can go
 
