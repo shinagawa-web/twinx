@@ -13346,6 +13346,37 @@ pub(crate) mod tests {
         (0..1_500_000).flat_map(|i| format!("{i:010}\n").into_bytes()).collect()
     }
 
+    fn held_by_sockets() -> usize {
+        ["tcp_rmem", "tcp_wmem"].map(|name| {
+            let sizes = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}")).unwrap();
+            2 * sizes.split_whitespace().last().unwrap().parse::<usize>().unwrap()
+        }).iter().sum()
+    }
+
+    fn sends_on(most: usize) -> (SocketAddr, Told<[usize; 3]>) {
+        listening(move |_, mut s, counts: &Arc<Mutex<[usize; 3]>>| {
+            counts.lock().unwrap()[0] += 1;
+            let counts = counts.clone();
+            thread::spawn(move || {
+                let (mut got, mut part) = (Vec::new(), [0; 1024]);
+                while head_end(&got).is_none() {
+                    match s.read(&mut part) {
+                        Ok(n @ 1..) => got.extend_from_slice(&part[..n]),
+                        _ => { counts.lock().unwrap()[1] += 1; return }
+                    }
+                }
+                s.write_all(LENGTH.replace("30000", &most.to_string()).as_bytes()).unwrap();
+                let (piece, mut left) = (vec![b'x'; 65536], most);
+                while left > 0 {
+                    match s.write(&piece[..left.min(piece.len())]) {
+                        Ok(n @ 1..) => { left -= n; counts.lock().unwrap()[2] += n; }
+                        _ => { counts.lock().unwrap()[1] += 1; return }
+                    }
+                }
+            });
+        })
+    }
+
     #[test]
     fn slow_clients_do_not_hold_servers_back() {
         let _busy = serving_on();
@@ -13399,12 +13430,22 @@ pub(crate) mod tests {
             let started = Instant::now();
             let got = block_on(got_late(&http, HTTP11, || started.elapsed() > Duration::from_millis(400) && count.lock().unwrap()[0] == 1));
             assert!(data_of(&got) == (data.clone(), true) && count.lock().unwrap()[2] == 1);
-            let (addr, count) = plays(&vec![(0, with_length.clone())], false);
+            let most = 2 * held_by_sockets();
+            let (addr, count) = sends_on(most);
             block_on(async {
                 let (mut client, _task) = served_by(&passing(addr, directives)).await;
                 client.write_all(HTTP11.as_bytes()).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                assert_eq!(*count.lock().unwrap(), [1, 0, 0], "{directives}");
+                let stalled = async {
+                    let (mut last, mut since) = (0, Instant::now());
+                    while last == 0 || since.elapsed() < Duration::from_millis(300) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let sent = count.lock().unwrap()[2];
+                        if sent != last { (last, since) = (sent, Instant::now()); }
+                    }
+                };
+                assert!(within(Some(Duration::from_secs(20)), stalled).await.is_some(), "{directives} {:?}", count.lock().unwrap());
+                let [connections, failed, sent] = *count.lock().unwrap();
+                assert!((connections, failed) == (1, 0) && sent < most, "{directives} {connections} {failed} {sent} {most}");
             });
         });
         assert!(dir.exists());
