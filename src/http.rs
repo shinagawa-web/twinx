@@ -9618,9 +9618,9 @@ pub(crate) mod tests {
                 let counts = || [Stat::Requests, Stat::Writing].map(crate::shm::stat);
                 let ([requests, writing], started) = (counts(), crate::clock::Stamp::now());
                 let _client = tokio::net::TcpStream::connect(up).await.unwrap();
-                let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);
+                let (mut stream, mut phase) = (Stream::Tcp(backend.accept().await.unwrap().0), Phase::default());
                 let (texts, peer) = (crate::vars::Texts::default(), (at, 1));
-                let begun = short_answer(&config, (&at, &at, &peer), 0, &mut stream, (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, Instant::now(), &started, &texts));
+                let begun = short_answer(&config, (&at, &at, &peer), 0, (&mut stream, &mut phase), (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, Instant::now(), &started, &texts));
                 let (went, _) = tokio::join!(begun, async {
                     let mut asked = Vec::new();
                     while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
