@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   shard:
-    name: nginx-tests ${{ matrix.shard }}/2
+    name: nginx-tests ${{ matrix.shard }}/4
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -115,7 +115,7 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           import run_tests
           files = run_tests.run_files()
-          print(json.dumps(run_tests.plan_split(files, 2, run_tests.planned_seconds(files))))' \
+          print(json.dumps(run_tests.plan_split(files, run_tests.SHARD_COUNT, run_tests.planned_seconds(files))))' \
             "$PWD/harness" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
@@ -123,7 +123,7 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-          SHARD: ${{ matrix.shard }}/2
+          SHARD: ${{ matrix.shard }}/4
           VERDICT_STEP: 'true'
         run: harness/ci.sh pr
 
@@ -152,7 +152,7 @@ jobs:
           if-no-files-found: ignore
 
   unit:
-    name: unit tests
+    name: unit tests ${{ matrix.part }}/2
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -163,6 +163,10 @@ jobs:
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       TWINX_REPO: ${{ github.workspace }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -203,12 +207,13 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
+          UNIT_PART: ${{ matrix.part }}/2
         run: harness/ci.sh unit
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ci-part-unit-${{ github.event.pull_request.number }}
+          name: ci-part-unit-${{ matrix.part }}-${{ github.event.pull_request.number }}
           overwrite: true
           path: |
             ${{ runner.temp }}/ci/out/base
@@ -263,12 +268,14 @@ jobs:
           problem=
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
-          for i in 1 2; do
+          for i in 1 2 3 4; do
             d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
           done
-          d="$RUNNER_TEMP/parts-download/ci-part-unit-$PR_NUMBER"
-          [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
+          for i in 1 2; do
+            d="$RUNNER_TEMP/parts-download/ci-part-unit-$i-$PR_NUMBER"
+            [ -d "$d" ] && cp -r "$d" "$PARTS/unit-$i" || problem="${problem:+$problem; }no status from part $i of the unit tests"
+          done
           bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
           if [ -z "$problem" ] && ! [[ "$bases" =~ ^[0-9a-f]{40}$ ]]; then
             problem="the jobs found different merge-bases with main or none ($(echo $bases)); re-run ci"

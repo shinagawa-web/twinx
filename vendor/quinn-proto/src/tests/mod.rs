@@ -4426,3 +4426,104 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[test]
+fn generated_loss_and_reordering() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let _guard = subscribe();
+    const SIZE: usize = 150_000;
+    let mut lost = 0;
+    for seed in 0..40u8 {
+        let mut rng = StdRng::seed_from_u64(seed.into());
+        let endpoint = |server| Endpoint::new(Default::default(), server, true, Some([seed; 32]));
+        let mut pair =
+            Pair::new_from_endpoint(endpoint(None), endpoint(Some(Arc::new(server_config()))));
+        pair.latency = Duration::from_millis(rng.random_range(1..60));
+        let start = pair.time;
+        let (drops, swaps) = (rng.random_range(0..15), rng.random_range(0..30));
+        let client_ch = pair.begin_connect(client_config());
+        let (mut server_ch, mut stream) = (None, None);
+        let (mut written, mut got) = (0, 0);
+        for _ in 0..20_000 {
+            pair.drive_client();
+            pair.drive_server();
+            for end in [&mut pair.client, &mut pair.server] {
+                let now = pair.time;
+                let fresh = end.inbound.partition_point(|(at, ..)| *at < now + pair.latency);
+                let mut kept = end.inbound.split_off(fresh);
+                kept.retain(|_| rng.random_range(0..100) >= drops);
+                for i in 1..kept.len() {
+                    if rng.random_range(0..100) < swaps {
+                        let j = rng.random_range(0..i);
+                        kept.swap(i, j);
+                    }
+                }
+                end.inbound.extend(kept);
+            }
+            if server_ch.is_none() {
+                server_ch = pair.server.connections.keys().next().copied();
+            }
+            if let Some(ch) = server_ch {
+                let conn = pair.server_conn_mut(ch);
+                if stream.is_none() && !conn.is_handshaking() {
+                    stream = conn.streams().open(Dir::Uni);
+                }
+                if let Some(id) = stream.filter(|_| written < SIZE) {
+                    let data: Vec<u8> = (written..SIZE).map(|i| (i % 251) as u8).collect();
+                    written += conn.send_stream(id).write(&data).unwrap_or(0);
+                    if written == SIZE {
+                        conn.send_stream(id).finish().unwrap();
+                    }
+                }
+            }
+            if let Some(id) = stream {
+                let mut recv = pair.client_recv(client_ch, id);
+                if let Ok(mut chunks) = recv.read(true) {
+                    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                        for byte in &chunk.bytes[..] {
+                            assert_eq!(*byte, (got % 251) as u8);
+                            got += 1;
+                        }
+                    }
+                    let _ = chunks.finalize();
+                };
+            }
+            let acked = server_ch.is_some_and(|ch| pair.server_conn_mut(ch).bytes_in_flight() == 0);
+            if got == SIZE && acked {
+                break;
+            }
+            let next = [&pair.client, &pair.server].map(|end| end.next_wakeup());
+            let next = next.into_iter().flatten().min().unwrap();
+            pair.time = pair.time.max(next);
+        }
+        assert_eq!(got, SIZE, "seed {seed}");
+        let conn = pair.server_conn_mut(server_ch.unwrap());
+        assert_eq!(conn.bytes_in_flight(), 0, "seed {seed}");
+        lost += conn.stats().path.lost_packets;
+        assert!(pair.time > start);
+    }
+    assert!(lost > 100, "{lost}");
+}
+
+#[test]
+fn loss_timer_is_set_when_amplification_limit_is_reached() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let mut sent = 0;
+    loop {
+        pair.drive_server();
+        pair.client.inbound.clear();
+        let conn = pair.server.connections.values_mut().next().unwrap();
+        let bytes = conn.stats().udp_tx.bytes;
+        if bytes == sent {
+            break;
+        }
+        sent = bytes;
+        let timeout = conn.poll_timeout().unwrap();
+        assert!(timeout < pair.time + Duration::from_secs(20), "after {sent} bytes");
+        pair.time = timeout;
+    }
+    assert!(sent >= 3 * 1200);
+}
