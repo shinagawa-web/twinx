@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
