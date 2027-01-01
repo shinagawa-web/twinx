@@ -1,0 +1,812 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle /loc0/* {
+		respond "ok 0
+" 200
+	}
+	handle /loc1/* {
+		respond "ok 1
+" 200
+	}
+	handle /loc2/* {
+		respond "ok 2
+" 200
+	}
+	handle /loc3/* {
+		respond "ok 3
+" 200
+	}
+	handle /loc4/* {
+		respond "ok 4
+" 200
+	}
+	handle /loc5/* {
+		respond "ok 5
+" 200
+	}
+	handle /loc6/* {
+		respond "ok 6
+" 200
+	}
+	handle /loc7/* {
+		respond "ok 7
+" 200
+	}
+	handle /loc8/* {
+		respond "ok 8
+" 200
+	}
+	handle /loc9/* {
+		respond "ok 9
+" 200
+	}
+	handle /loc10/* {
+		respond "ok 10
+" 200
+	}
+	handle /loc11/* {
+		respond "ok 11
+" 200
+	}
+	handle /loc12/* {
+		respond "ok 12
+" 200
+	}
+	handle /loc13/* {
+		respond "ok 13
+" 200
+	}
+	handle /loc14/* {
+		respond "ok 14
+" 200
+	}
+	handle /loc15/* {
+		respond "ok 15
+" 200
+	}
+	handle /loc16/* {
+		respond "ok 16
+" 200
+	}
+	handle /loc17/* {
+		respond "ok 17
+" 200
+	}
+	handle /loc18/* {
+		respond "ok 18
+" 200
+	}
+	handle /loc19/* {
+		respond "ok 19
+" 200
+	}
+	handle /loc20/* {
+		respond "ok 20
+" 200
+	}
+	handle /loc21/* {
+		respond "ok 21
+" 200
+	}
+	handle /loc22/* {
+		respond "ok 22
+" 200
+	}
+	handle /loc23/* {
+		respond "ok 23
+" 200
+	}
+	handle /loc24/* {
+		respond "ok 24
+" 200
+	}
+	handle /loc25/* {
+		respond "ok 25
+" 200
+	}
+	handle /loc26/* {
+		respond "ok 26
+" 200
+	}
+	handle /loc27/* {
+		respond "ok 27
+" 200
+	}
+	handle /loc28/* {
+		respond "ok 28
+" 200
+	}
+	handle /loc29/* {
+		respond "ok 29
+" 200
+	}
+	handle /loc30/* {
+		respond "ok 30
+" 200
+	}
+	handle /loc31/* {
+		respond "ok 31
+" 200
+	}
+	handle /loc32/* {
+		respond "ok 32
+" 200
+	}
+	handle /loc33/* {
+		respond "ok 33
+" 200
+	}
+	handle /loc34/* {
+		respond "ok 34
+" 200
+	}
+	handle /loc35/* {
+		respond "ok 35
+" 200
+	}
+	handle /loc36/* {
+		respond "ok 36
+" 200
+	}
+	handle /loc37/* {
+		respond "ok 37
+" 200
+	}
+	handle /loc38/* {
+		respond "ok 38
+" 200
+	}
+	handle /loc39/* {
+		respond "ok 39
+" 200
+	}
+	handle /loc40/* {
+		respond "ok 40
+" 200
+	}
+	handle /loc41/* {
+		respond "ok 41
+" 200
+	}
+	handle /loc42/* {
+		respond "ok 42
+" 200
+	}
+	handle /loc43/* {
+		respond "ok 43
+" 200
+	}
+	handle /loc44/* {
+		respond "ok 44
+" 200
+	}
+	handle /loc45/* {
+		respond "ok 45
+" 200
+	}
+	handle /loc46/* {
+		respond "ok 46
+" 200
+	}
+	handle /loc47/* {
+		respond "ok 47
+" 200
+	}
+	handle /loc48/* {
+		respond "ok 48
+" 200
+	}
+	handle /loc49/* {
+		respond "ok 49
+" 200
+	}
+	handle /loc50/* {
+		respond "ok 50
+" 200
+	}
+	handle /loc51/* {
+		respond "ok 51
+" 200
+	}
+	handle /loc52/* {
+		respond "ok 52
+" 200
+	}
+	handle /loc53/* {
+		respond "ok 53
+" 200
+	}
+	handle /loc54/* {
+		respond "ok 54
+" 200
+	}
+	handle /loc55/* {
+		respond "ok 55
+" 200
+	}
+	handle /loc56/* {
+		respond "ok 56
+" 200
+	}
+	handle /loc57/* {
+		respond "ok 57
+" 200
+	}
+	handle /loc58/* {
+		respond "ok 58
+" 200
+	}
+	handle /loc59/* {
+		respond "ok 59
+" 200
+	}
+	handle /loc60/* {
+		respond "ok 60
+" 200
+	}
+	handle /loc61/* {
+		respond "ok 61
+" 200
+	}
+	handle /loc62/* {
+		respond "ok 62
+" 200
+	}
+	handle /loc63/* {
+		respond "ok 63
+" 200
+	}
+	handle /loc64/* {
+		respond "ok 64
+" 200
+	}
+	handle /loc65/* {
+		respond "ok 65
+" 200
+	}
+	handle /loc66/* {
+		respond "ok 66
+" 200
+	}
+	handle /loc67/* {
+		respond "ok 67
+" 200
+	}
+	handle /loc68/* {
+		respond "ok 68
+" 200
+	}
+	handle /loc69/* {
+		respond "ok 69
+" 200
+	}
+	handle /loc70/* {
+		respond "ok 70
+" 200
+	}
+	handle /loc71/* {
+		respond "ok 71
+" 200
+	}
+	handle /loc72/* {
+		respond "ok 72
+" 200
+	}
+	handle /loc73/* {
+		respond "ok 73
+" 200
+	}
+	handle /loc74/* {
+		respond "ok 74
+" 200
+	}
+	handle /loc75/* {
+		respond "ok 75
+" 200
+	}
+	handle /loc76/* {
+		respond "ok 76
+" 200
+	}
+	handle /loc77/* {
+		respond "ok 77
+" 200
+	}
+	handle /loc78/* {
+		respond "ok 78
+" 200
+	}
+	handle /loc79/* {
+		respond "ok 79
+" 200
+	}
+	handle /loc80/* {
+		respond "ok 80
+" 200
+	}
+	handle /loc81/* {
+		respond "ok 81
+" 200
+	}
+	handle /loc82/* {
+		respond "ok 82
+" 200
+	}
+	handle /loc83/* {
+		respond "ok 83
+" 200
+	}
+	handle /loc84/* {
+		respond "ok 84
+" 200
+	}
+	handle /loc85/* {
+		respond "ok 85
+" 200
+	}
+	handle /loc86/* {
+		respond "ok 86
+" 200
+	}
+	handle /loc87/* {
+		respond "ok 87
+" 200
+	}
+	handle /loc88/* {
+		respond "ok 88
+" 200
+	}
+	handle /loc89/* {
+		respond "ok 89
+" 200
+	}
+	handle /loc90/* {
+		respond "ok 90
+" 200
+	}
+	handle /loc91/* {
+		respond "ok 91
+" 200
+	}
+	handle /loc92/* {
+		respond "ok 92
+" 200
+	}
+	handle /loc93/* {
+		respond "ok 93
+" 200
+	}
+	handle /loc94/* {
+		respond "ok 94
+" 200
+	}
+	handle /loc95/* {
+		respond "ok 95
+" 200
+	}
+	handle /loc96/* {
+		respond "ok 96
+" 200
+	}
+	handle /loc97/* {
+		respond "ok 97
+" 200
+	}
+	handle /loc98/* {
+		respond "ok 98
+" 200
+	}
+	handle /loc99/* {
+		respond "ok 99
+" 200
+	}
+	handle /loc100/* {
+		respond "ok 100
+" 200
+	}
+	handle /loc101/* {
+		respond "ok 101
+" 200
+	}
+	handle /loc102/* {
+		respond "ok 102
+" 200
+	}
+	handle /loc103/* {
+		respond "ok 103
+" 200
+	}
+	handle /loc104/* {
+		respond "ok 104
+" 200
+	}
+	handle /loc105/* {
+		respond "ok 105
+" 200
+	}
+	handle /loc106/* {
+		respond "ok 106
+" 200
+	}
+	handle /loc107/* {
+		respond "ok 107
+" 200
+	}
+	handle /loc108/* {
+		respond "ok 108
+" 200
+	}
+	handle /loc109/* {
+		respond "ok 109
+" 200
+	}
+	handle /loc110/* {
+		respond "ok 110
+" 200
+	}
+	handle /loc111/* {
+		respond "ok 111
+" 200
+	}
+	handle /loc112/* {
+		respond "ok 112
+" 200
+	}
+	handle /loc113/* {
+		respond "ok 113
+" 200
+	}
+	handle /loc114/* {
+		respond "ok 114
+" 200
+	}
+	handle /loc115/* {
+		respond "ok 115
+" 200
+	}
+	handle /loc116/* {
+		respond "ok 116
+" 200
+	}
+	handle /loc117/* {
+		respond "ok 117
+" 200
+	}
+	handle /loc118/* {
+		respond "ok 118
+" 200
+	}
+	handle /loc119/* {
+		respond "ok 119
+" 200
+	}
+	handle /loc120/* {
+		respond "ok 120
+" 200
+	}
+	handle /loc121/* {
+		respond "ok 121
+" 200
+	}
+	handle /loc122/* {
+		respond "ok 122
+" 200
+	}
+	handle /loc123/* {
+		respond "ok 123
+" 200
+	}
+	handle /loc124/* {
+		respond "ok 124
+" 200
+	}
+	handle /loc125/* {
+		respond "ok 125
+" 200
+	}
+	handle /loc126/* {
+		respond "ok 126
+" 200
+	}
+	handle /loc127/* {
+		respond "ok 127
+" 200
+	}
+	handle /loc128/* {
+		respond "ok 128
+" 200
+	}
+	handle /loc129/* {
+		respond "ok 129
+" 200
+	}
+	handle /loc130/* {
+		respond "ok 130
+" 200
+	}
+	handle /loc131/* {
+		respond "ok 131
+" 200
+	}
+	handle /loc132/* {
+		respond "ok 132
+" 200
+	}
+	handle /loc133/* {
+		respond "ok 133
+" 200
+	}
+	handle /loc134/* {
+		respond "ok 134
+" 200
+	}
+	handle /loc135/* {
+		respond "ok 135
+" 200
+	}
+	handle /loc136/* {
+		respond "ok 136
+" 200
+	}
+	handle /loc137/* {
+		respond "ok 137
+" 200
+	}
+	handle /loc138/* {
+		respond "ok 138
+" 200
+	}
+	handle /loc139/* {
+		respond "ok 139
+" 200
+	}
+	handle /loc140/* {
+		respond "ok 140
+" 200
+	}
+	handle /loc141/* {
+		respond "ok 141
+" 200
+	}
+	handle /loc142/* {
+		respond "ok 142
+" 200
+	}
+	handle /loc143/* {
+		respond "ok 143
+" 200
+	}
+	handle /loc144/* {
+		respond "ok 144
+" 200
+	}
+	handle /loc145/* {
+		respond "ok 145
+" 200
+	}
+	handle /loc146/* {
+		respond "ok 146
+" 200
+	}
+	handle /loc147/* {
+		respond "ok 147
+" 200
+	}
+	handle /loc148/* {
+		respond "ok 148
+" 200
+	}
+	handle /loc149/* {
+		respond "ok 149
+" 200
+	}
+	handle /loc150/* {
+		respond "ok 150
+" 200
+	}
+	handle /loc151/* {
+		respond "ok 151
+" 200
+	}
+	handle /loc152/* {
+		respond "ok 152
+" 200
+	}
+	handle /loc153/* {
+		respond "ok 153
+" 200
+	}
+	handle /loc154/* {
+		respond "ok 154
+" 200
+	}
+	handle /loc155/* {
+		respond "ok 155
+" 200
+	}
+	handle /loc156/* {
+		respond "ok 156
+" 200
+	}
+	handle /loc157/* {
+		respond "ok 157
+" 200
+	}
+	handle /loc158/* {
+		respond "ok 158
+" 200
+	}
+	handle /loc159/* {
+		respond "ok 159
+" 200
+	}
+	handle /loc160/* {
+		respond "ok 160
+" 200
+	}
+	handle /loc161/* {
+		respond "ok 161
+" 200
+	}
+	handle /loc162/* {
+		respond "ok 162
+" 200
+	}
+	handle /loc163/* {
+		respond "ok 163
+" 200
+	}
+	handle /loc164/* {
+		respond "ok 164
+" 200
+	}
+	handle /loc165/* {
+		respond "ok 165
+" 200
+	}
+	handle /loc166/* {
+		respond "ok 166
+" 200
+	}
+	handle /loc167/* {
+		respond "ok 167
+" 200
+	}
+	handle /loc168/* {
+		respond "ok 168
+" 200
+	}
+	handle /loc169/* {
+		respond "ok 169
+" 200
+	}
+	handle /loc170/* {
+		respond "ok 170
+" 200
+	}
+	handle /loc171/* {
+		respond "ok 171
+" 200
+	}
+	handle /loc172/* {
+		respond "ok 172
+" 200
+	}
+	handle /loc173/* {
+		respond "ok 173
+" 200
+	}
+	handle /loc174/* {
+		respond "ok 174
+" 200
+	}
+	handle /loc175/* {
+		respond "ok 175
+" 200
+	}
+	handle /loc176/* {
+		respond "ok 176
+" 200
+	}
+	handle /loc177/* {
+		respond "ok 177
+" 200
+	}
+	handle /loc178/* {
+		respond "ok 178
+" 200
+	}
+	handle /loc179/* {
+		respond "ok 179
+" 200
+	}
+	handle /loc180/* {
+		respond "ok 180
+" 200
+	}
+	handle /loc181/* {
+		respond "ok 181
+" 200
+	}
+	handle /loc182/* {
+		respond "ok 182
+" 200
+	}
+	handle /loc183/* {
+		respond "ok 183
+" 200
+	}
+	handle /loc184/* {
+		respond "ok 184
+" 200
+	}
+	handle /loc185/* {
+		respond "ok 185
+" 200
+	}
+	handle /loc186/* {
+		respond "ok 186
+" 200
+	}
+	handle /loc187/* {
+		respond "ok 187
+" 200
+	}
+	handle /loc188/* {
+		respond "ok 188
+" 200
+	}
+	handle /loc189/* {
+		respond "ok 189
+" 200
+	}
+	handle /loc190/* {
+		respond "ok 190
+" 200
+	}
+	handle /loc191/* {
+		respond "ok 191
+" 200
+	}
+	handle /loc192/* {
+		respond "ok 192
+" 200
+	}
+	handle /loc193/* {
+		respond "ok 193
+" 200
+	}
+	handle /loc194/* {
+		respond "ok 194
+" 200
+	}
+	handle /loc195/* {
+		respond "ok 195
+" 200
+	}
+	handle /loc196/* {
+		respond "ok 196
+" 200
+	}
+	handle /loc197/* {
+		respond "ok 197
+" 200
+	}
+	handle /loc198/* {
+		respond "ok 198
+" 200
+	}
+	handle /loc199/* {
+		respond "ok 199
+" 200
+	}
+	handle {
+		respond 404
+	}
+}

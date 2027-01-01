@@ -1,0 +1,23 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	route {
+		@location path_regexp location ^/re/(\d+)/([a-z]+)$
+		route @location {
+			vars a {re.location.1}
+			@rewrite path_regexp rewrite ^/re/(\d+)/(.*)$
+			rewrite @rewrite /rw?x={re.rewrite.1}&{query}
+		}
+		handle /rw {
+			header X-A "{host}-{vars.a}-{query.x}"
+			respond "{path} {query} {remote_host}
+" 200
+		}
+		respond 404
+	}
+}

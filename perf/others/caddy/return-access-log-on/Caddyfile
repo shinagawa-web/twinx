@@ -1,0 +1,35 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	log {
+		output file @prefix@/logs/access.log {
+			roll_disabled
+		}
+		format filter {
+			request>remote_port delete
+			request>client_ip delete
+			request>tls delete
+			request>headers>Accept delete
+			request>headers>Accept-Encoding delete
+			request>headers>Connection delete
+			bytes_read delete
+			duration delete
+			resp_headers delete
+			wrap json {
+				time_format "02/Jan/2006:15:04:05 -0700"
+			}
+		}
+	}
+	handle /return {
+		respond "ok
+" 200
+	}
+	handle {
+		respond 404
+	}
+}
