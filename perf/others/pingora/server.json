@@ -1,0 +1,5 @@
+{
+  "name": "Pingora",
+  "command": ["pingora-measured", "--conf", "@prefix@/conf/pingora.yaml"],
+  "version": ["sed", "-n", "/^name = \"pingora\"$/{n;s/version = \"\\(.*\\)\"/pingora \\1/p}", "/others/pingora/Cargo.lock"]
+}

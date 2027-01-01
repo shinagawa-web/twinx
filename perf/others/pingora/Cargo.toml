@@ -1,0 +1,17 @@
+[package]
+name = "pingora-measured"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "pingora-measured"
+path = "main.rs"
+
+[dependencies]
+async-trait = "0.1"
+pingora = { version = "=0.9.1", features = ["proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+
+[workspace]
