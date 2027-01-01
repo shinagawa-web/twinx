@@ -4357,7 +4357,8 @@ mod tests {
                     if f.0 != HEADERS { return (f.0, f.1, f.2, Vec::new(), f.3.clone()) }
                     let mut table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
                     let fields = table.decode(&f.3, f.3.len(), (4, 8192)).unwrap();
-                    (f.0, f.1, f.2, fields.into_iter().filter(|f| f.0 != b"date").collect(), Vec::new())
+                    let moved = fields.iter().any(|f| f.1 == b"301");
+                    (f.0, f.1, f.2, fields.into_iter().filter(|f| f.0 != b"date" && !(moved && f.0 == b"expires")).collect(), Vec::new())
                 }).collect();
                 (answers, std::fs::read_to_string(log).unwrap_or_default())
             };

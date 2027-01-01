@@ -3110,7 +3110,7 @@ mod tests {
     }
 
     fn undated(mut answer: Vec<u8>) -> Vec<u8> {
-        for ago in 0..5 {
+        for ago in (0..5).chain(-3600..-3595) {
             let mut date = Vec::new();
             write_prefixed(&mut date, crate::expires::http_date(crate::clock::seconds() - ago).as_bytes(), false, (0, 0x80, 7));
             if let Some(at) = answer.windows(date.len()).position(|w| w == date) { answer.splice(at..at + date.len(), *b"date"); }
