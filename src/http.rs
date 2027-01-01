@@ -142,11 +142,11 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let plan: Vec<(SocketAddr, Module, usize)> = addrs.into_iter().flat_map(|(addr, module)| (0..clones(addr)).map(move |n| (addr, module, n))).collect();
     let mut bound: Vec<Option<TcpListener>> = plan.iter().map(|_| None).collect();
     let in_use = os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
-    let mut datagram = false;
+    let (mut datagram, mut udp) = (false, Vec::new());
     for _ in 0..5 {
         let mut failed = false;
         if !datagram {
-            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config)) {
+            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config, &mut udp)) {
                 Ok(()) => datagram = true,
                 Err(e) if e.ends_with(&in_use) => { busy(Some(&e)); failed = true }
                 Err(e) => return Err(e),
@@ -1403,7 +1403,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let level = found.1;
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && expects(&r);
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0 || framing.is_ok_and(|n| n != Some(0)) && a_page_reads_body(server, found, &r)) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
@@ -3026,14 +3026,25 @@ async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Re
 }
 
 fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> bool {
-    let Some(page) = error_page_for(&level.error_page, status, true) else { return false };
+    error_page_for(&level.error_page, status, true).is_some_and(|page| leads_to_body(server, page, r))
+}
+
+fn a_page_reads_body(server: &Server, (prefix, level, _): Found<'_>, r: &Request) -> bool {
+    let later = |page: &&ErrorPage| !level.script.is_empty() || page.codes.iter().any(|c| !matches!(c, 400 | 408 | 413 | 414 | 421 | 494..=497));
+    let mut pages = level.error_page.iter().filter(later).peekable();
+    if pages.peek().is_none() { return false }
+    prepare(server, level, prefix, r);
+    pages.any(|page| leads_to_body(server, page, r))
+}
+
+fn leads_to_body(server: &Server, page: &ErrorPage, r: &Request) -> bool {
     let url = page.url.render(r, &Sent::default());
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
     let to = match error_page_target(page, &url, named.is_some()) {
         ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) => return false,
         _ => named.map_or_else(|| route::search(server, url.split('?').next().unwrap_or_default(), &r.shared.steps).0.1, |l| &l.level),
     };
-    reads_body(to, &server.level.script)
+    reads_body(to, &server.level.script) || named.is_some() && r.method == "PUT" && to.dav_methods & 1 != 0
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
@@ -5266,7 +5277,7 @@ fn expire(level: &Level, r: &Request, resp: &mut Response, added: bool) {
 
 fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, subbing: Option<bool>) {
     let uncharset = subbing.map(|streamed| (resp.ctype.clone(), streamed));
-    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, resp, to); }
+    let table = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).and_then(|to| set_charset(level, r, resp, to));
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
     add_headers(level, r, resp, added, true);
     if level.userid.enable >= crate::userid::Enable::V1 {
@@ -5275,6 +5286,7 @@ fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, 
         resp.headers.extend(cookie.into_iter().map(field));
     }
     if let Some((ctype, streamed)) = uncharset { sub_filter(level, r, resp, ctype, streamed); }
+    if let Some(table) = table { recharset(resp, table); }
 }
 
 type Answered<'a> = (Box<Response>, &'a Level, Option<Box<Request>>);
@@ -7141,16 +7153,19 @@ fn charset_from(level: &Level, r: &Request, ctype: &str, to: &str) -> Option<Str
     crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(to))
 }
 
-fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
+fn set_charset<'a>(level: &'a Level, r: &Request, resp: &mut Response, to: String) -> Option<&'a [u8; 256]> {
     let ctype = resp.ctype.as_deref().unwrap_or_default();
     let from = charset_from(level, r, ctype, &to);
     let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
-    if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
+    if let Some(Err(from)) = table { error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")); return None }
     let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
-    if coded && table.is_some() { return }
+    if coded && table.is_some() { return None }
     let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
-    let Some(Ok(table)) = table else { return };
+    table.and_then(Result::ok)
+}
+
+fn recharset(resp: &mut Response, table: &[u8; 256]) {
     if resp.rest.is_some() || resp.file.is_some() || resp.slices.is_some() { return code_with(resp, Coder::recode(table)) }
     (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None);
 }
@@ -16516,7 +16531,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let level = location(s, &r.uri).1;
             let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
-            if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
+            if let Some(table) = destination(level, &r, ctype).and_then(|to| set_charset(level, &r, &mut resp, to)) { recharset(&mut resp, table); }
             (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
         };
         assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));

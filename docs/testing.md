@@ -14,6 +14,8 @@ What a configuration means (which server and location a request gets, what a lev
 
 The BPF program of `quic_bpf` (`src/bpf.rs`) is not 1.30.6's. It is the one in `src/event/quic/ngx_event_quic_bpf_code.c` of nginx commit 63af971a1ec5, first released in 1.31.7; its C source is `src/event/quic/bpf/ngx_quic_reuseport_helper.c`. That commit reworked how packets reach the workers, for reload and binary upgrade. One result differs from 1.30.6: a packet too short to hold the connection ID the program reads is dropped, where 1.30.6 passes it to a worker.
 
+With `slice` and `sub_filter` in one location, twinx runs one filter over the whole body, where nginx starts a new one for each slice. So `sub_filter_once on`, the default, replaces the first match of the body in twinx and the first match of each slice in nginx, and a match that lies over the edge of two slices is replaced in twinx and not in nginx. twinx's answer does not depend on the size of the slices (`harness/nginx-tests/extra/twinx_slice_sub_filter_once.t`).
+
 ## Other nginx versions
 
 nginx-tests judges the twinx server against nginx 1.30.6 only. `.github/workflows/nginx-minors.yml` (`harness/nginx-minors/run.py`) runs the configurations in `harness/nginx-minors/cases/` on one nginx release of each minor from 1.18 to 1.31, once a day and before a release. It compares two things with nginx:
