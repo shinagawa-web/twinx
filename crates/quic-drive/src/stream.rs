@@ -55,7 +55,7 @@ impl SendStream {
                     Ok(written)
                 }
                 Err(quinn_proto::WriteError::Blocked) => {
-                    conn.writers.insert(self.id, cx.waker().clone());
+                    conn.writers.set(self.id, cx);
                     return Poll::Pending;
                 }
                 Err(quinn_proto::WriteError::Stopped(code)) => Err(WriteError::Stopped(code)),
@@ -96,7 +96,7 @@ impl SendStream {
             if let Some(error) = &conn.error {
                 return Poll::Ready(Err(StoppedError::ConnectionLost(error.clone())));
             }
-            conn.stopped.entry(id).or_default().register(cx);
+            conn.stopped.add(id, cx);
             Poll::Pending
         })
     }
@@ -105,7 +105,7 @@ impl SendStream {
 impl Drop for SendStream {
     fn drop(&mut self) {
         self.conn.with(|state, conn| {
-            conn.writers.remove(&self.id);
+            conn.writers.remove(self.id);
             if conn.error.is_some() {
                 return;
             }
@@ -160,7 +160,7 @@ impl RecvStream {
                 Err(quinn_proto::ReadError::Blocked) => match &conn.error {
                     Some(error) => Err(ReadError::ConnectionLost(error.clone())),
                     None => {
-                        conn.readers.insert(id, cx.waker().clone());
+                        conn.readers.set(id, cx);
                         Ok(None)
                     }
                 },
@@ -193,7 +193,7 @@ impl RecvStream {
                     if let Some(error) = &conn.error {
                         return Poll::Ready(Err(ResetError::ConnectionLost(error.clone())));
                     }
-                    conn.readers.insert(self.id, cx.waker().clone());
+                    conn.readers.set(self.id, cx);
                     Poll::Pending
                 }
             })
@@ -204,7 +204,7 @@ impl RecvStream {
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
         self.conn.with(|state, conn| {
             conn.quic.recv_stream(self.id).stop(error_code)?;
-            conn.readers.remove(&self.id);
+            conn.readers.remove(self.id);
             state.transmit(conn);
             Ok(())
         })?;
@@ -215,9 +215,12 @@ impl RecvStream {
 
 impl Drop for RecvStream {
     fn drop(&mut self) {
+        self.conn.conn.borrow_mut().readers.remove(self.id);
+        if self.done {
+            return;
+        }
         self.conn.with(|state, conn| {
-            conn.readers.remove(&self.id);
-            if !self.done && conn.error.is_none() && conn.quic.recv_stream(self.id).stop(VarInt::from_u32(0)).is_ok() {
+            if conn.error.is_none() && conn.quic.recv_stream(self.id).stop(VarInt::from_u32(0)).is_ok() {
                 state.transmit(conn);
             }
         });

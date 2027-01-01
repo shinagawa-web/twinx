@@ -80,11 +80,11 @@ fn turn<S: Socket, C: Clock>(
     sender: &mut Sender<S>,
     cx: &mut Context,
 ) -> Poll<io::Result<()>> {
-    let more = match receiver.receive(state, &mut sender.socket, clock, cx) {
+    let now = clock.borrow().now();
+    let more = match receiver.receive(state, &mut sender.socket, clock, now, cx) {
         Ok(more) => more,
         Err(e) => return Poll::Ready(Err(e)),
     };
-    let now = clock.borrow().now();
     expire(state, now);
     if let Some((slot, datagrams)) = sender.flush(cx)
         && let Some(conn) = state.conns.get(slot).and_then(Option::as_ref)
@@ -153,8 +153,8 @@ fn drive<S: Socket>(state: &mut State, sender: &mut Sender<S>, now: Instant, cx:
             if full { &mut skipped } else { &mut unsent }.push_back(slot);
         }
     }
-    skipped.append(&mut unsent);
-    state.queue = skipped;
+    state.queue.append(&mut skipped);
+    state.queue.append(&mut unsent);
     for slot in state.charged.drain(..) {
         if let Some(conn) = &state.conns[slot] {
             conn.borrow_mut().sent = 0;
@@ -185,15 +185,15 @@ impl Receiver {
         state: &mut State,
         socket: &mut S,
         clock: &RefCell<C>,
+        now: Instant,
         cx: &mut Context,
     ) -> io::Result<bool> {
         let time = || clock.borrow().now();
-        let now = time();
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let mut chunks = self.data.chunks_exact_mut(RECV_SIZE);
         let mut bufs: [IoSliceMut; BATCH_SIZE] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().expect("a buffer for each message")));
-        self.limiter.start(time);
+        self.limiter.start(|| now);
         let result = loop {
             match socket.poll_recv(cx, &mut bufs, &mut metas) {
                 Poll::Pending => break Ok(false),

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::Deref;
 use std::rc::Rc;
 use std::task::{Context, Waker};
 use std::time::Instant;
@@ -20,6 +21,40 @@ impl Wakers {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct StreamWakers(Vec<(StreamId, Waker)>);
+
+impl StreamWakers {
+    pub(crate) fn set(&mut self, id: StreamId, cx: &Context) {
+        match self.0.iter_mut().find(|(at, _)| *at == id) {
+            Some((_, waker)) => waker.clone_from(cx.waker()),
+            None => self.0.push((id, cx.waker().clone())),
+        }
+    }
+
+    pub(crate) fn add(&mut self, id: StreamId, cx: &Context) {
+        if !self.0.iter().any(|(at, waker)| *at == id && waker.will_wake(cx.waker())) {
+            self.0.push((id, cx.waker().clone()));
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: StreamId) {
+        if !self.0.is_empty() {
+            self.0.retain(|(at, _)| *at != id);
+        }
+    }
+
+    fn take(&mut self, id: StreamId, wakes: &mut Vec<Waker>) {
+        if !self.0.is_empty() {
+            wakes.extend(self.0.extract_if(.., |(at, _)| *at == id).map(|(_, waker)| waker));
+        }
+    }
+
+    fn take_all(&mut self, wakes: &mut Vec<Waker>) {
+        wakes.extend(self.0.drain(..).map(|(_, waker)| waker));
+    }
+}
+
 pub(crate) struct Conn {
     pub(crate) quic: quinn_proto::Connection,
     pub(crate) handle: ConnectionHandle,
@@ -31,11 +66,10 @@ pub(crate) struct Conn {
     pub(crate) closed: Wakers,
     pub(crate) opened: [Wakers; 2],
     pub(crate) openable: Wakers,
-    pub(crate) readers: HashMap<StreamId, Waker>,
-    pub(crate) writers: HashMap<StreamId, Waker>,
-    pub(crate) stopped: HashMap<StreamId, Wakers>,
+    pub(crate) readers: StreamWakers,
+    pub(crate) writers: StreamWakers,
+    pub(crate) stopped: StreamWakers,
     pub(crate) sent: usize,
-    handles: usize,
 }
 
 impl Conn {
@@ -49,12 +83,12 @@ impl Conn {
                 Event::ConnectionLost { reason } => self.fail(reason, wakes),
                 Event::Stream(StreamEvent::Opened { dir }) => wakes.append(&mut self.opened[dir as usize].0),
                 Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => wakes.append(&mut self.openable.0),
-                Event::Stream(StreamEvent::Readable { id }) => wakes.extend(self.readers.remove(&id)),
-                Event::Stream(StreamEvent::Writable { id }) => wakes.extend(self.writers.remove(&id)),
-                Event::Stream(StreamEvent::Finished { id }) => wakes.extend(self.stopped.remove(&id).unwrap_or_default().0),
+                Event::Stream(StreamEvent::Readable { id }) => self.readers.take(id, wakes),
+                Event::Stream(StreamEvent::Writable { id }) => self.writers.take(id, wakes),
+                Event::Stream(StreamEvent::Finished { id }) => self.stopped.take(id, wakes),
                 Event::Stream(StreamEvent::Stopped { id, .. }) => {
-                    wakes.extend(self.stopped.remove(&id).unwrap_or_default().0);
-                    wakes.extend(self.writers.remove(&id));
+                    self.stopped.take(id, wakes);
+                    self.writers.take(id, wakes);
                 }
                 _ => {}
             }
@@ -69,9 +103,9 @@ impl Conn {
             wakes.append(&mut opened.0);
         }
         wakes.append(&mut self.openable.0);
-        wakes.extend(self.readers.drain().map(|(_, waker)| waker));
-        wakes.extend(self.writers.drain().map(|(_, waker)| waker));
-        wakes.extend(self.stopped.drain().flat_map(|(_, wakers)| wakers.0));
+        self.readers.take_all(wakes);
+        self.writers.take_all(wakes);
+        self.stopped.take_all(wakes);
     }
 }
 
@@ -135,11 +169,10 @@ impl State {
             closed: Wakers::default(),
             opened: Default::default(),
             openable: Wakers::default(),
-            readers: HashMap::new(),
-            writers: HashMap::new(),
-            stopped: HashMap::new(),
+            readers: StreamWakers::default(),
+            writers: StreamWakers::default(),
+            stopped: StreamWakers::default(),
             sent: 0,
-            handles: 0,
         }));
         if self.conns.len() <= handle.0 {
             self.conns.resize_with(handle.0 + 1, || None);
@@ -233,29 +266,31 @@ pub(crate) struct Shared(pub(crate) Rc<RefCell<State>>);
 
 impl Shared {
     pub(crate) fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        let (result, wakes) = {
+        let (result, mut wakes) = {
             let mut state = self.0.borrow_mut();
             let result = f(&mut state);
+            if state.wakes.is_empty() {
+                return result;
+            }
             (result, std::mem::take(&mut state.wakes))
         };
-        for waker in wakes {
+        for waker in wakes.drain(..) {
             waker.wake();
+        }
+        let mut state = self.0.borrow_mut();
+        if state.wakes.capacity() == 0 {
+            state.wakes = wakes;
         }
         result
     }
 }
 
-pub(crate) struct ConnRef {
+pub(crate) struct Handles {
     pub(crate) shared: Shared,
     pub(crate) conn: Rc<RefCell<Conn>>,
 }
 
-impl ConnRef {
-    pub(crate) fn new(shared: Shared, conn: Rc<RefCell<Conn>>) -> Self {
-        conn.borrow_mut().handles += 1;
-        ConnRef { shared, conn }
-    }
-
+impl Handles {
     pub(crate) fn with<T>(&self, f: impl FnOnce(&mut State, &mut Conn) -> T) -> T {
         self.shared.with(|state| f(state, &mut self.conn.borrow_mut()))
     }
@@ -273,21 +308,25 @@ impl ConnRef {
     }
 }
 
-impl Clone for ConnRef {
-    fn clone(&self) -> Self {
-        ConnRef::new(self.shared.clone(), self.conn.clone())
+impl Drop for Handles {
+    fn drop(&mut self) {
+        self.close(VarInt::from_u32(0), Bytes::new());
     }
 }
 
-impl Drop for ConnRef {
-    fn drop(&mut self) {
-        let last = {
-            let mut conn = self.conn.borrow_mut();
-            conn.handles -= 1;
-            conn.handles == 0
-        };
-        if last {
-            self.close(VarInt::from_u32(0), Bytes::new());
-        }
+#[derive(Clone)]
+pub(crate) struct ConnRef(Rc<Handles>);
+
+impl ConnRef {
+    pub(crate) fn new(shared: Shared, conn: Rc<RefCell<Conn>>) -> Self {
+        ConnRef(Rc::new(Handles { shared, conn }))
+    }
+}
+
+impl Deref for ConnRef {
+    type Target = Handles;
+
+    fn deref(&self) -> &Handles {
+        &self.0
     }
 }
