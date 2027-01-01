@@ -1463,15 +1463,15 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
                 Some((asked, made, authority)) => (asked, made, authority, s.taker.take()),
                 None => (Asked::refused(), 0, None, None),
             };
-            let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
-            let told = tx.clone();
+            let (config, addrs) = (config.clone(), addrs.clone());
             if taker.is_some() { s.expired = Some(Arc::default()); }
-            let origin = Origin { connected: c.started, number: s.number, made, authority, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: Some(s.heard_body.clone()), fields: None, sending: None, ahead: None };
+            let start = Start::of(s, c.started, (tx.clone(), sid));
+            let origin = start.origin((made, authority), None);
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
-            let (taken, passing) = (tx.clone(), s.passing.clone());
+            let (taken, passing, number) = (tx.clone(), s.passing.clone(), s.exchange);
             let taken = move || if passing.take() { let _ = taken.send((sid, number, Told::Taken)); };
-            let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
+            let tell = move |part| start.tell(part);
             crate::clock::begin(Box::pin(exchanging(config, (request, header_block), (taker, taken), addrs, origin, (tell, LARGE_PIPE), sent))).await;
         }
         let mut heard = false;
@@ -2299,6 +2299,48 @@ impl Sent {
         self.0.bell.until(|| self.get() != seen || self.0.closed.get()).await;
         self.get() != seen
     }
+
+    fn gone(&self) -> impl Future<Output = ()> {
+        self.0.bell.until(|| self.0.closed.get())
+    }
+}
+
+struct Start {
+    tx: UnboundedSender<(u32, u32, Told)>, sid: u32, exchange: u32,
+    connected: Instant, number: u64, length: usize,
+    held: std::rc::Rc<std::cell::RefCell<Vec<crate::limit::Held>>>, expired: Option<Arc<std::sync::atomic::AtomicBool>>, received: std::rc::Rc<crate::http::Heard>,
+}
+
+impl Start {
+    fn of(s: &Open, connected: Instant, (tx, sid): (UnboundedSender<(u32, u32, Told)>, u32)) -> Start {
+        Start { tx, sid, exchange: s.exchange, connected, number: s.number, length: s.block, held: s.held.clone(), expired: s.expired.clone(), received: s.heard_body.clone() }
+    }
+
+    fn tell(&self, part: Part) {
+        let _ = self.tx.send((self.sid, self.exchange, Told::Answer(part)));
+    }
+
+    fn origin(&self, (made, authority): (usize, Option<Authority>), ahead: Option<(Box<crate::http::Ahead>, crate::clock::Stamp)>) -> Origin {
+        let (told, sid, number) = (self.tx.clone(), self.sid, self.exchange);
+        let reading = move |r, timeout, chunk, at_once| {
+            let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once)));
+            Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>)
+        };
+        Origin { connected: self.connected, number: self.number, made, authority, length: self.length, reading: Some(Box::new(reading)), held: self.held.clone(), refuse: None, expired: self.expired.clone(), received: Some(self.received.clone()), fields: None, sending: None, ahead }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn proxied(config: Arc<Config>, addrs: Addrs, (fields, header_buffers): (Block, (usize, usize)), start: Start, sent: Sent) {
+    let ahead = match crate::http::short::proxied_h2(&config, &addrs, header_buffers, &fields, (start.number, start.length), sent.gone()).await {
+        Ok((block, data)) => return start.tell(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() }),
+        Err(ahead) => ahead,
+    };
+    let head = request_of(fields.fields(), true, b"HTTP/2.0", true, false);
+    drop(fields);
+    let (request, from) = head.map_or_else(|| (Asked::refused(), (0, None)), |h| (h.asked, (h.made, h.authority)));
+    let origin = start.origin(from, ahead);
+    Box::pin(exchanging(config, (request, header_block), (None, || {}), addrs, origin, (move |part| start.tell(part), LARGE_PIPE), sent)).await;
 }
 
 pub(crate) async fn exchange(config: Arc<Config>, request: (Asked, Encode), body: (Option<UnboundedReceiver<Vec<u8>>>, impl Fn()), addrs: Addrs, origin: Origin, tell: impl Fn(Part), sent: Sent) {
@@ -4330,6 +4372,113 @@ mod tests {
                 assert_eq!(config.servers[0].locations.iter().any(|l| matches!(l.level.short.as_deref(), Some(crate::http::Short::Text(text)) if text.sent_over_h2())), short, "{want:?}");
             }
         });
+    }
+
+    #[test]
+    fn a_proxied_stream_is_told_and_logged_as_on_the_usual_path_and_asked_once() {
+        let _alone = crate::http::tests::alone();
+        std::fs::create_dir_all(std::env::temp_dir().join("proxy_temp")).unwrap();
+        let log = std::env::temp_dir().join(format!("twinx-h2-proxied-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = backend.local_addr().unwrap();
+            let addr: SocketAddr = "0.0.0.0:80".parse().unwrap();
+            let addrs: Addrs = (addr, addr, ("192.0.2.7:9".parse().unwrap(), 5), None);
+            let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+            let get = framed(HEADERS, END_HEADERS | END_STREAM, 1, &[&[0x86, 0x82, 4][..], &text("/a?b=1"), &[1], &text("h:81"), &[0x0f, 43], &text("me")].concat());
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nX-One: 1\r\n\r\nhello world";
+            let wait = Duration::from_secs(5);
+            let shown = |got: &[u8]| {
+                let (mut fields, mut data, mut kinds) = (Vec::new(), Vec::<u8>::new(), Vec::new());
+                for f in frames_in(got).into_iter().filter(|f| f.2 == 1) {
+                    if f.0 == HEADERS { fields.extend(block_fields(&f.3).into_iter().filter(|f| f.0 != b"date")); } else { data.extend(&f.3); }
+                    if kinds.last() != Some(&(f.0, f.1)) { kinds.push((f.0, f.1)); }
+                }
+                (fields, data, kinds)
+            };
+            let ended = |got: &[u8]| frames_in(got).iter().any(|f| f.2 == 1 && f.1 & END_STREAM != 0);
+            let mut all = Vec::new();
+            for usual in [false, true] {
+                let http = format!("events {{ }} http {{ log_format f '$status $bytes_sent $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $request $request_length $connection_requests $http_user_agent $http_host $remote_addr'; log_format t '$request_time'; access_log {0} f; access_log {0}.times t; error_log /dev/null; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; http2 on; location / {{ {1} proxy_pass http://b; }} }} }}", log.display(), if usual { "allow all;" } else { "" });
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+                assert_eq!(config.servers[0].locations[0].level.short.is_some(), !usual);
+                let mut other = None;
+                for (pieces, leaves, shorts) in [(vec![&answer[..]], false, (0, 0)), (vec![&answer[..]], false, (1, 0)), (vec![&answer[..30], &answer[30..]], false, (0, 1)), (vec![&answer[..answer.len() - 3], &answer[answer.len() - 3..]], false, (0, 1)), (vec![], true, (0, 1))] {
+                    let told = format!("{usual} {} {leaves} {shorts:?}", pieces.len());
+                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::stat);
+                    let [requests, writing] = counts();
+                    std::fs::write(&log, "").unwrap();
+                    std::fs::write(format!("{}.times", log.display()), "").unwrap();
+                    crate::http::short::PASSED.set((0, 0));
+                    let (leave, left) = tokio::sync::oneshot::channel();
+                    let asks = async {
+                        if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
+                        let other = other.as_mut().unwrap();
+                        let mut asked = Vec::new();
+                        while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0, "{told}"); }
+                        assert_eq!(asked, b"GET /a?b=1 HTTP/1.1\r\nHost: b\r\nuser-agent: me\r\n\r\n", "{told}");
+                        for (i, piece) in pieces.iter().enumerate() {
+                            if i > 0 { tokio::time::sleep(Duration::from_millis(40)).await; }
+                            other.write_all(piece).await.unwrap();
+                        }
+                        if leaves { let _ = leave.send(()); }
+                    };
+                    let client = async {
+                        if usual {
+                            let (ours, mut client) = tokio::io::duplex(1 << 18);
+                            client.write_all(&[PREFACE, &framed(SETTINGS, 0, 0, &[]), &get].concat()).await.unwrap();
+                            let task = crate::clock::spawn_local(serve(config.clone(), Stream::Pipe(ours.into()), Vec::new(), addrs.clone(), None));
+                            let mut got = Vec::new();
+                            if leaves {
+                                left.await.unwrap();
+                                client.write_all(&framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())).await.unwrap();
+                            } else {
+                                while !ended(&got) { assert!(client.read_buf(&mut got).await.unwrap() > 0, "{told}"); }
+                            }
+                            while !std::fs::read_to_string(&log).unwrap_or_default().ends_with('\n') { tokio::time::sleep(Duration::from_millis(1)).await; }
+                            drop(client);
+                            task.await.unwrap();
+                            return got
+                        }
+                        let mut c = Connection { shorts: Some((1024, 8192)), keepalive: (1000, Duration::from_secs(75), Duration::from_secs(3600)), ..connection() };
+                        c.read(&mut get.clone()).unwrap();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                        let (taken, sent) = sending(0);
+                        let (started, header_buffers) = (c.started, c.shorts.unwrap());
+                        let s = c.streams.get_mut(&1).unwrap();
+                        s.taken = Some(taken);
+                        let (fields, start) = (s.short.take().unwrap(), Start::of(s, started, (tx, 1)));
+                        let leaving = async {
+                            if left.await.is_ok() { c.read(&mut framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())).unwrap(); }
+                            c
+                        };
+                        let ((), mut c) = tokio::join!(proxied(config.clone(), addrs.clone(), (fields, header_buffers), start, sent), leaving);
+                        while let Ok(told) = rx.try_recv() { c.hold(told); }
+                        c.send_data();
+                        assert!(c.streams.is_empty(), "{told}");
+                        c.out
+                    };
+                    let (got, ()) = tokio::time::timeout(wait, async { tokio::join!(client, asks) }).await.expect(&told);
+                    assert_eq!(crate::http::short::PASSED.get(), if usual { (0, 0) } else { shorts }, "{told}");
+                    assert_eq!(counts(), [requests + 1, writing], "{told}");
+                    if !leaves { assert!(other.as_ref().unwrap().try_read(&mut [0; 9]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "{told}"); }
+                    assert!(tokio::time::timeout(Duration::from_millis(10), backend.accept()).await.is_err(), "{told}");
+                    let line = std::fs::read_to_string(&log).unwrap();
+                    let head = if leaves { "499 0 0 " } else { "200 " };
+                    assert!(line.lines().count() == 1 && line.starts_with(head), "{told} {line}");
+                    let time: f64 = std::fs::read_to_string(format!("{}.times", log.display())).unwrap().trim().parse().unwrap();
+                    assert!(pieces.len() < 2 || time >= 0.03, "{told} {time}");
+                    let shown = shown(&got);
+                    assert_eq!(shown.1, if leaves { &b""[..] } else { b"hello world" }, "{told}");
+                    all.push((told.split_once(' ').unwrap().1.to_string(), shown, line));
+                }
+            }
+            let usual = all.split_off(all.len() / 2);
+            assert_eq!(all, usual);
+        });
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(format!("{}.times", log.display())).unwrap();
     }
 
     #[test]

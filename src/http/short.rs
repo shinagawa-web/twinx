@@ -124,8 +124,8 @@ impl Asked<'_> {
         level.access_log.iter().for_each(|log| log.write_brief(&brief, &tell));
     }
 
-    fn log_framed(&self, config: &Config, (server, level): (&Server, &Level), addrs: &crate::h2::Addrs, fields: &crate::h2::Block, (started, (requests, length), size): (crate::clock::Stamp, (u64, usize), &Size)) {
-        self.log((server, level), (size, None), (addrs.1, addrs.2, requests, started, length), |severity, msg| {
+    fn log_framed(&self, config: &Config, (server, level): (&Server, &Level), addrs: &crate::h2::Addrs, fields: &crate::h2::Block, (started, (requests, length), logged): (crate::clock::Stamp, (u64, usize), (&Size, Option<Passed>))) {
+        self.log((server, level), logged, (addrs.1, addrs.2, requests, started, length), |severity, msg| {
             let Some(text) = crate::h2::request_text(fields) else { return };
             told(config, (&addrs.0, &addrs.1, &addrs.2), (&text, self.version), |r| log_lost(level, r, severity, msg));
         });
@@ -347,7 +347,6 @@ impl Direct {
         self.own_lengths & length_bit(name.len()) != 0 && among(&self.own, name)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn asking_h2(&self, fields: &crate::h2::Block, client: (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
         let (mut own, mut seen, mut count, mut cookies) = ([None; 4], 0u32, 0, 0);
         for (name, value) in fields.fields() {
@@ -436,7 +435,6 @@ impl Direct {
         Some(answer.len() - body)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn answered_h2<'a>(&self, answer: &'a [u8], to: &mut Vec<u8>) -> Option<(&'a [u8], Size)> {
         let mut text = crate::stream::buffer();
         let made = self.answered(answer, &mut text).and_then(|rest| {
@@ -901,7 +899,7 @@ impl Files {
 thread_local! { pub(crate) static TRIED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
 
 #[cfg(test)]
-thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
+thread_local! { pub(crate) static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
 
 pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> where 'a: 'b {
     let tls = match stream { Stream::Tcp(_) | Stream::Fresh(_) => false, Stream::Server(..) => true, _ => return None };
@@ -969,15 +967,46 @@ pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffer
     let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
     let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
     let (level, (answer, size)) = short.part((server, level), &mut asked, crate::h2::PIPE as u64, Short::over_h2, (Text::block_and_text, file))?;
-    asked.log_framed(config, (server, level), addrs, fields, (started, counted, &size));
+    asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, None)));
     Some((level.http2_chunk_size, answer))
+}
+
+pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize), gone: impl Future<Output = ()>) -> Result<(Vec<u8>, Vec<u8>), Option<(Box<Ahead>, crate::clock::Stamp)>> {
+    let started = crate::clock::Stamp::now();
+    let found = found_fields(config, (addrs.0, false), header_buffers, (fields.fields(), fields.bytes.len())).filter(|(server, ..)| http2(config, addrs.0, server));
+    let Some((server, level, Short::Proxy(direct), asked)) = found else { return Err(None) };
+    let (asked, up) = (Asked { tls: addrs.3.is_some(), ..asked }, &direct.up);
+    if !up.uncounted() { return Err(None) }
+    let mut text = crate::stream::buffer();
+    let written = direct.asking_h2(fields, (asked.host, &addrs.2.0, asked.tls), &mut text);
+    let (tag, held) = (level as *const Level as usize, up.held(0));
+    let conn = written.and_then(|()| up.take_for(&up.peers[0].addr, tag, false));
+    if written.is_none() || conn.is_none() && !up.crowded() {
+        recycle(text);
+        return Err(None)
+    }
+    let (wait, sized) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Cell::new(None));
+    let answered = |answer: &[u8], to: &mut Vec<u8>| {
+        let (body, size) = direct.answered_h2(answer, to)?;
+        let made = Made { status: size.status, rest: answer.len() - body.len(), body: body.len(), length: body.len(), more: None };
+        sized.set(Some(size));
+        Some(made)
+    };
+    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size), text, gone, answered, (|| true, || None)).await;
+    let Heard { busy: _busy, phase: _phase, made, text, answer, took, went, .. } = heard.map_err(|ahead| Some((ahead, started)))?;
+    let passed = Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] };
+    if let Some(size) = sized.take() { asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, Some(passed)))); }
+    let told = (text.to_vec(), answer[made.rest..].to_vec());
+    recycle(text);
+    recycle(answer);
+    Ok(told)
 }
 
 pub(crate) struct Streamed<'a, 'b> { pub ready: crate::h3::Ready, started: crate::clock::Stamp, server: &'a Server, level: &'a Level, asked: Asked<'b>, size: Size }
 
 impl Streamed<'_, '_> {
     pub(crate) fn log(&self, config: &Config, addrs: &crate::h2::Addrs, fields: &crate::h2::Block, counted: (u64, usize)) {
-        self.asked.log_framed(config, (self.server, self.level), addrs, fields, (self.started, counted, &self.size));
+        self.asked.log_framed(config, (self.server, self.level), addrs, fields, (self.started, counted, (&self.size, None)));
     }
 }
 
