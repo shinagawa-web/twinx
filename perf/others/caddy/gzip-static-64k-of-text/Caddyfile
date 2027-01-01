@@ -1,0 +1,18 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle /static/* {
+		root @prefix@/html
+		file_server {
+			precompressed gzip
+		}
+	}
+	handle {
+		respond 404
+	}
+}

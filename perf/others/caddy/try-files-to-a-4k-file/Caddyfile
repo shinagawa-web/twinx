@@ -1,0 +1,17 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle /none/* {
+		root @prefix@/html
+		try_files {path} /static/4k.bin =404
+		file_server
+	}
+	handle {
+		respond 404
+	}
+}

@@ -18,8 +18,8 @@ files	static 1m, 64 connections	yes	root and file_server (Vary: Accept-Encoding 
 files	static 4k	yes	root and file_server (Vary: Accept-Encoding and an ETag of its own kind are sent as well)	https://caddyserver.com/docs/caddyfile/directives/file_server
 files	try_files, to a 4k file	yes	try_files {path} /static/4k.bin =404, then file_server	https://caddyserver.com/docs/caddyfile/directives/try_files
 files	range, 4k of 1m	yes	root and file_server (ranges are answered with 206)	https://caddyserver.com/docs/caddyfile/directives/file_server
-files	304	yes	root and file_server (If-Modified-Since is answered by the Go library that file_server calls)	https://caddyserver.com/docs/caddyfile/directives/file_server
-files	gzip, 64k of text	yes	encode { gzip 1 } and file_server; text/* is in the default match. Set the level to 1 as nginx has it; the library is another, so the size differs a little	https://caddyserver.com/docs/caddyfile/directives/encode
+files	304	differs	root and file_server (If-Modified-Since is answered by the Go library that file_server calls), which sends no Last-Modified with a 304	https://caddyserver.com/docs/caddyfile/directives/file_server
+files	gzip, 64k of text	differs	encode { gzip 1 } and file_server, level 1 as nginx has it; the library is another, so the length differs: 13348 bytes, nginx's 14358	https://caddyserver.com/docs/caddyfile/directives/encode
 files	gunzip, 64k of text	no	No directive decompresses a .gz file for a client without gzip: file_server serves the uncompressed file beside it (and needs that to exist), which is static file work only	https://caddyserver.com/docs/caddyfile/directives/file_server
 files	gzip_static, 64k of text	yes	file_server { precompressed gzip }	https://caddyserver.com/docs/caddyfile/directives/file_server
 proxy	proxy, 64 connections	yes	reverse_proxy; kept connections per upstream 32 by default, as the default of nginx since 1.29.7	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy
