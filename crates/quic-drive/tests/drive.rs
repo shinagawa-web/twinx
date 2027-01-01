@@ -13,9 +13,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use quic_drive::{Clock, ConnectionError, Driver, Endpoint, EndpointConfig, Incoming, RecvMeta, ServerConfig, Socket, Transmit, VarInt, serve};
+use quic_drive::{
+    Clock, Connection, ConnectionError, Driver, Endpoint, EndpointConfig, Incoming, ReadError, RecvMeta, RecvStream, ResetError,
+    ServerConfig, Socket, StreamId, Transmit, VarInt, serve,
+};
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Event, TransportConfig};
+use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Dir, Event, StreamEvent, TransportConfig, WriteError};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -123,6 +126,7 @@ struct Client {
     quic: quinn_proto::Connection,
     connected: bool,
     lost: Option<ConnectionError>,
+    stopped: Vec<(StreamId, u64)>,
 }
 
 impl Client {
@@ -137,7 +141,7 @@ impl Client {
         let config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let mut endpoint = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (handle, quic) = endpoint.connect(now, config, server_addr(), "localhost").unwrap();
-        Client { addr: SocketAddr::new("192.0.2.2".parse().unwrap(), port), endpoint, handle, quic, connected: false, lost: None }
+        Client { addr: SocketAddr::new("192.0.2.2".parse().unwrap(), port), endpoint, handle, quic, connected: false, lost: None, stopped: Vec::new() }
     }
 
     fn drive(&mut self, now: Instant, wire: &RefCell<Wire>) -> bool {
@@ -162,6 +166,7 @@ impl Client {
             match event {
                 Event::Connected => self.connected = true,
                 Event::ConnectionLost { reason } => self.lost = Some(reason),
+                Event::Stream(StreamEvent::Stopped { id, error_code }) => self.stopped.push((id, error_code.into_inner())),
                 _ => {}
             }
         }
@@ -172,6 +177,25 @@ impl Client {
             data.clear();
         }
         moved
+    }
+
+    fn open(&mut self, dir: Dir) -> StreamId {
+        self.quic.streams().open(dir).unwrap()
+    }
+
+    fn write(&mut self, id: StreamId, data: &[u8]) -> usize {
+        match self.quic.send_stream(id).write(data) {
+            Ok(n) => n,
+            Err(WriteError::Blocked) => 0,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    fn send(&mut self, dir: Dir, data: &[u8]) -> StreamId {
+        let id = self.open(dir);
+        assert_eq!(self.write(id, data), data.len());
+        self.quic.send_stream(id).finish().unwrap();
+        id
     }
 }
 
@@ -191,6 +215,10 @@ fn cert() -> CertificateDer<'static> {
 }
 
 fn server_config() -> ServerConfig {
+    server_config_with(|_| {})
+}
+
+fn server_config_with(change: impl FnOnce(&mut TransportConfig)) -> ServerConfig {
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("key.pem")).unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -200,6 +228,7 @@ fn server_config() -> ServerConfig {
         .unwrap();
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(IDLE.try_into().unwrap()));
+    change(&mut transport);
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
     config.transport_config(Arc::new(transport));
     config
@@ -480,4 +509,241 @@ fn a_dropped_driver_ends_what_waits_for_it() {
     assert!(ready(endpoint.accept()).is_none());
     assert!(matches!(ready(connecting), Err(ConnectionError::TransportError(_))));
     assert!(waiting.accept().is_err());
+}
+
+fn connected(config: ServerConfig) -> (Endpoint, Connection, World) {
+    let (endpoint, mut world) = World::new(config, 1);
+    world.settle();
+    let connecting = next(&endpoint).accept().unwrap();
+    world.settle();
+    (endpoint, ready(connecting).unwrap(), world)
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+fn read_ready(recv: &mut RecvStream, into: &mut Vec<u8>) -> bool {
+    loop {
+        match poll(recv.read_chunk(usize::MAX, true)) {
+            Poll::Pending => return false,
+            Poll::Ready(Ok(None)) => return true,
+            Poll::Ready(Ok(Some(chunk))) => {
+                assert_eq!(chunk.offset, into.len() as u64);
+                into.extend_from_slice(&chunk.bytes);
+            }
+            Poll::Ready(Err(error)) => panic!("{error}"),
+        }
+    }
+}
+
+fn waiting<F: Future>(future: Pin<&mut F>) -> Arc<Wakes> {
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+    wakes
+}
+
+fn count(wakes: &Wakes) -> usize {
+    wakes.0.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_request_split_over_packets_is_read_whole_and_its_end_is_seen() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let request = pattern(8000);
+    let mut accept = Box::pin(connection.accept_bi());
+    let accepting = waiting(accept.as_mut());
+    let id = world.clients[0].open(Dir::Bi);
+    assert_eq!(world.clients[0].write(id, &request[..10]), 10);
+    world.settle();
+    assert_eq!(count(&accepting), 1);
+    let (send, mut recv) = ready(accept).unwrap();
+    assert_eq!((send.id(), recv.id()), (id, id));
+    let mut read = Vec::new();
+    assert!(!read_ready(&mut recv, &mut read));
+    assert_eq!(read, request[..10]);
+    let mut more = Box::pin(recv.read_chunk(100, true));
+    let reading = waiting(more.as_mut());
+    assert_eq!(world.clients[0].write(id, &request[10..]), request.len() - 10);
+    world.clients[0].quic.send_stream(id).finish().unwrap();
+    let now = world.time.now.get();
+    world.clients[0].drive(now, &world.wire);
+    assert!(world.wire.borrow().to_server.len() > 3);
+    world.settle();
+    assert_eq!(count(&reading), 1);
+    let chunk = ready(more).unwrap().unwrap();
+    assert_eq!((chunk.offset, chunk.bytes.len()), (10, 100));
+    read.extend_from_slice(&chunk.bytes);
+    assert!(read_ready(&mut recv, &mut read));
+    assert_eq!(read, request);
+    assert!(ready(recv.read_chunk(1, true)).unwrap().is_none());
+    drop(recv);
+    world.settle();
+    assert!(world.clients[0].stopped.is_empty());
+}
+
+#[test]
+fn a_reset_wakes_a_waiting_reader_with_its_code() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let ids = [world.clients[0].open(Dir::Bi), world.clients[0].open(Dir::Bi)];
+    for id in ids {
+        world.clients[0].write(id, b"part");
+    }
+    world.settle();
+    let (_, mut first) = ready(connection.accept_bi()).unwrap();
+    let (_, mut second) = ready(connection.accept_bi()).unwrap();
+    assert!(!read_ready(&mut first, &mut Vec::new()));
+    let mut read = Box::pin(first.read_chunk(usize::MAX, true));
+    let reading = waiting(read.as_mut());
+    let mut reset = Box::pin(second.received_reset());
+    let resetting = waiting(reset.as_mut());
+    for (id, code) in ids.into_iter().zip([7, 8]) {
+        world.clients[0].quic.send_stream(id).reset(VarInt::from_u32(code)).unwrap();
+    }
+    world.settle();
+    assert_eq!((count(&reading), count(&resetting)), (1, 1));
+    assert!(matches!(ready(read), Err(ReadError::Reset(code)) if code == VarInt::from_u32(7)));
+    assert_eq!(ready(first.received_reset()), Ok(Some(VarInt::from_u32(7))));
+    assert_eq!(ready(reset), Ok(Some(VarInt::from_u32(8))));
+    drop((first, second));
+    world.settle();
+    assert!(world.clients[0].stopped.is_empty());
+}
+
+#[test]
+fn a_stop_reaches_the_client_with_its_code() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let id = world.clients[0].open(Dir::Bi);
+    world.clients[0].write(id, b"part");
+    world.settle();
+    let (_, mut recv) = ready(connection.accept_bi()).unwrap();
+    recv.stop(VarInt::from_u32(9)).unwrap();
+    assert!(recv.stop(VarInt::from_u32(10)).is_err());
+    assert!(ready(recv.read_chunk(1, true)).unwrap().is_none());
+    drop(recv);
+    world.settle();
+    assert_eq!(world.clients[0].stopped, [(id, 9)]);
+}
+
+#[test]
+fn a_stream_dropped_unread_is_stopped() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let id = world.clients[0].open(Dir::Uni);
+    world.clients[0].write(id, b"part");
+    world.settle();
+    let recv = ready(connection.accept_uni()).unwrap();
+    assert_eq!(recv.id(), id);
+    world.settle();
+    assert!(world.clients[0].stopped.is_empty());
+    drop(recv);
+    world.settle();
+    assert_eq!(world.clients[0].stopped, [(id, 0)]);
+}
+
+#[test]
+fn more_than_the_windows_is_read_to_its_end() {
+    let (_endpoint, connection, mut world) = connected(server_config_with(|transport| {
+        transport.stream_receive_window(VarInt::from_u32(10_000)).receive_window(VarInt::from_u32(15_000));
+    }));
+    let body = pattern(200_000);
+    let id = world.clients[0].open(Dir::Bi);
+    let mut sent = world.clients[0].write(id, &body);
+    assert_eq!(sent, 10_000);
+    world.settle();
+    assert_eq!(world.clients[0].write(id, &body[sent..]), 0);
+    let (_, mut recv) = ready(connection.accept_bi()).unwrap();
+    let mut read = Vec::new();
+    let mut ended = false;
+    for _ in 0..200 {
+        ended = read_ready(&mut recv, &mut read);
+        if ended {
+            break;
+        }
+        world.settle();
+        let more = world.clients[0].write(id, &body[sent..]);
+        sent += more;
+        if more > 0 && sent == body.len() {
+            world.clients[0].quic.send_stream(id).finish().unwrap();
+        }
+        world.settle();
+    }
+    assert!(ended);
+    assert!(read == body);
+}
+
+#[test]
+fn streams_are_accepted_in_order_and_read_in_any_order() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let bodies: Vec<_> = (0..5).map(|i| vec![i; 3000]).collect();
+    let ids: Vec<_> = bodies.iter().map(|body| world.clients[0].send(Dir::Bi, body)).collect();
+    let uni = world.clients[0].send(Dir::Uni, b"control");
+    world.settle();
+    let mut streams: Vec<_> = ids.iter().map(|_| ready(connection.accept_bi()).unwrap().1).collect();
+    assert!(poll(connection.accept_bi()).is_pending());
+    assert_eq!(streams.iter().map(RecvStream::id).collect::<Vec<_>>(), ids);
+    for (recv, body) in streams.iter_mut().zip(&bodies).rev() {
+        let mut read = Vec::new();
+        assert!(read_ready(recv, &mut read));
+        assert_eq!(&read, body);
+    }
+    let mut control = ready(connection.accept_uni()).unwrap();
+    assert_eq!(control.id(), uni);
+    let mut read = Vec::new();
+    assert!(read_ready(&mut control, &mut read));
+    assert_eq!(read, b"control");
+}
+
+#[test]
+fn a_stream_read_to_its_end_makes_room_for_another() {
+    let (_endpoint, connection, mut world) = connected(server_config_with(|transport| {
+        transport.max_concurrent_uni_streams(VarInt::from_u32(2));
+    }));
+    for _ in 0..10 {
+        world.clients[0].send(Dir::Uni, b"first");
+        world.clients[0].send(Dir::Uni, b"second");
+        assert!(world.clients[0].quic.streams().open(Dir::Uni).is_none());
+        world.settle();
+        for expected in [&b"first"[..], b"second"] {
+            let mut recv = ready(connection.accept_uni()).unwrap();
+            let mut read = Vec::new();
+            assert!(read_ready(&mut recv, &mut read));
+            assert_eq!(read, expected);
+        }
+        world.settle();
+    }
+}
+
+#[test]
+fn a_lost_connection_wakes_what_waits_for_streams_with_the_error() {
+    for by_driver in [false, true] {
+        let (_endpoint, connection, mut world) = connected(server_config());
+        for _ in 0..2 {
+            let id = world.clients[0].open(Dir::Bi);
+            world.clients[0].write(id, b"part");
+        }
+        world.settle();
+        let (_, mut first) = ready(connection.accept_bi()).unwrap();
+        let (_, mut second) = ready(connection.accept_bi()).unwrap();
+        assert!(!read_ready(&mut first, &mut Vec::new()));
+        let mut read = Box::pin(first.read_chunk(usize::MAX, true));
+        let mut reset = Box::pin(second.received_reset());
+        let mut bi = Box::pin(connection.accept_bi());
+        let mut uni = Box::pin(connection.accept_uni());
+        let wakes = [waiting(read.as_mut()), waiting(reset.as_mut()), waiting(bi.as_mut()), waiting(uni.as_mut())];
+        if by_driver {
+            drop(world);
+        } else {
+            let now = world.time.now.get();
+            world.clients[0].quic.close(now, VarInt::from_u32(3), (&b"gone"[..]).into());
+            world.settle();
+        }
+        assert!(wakes.iter().all(|w| count(w) == 1));
+        let error = connection.close_reason().unwrap();
+        assert_eq!(matches!(error, ConnectionError::ApplicationClosed(_)), !by_driver);
+        assert_eq!(ready(read).err(), Some(ReadError::ConnectionLost(error.clone())));
+        assert_eq!(ready(reset), Err(ResetError::ConnectionLost(error.clone())));
+        assert_eq!(ready(bi).err(), Some(error.clone()));
+        assert_eq!(ready(uni).err(), Some(error));
+    }
 }

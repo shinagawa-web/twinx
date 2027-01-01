@@ -3,6 +3,7 @@ mod driver;
 mod endpoint;
 mod limiter;
 mod shared;
+mod stream;
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -12,8 +13,9 @@ use std::time::Instant;
 pub use connection::{Connecting, Connection};
 pub use driver::{Driver, serve};
 pub use endpoint::{Endpoint, Incoming};
-pub use quinn_proto::{ConnectionError, EndpointConfig, ServerConfig, VarInt};
+pub use quinn_proto::{Chunk, ClosedStream, ConnectionError, EndpointConfig, ServerConfig, StreamId, VarInt};
 pub use quinn_udp::{BATCH_SIZE, EcnCodepoint, RecvMeta, Transmit};
+pub use stream::{ReadError, RecvStream, ResetError, SendStream};
 
 pub trait Socket {
     fn poll_recv(&mut self, cx: &mut Context, bufs: &mut [IoSliceMut], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>>;

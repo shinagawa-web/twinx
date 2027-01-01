@@ -4,9 +4,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use quinn_proto::{ConnectionError, VarInt};
+use quinn_proto::{ConnectionError, Dir, StreamId, VarInt};
 
 use crate::shared::ConnRef;
+use crate::stream::{RecvStream, SendStream};
 
 pub struct Connecting(pub(crate) ConnRef);
 
@@ -33,6 +34,31 @@ pub struct Connection(pub(crate) ConnRef);
 impl Connection {
     pub fn remote_address(&self) -> SocketAddr {
         self.0.conn.borrow().quic.remote_address()
+    }
+
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), ConnectionError> {
+        let id = self.accept(Dir::Bi).await?;
+        Ok((SendStream::new(self.0.clone(), id), RecvStream::new(self.0.clone(), id)))
+    }
+
+    pub async fn accept_uni(&self) -> Result<RecvStream, ConnectionError> {
+        let id = self.accept(Dir::Uni).await?;
+        Ok(RecvStream::new(self.0.clone(), id))
+    }
+
+    async fn accept(&self, dir: Dir) -> Result<StreamId, ConnectionError> {
+        poll_fn(|cx| {
+            let mut conn = self.0.conn.borrow_mut();
+            if let Some(id) = conn.quic.streams().accept(dir) {
+                return Poll::Ready(Ok(id));
+            }
+            if let Some(error) = &conn.error {
+                return Poll::Ready(Err(error.clone()));
+            }
+            conn.opened[dir as usize].register(cx);
+            Poll::Pending
+        })
+        .await
     }
 
     pub fn close(&self, code: VarInt, reason: &[u8]) {

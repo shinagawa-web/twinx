@@ -1,11 +1,11 @@
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::task::{Context, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
-use quinn_proto::{ConnectionError, ConnectionHandle, Event, TransportError, TransportErrorCode, VarInt};
+use quinn_proto::{ConnectionError, ConnectionHandle, Event, StreamEvent, StreamId, TransportError, TransportErrorCode, VarInt};
 
 use crate::Clock;
 
@@ -29,6 +29,8 @@ pub(crate) struct Conn {
     pub(crate) error: Option<ConnectionError>,
     pub(crate) connecting: Wakers,
     pub(crate) closed: Wakers,
+    pub(crate) opened: [Wakers; 2],
+    pub(crate) readers: HashMap<StreamId, Waker>,
     handles: usize,
 }
 
@@ -41,6 +43,8 @@ impl Conn {
                     wakes.append(&mut self.connecting.0);
                 }
                 Event::ConnectionLost { reason } => self.fail(reason, wakes),
+                Event::Stream(StreamEvent::Opened { dir }) => wakes.append(&mut self.opened[dir as usize].0),
+                Event::Stream(StreamEvent::Readable { id }) => wakes.extend(self.readers.remove(&id)),
                 _ => {}
             }
         }
@@ -50,6 +54,10 @@ impl Conn {
         self.error.get_or_insert(reason);
         wakes.append(&mut self.connecting.0);
         wakes.append(&mut self.closed.0);
+        for opened in &mut self.opened {
+            wakes.append(&mut opened.0);
+        }
+        wakes.extend(self.readers.drain().map(|(_, waker)| waker));
     }
 }
 
@@ -109,6 +117,8 @@ impl State {
             error: None,
             connecting: Wakers::default(),
             closed: Wakers::default(),
+            opened: Default::default(),
+            readers: HashMap::new(),
             handles: 0,
         }));
         if self.conns.len() <= handle.0 {
@@ -132,6 +142,13 @@ impl State {
         if !conn.queued {
             conn.queued = true;
             self.queue.push_back(conn.handle.0);
+        }
+    }
+
+    pub(crate) fn transmit(&mut self, conn: &mut Conn) {
+        if conn.error.is_none() {
+            self.enqueue(conn);
+            self.wake_driver();
         }
     }
 
@@ -219,9 +236,12 @@ impl ConnRef {
         ConnRef { shared, conn }
     }
 
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut State, &mut Conn) -> T) -> T {
+        self.shared.with(|state| f(state, &mut self.conn.borrow_mut()))
+    }
+
     pub(crate) fn close(&self, code: VarInt, reason: Bytes) {
-        self.shared.with(|state| {
-            let conn = &mut *self.conn.borrow_mut();
+        self.with(|state, conn| {
             if conn.error.is_some() {
                 return;
             }
