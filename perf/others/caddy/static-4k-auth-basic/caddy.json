@@ -1,0 +1,130 @@
+{
+  "admin": {
+    "disabled": true,
+    "config": {
+      "persist": false
+    }
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "listen": [
+            "127.0.0.1:@port@"
+          ],
+          "routes": [
+            {
+              "handle": [
+                {
+                  "handler": "authentication",
+                  "providers": {
+                    "http_basic": {
+                      "accounts": [
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user0"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user1"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user2"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user3"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user4"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user5"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user6"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user7"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user8"
+                        },
+                        {
+                          "password": "$2a$04$lYsohmA.2x79TWilapXTZuRL45UXDeNQ5aEpJxZdZqlB2381nEp/G",
+                          "username": "user9"
+                        }
+                      ],
+                      "hash": {
+                        "algorithm": "bcrypt"
+                      },
+                      "realm": "closed"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "group": "group2",
+              "match": [
+                {
+                  "path": [
+                    "/static/*"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "subroute",
+                  "routes": [
+                    {
+                      "handle": [
+                        {
+                          "handler": "vars",
+                          "root": "@prefix@/html"
+                        },
+                        {
+                          "handler": "file_server",
+                          "hide": [
+                            "/tmp/Caddyfile"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "group": "group2",
+              "handle": [
+                {
+                  "handler": "subroute",
+                  "routes": [
+                    {
+                      "handle": [
+                        {
+                          "handler": "static_response",
+                          "status_code": 404
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "automatic_https": {
+            "disable": true
+          }
+        }
+      }
+    }
+  }
+}

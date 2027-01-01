@@ -1,0 +1,16 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		trusted_proxies static 127.0.0.1/32 10.0.0.0/8
+		trusted_proxies_strict
+	}
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	header X-Client {client_ip}
+	respond "ok
+" 200
+}

@@ -1,0 +1,48 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	route {
+		header -Via
+		reverse_proxy 127.0.0.1:8090 {
+			method HEAD
+			rewrite /vary?
+			@good status 2xx
+			handle_response @good {
+				header X-Checked {rp.header.Vary}
+			}
+			@refused status 401 403
+			handle_response @refused {
+				respond "" {rp.status_code}
+			}
+			handle_response {
+				respond 500
+			}
+			header_up Host backend
+			header_up X-Original-URI {http.request.orig_uri}
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+		reverse_proxy 127.0.0.1:8090 {
+			header_up Host backend
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}
