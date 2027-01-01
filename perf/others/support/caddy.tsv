@@ -86,7 +86,7 @@ memory	static 10m, 50 slow readers	yes	root and file_server (Vary: Accept-Encodi
 memory	proxied 10m, 50 slow readers	differs	reverse_proxy: the upstream is read at the pace of the client, or wholly into memory with response_buffers; nginx reads ahead into a temporary file, for which there is no counterpart	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
 memory	TLS, static 10m, 50 slow readers	yes	tls c.pem k.pem, root and file_server	https://caddyserver.com/docs/caddyfile/directives/tls
 memory	HTTP/2, static 10m, 50 slow readers	yes	tls c.pem k.pem (HTTP/2 is on by default) and root and file_server	https://caddyserver.com/docs/caddyfile/options#protocols
-memory	10m uploads, 50 slow senders	differs	reverse_proxy: passed on as it comes, or read first into memory with request_buffers; nginx writes the body to a temporary file first, for which there is no counterpart	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
+memory	10m uploads, 50 slow senders	differs	reverse_proxy with request_buffers unlimited: the body is read first into memory; nginx writes it to a temporary file, for which there is no counterpart	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
 memory	10m uploads, 50 slow senders, proxy_request_buffering off	yes	reverse_proxy (request_buffers not set)	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
 memory	1000 idle connections	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
 memory	TLS, 1000 idle connections	yes	tls c.pem k.pem and handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/tls
