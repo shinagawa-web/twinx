@@ -74,7 +74,7 @@ jobs:
             exit 1
           fi
 
-      - name: Refuse a vendored crate with a published advisory that its PATCH.md does not name
+      - name: Refuse a crate with an advisory in RustSec, and a vendored one with an advisory there or at GitHub that its PATCH.md does not name
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}

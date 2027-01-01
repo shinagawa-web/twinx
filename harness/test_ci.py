@@ -1902,13 +1902,24 @@ class VendoredPatchTests(unittest.TestCase):
 class VendoredAdvisories(unittest.TestCase):
     ADVISORY = {"ghsa_id": "GHSA-aaaa-bbbb-cccc", "severity": "high", "summary": "a panic"}
 
-    def check(self, answer, patch="", status=0, message=""):
+    RUSTSEC = {"id": "RUSTSEC-2026-0001", "package": "own", "aliases": ["GHSA-dddd-eeee-ffff", "CVE-2026-1234"]}
+    NO_LOCKED = "Cargo.lock: 1 crates from a registry, 0 advisories found\n"
+
+    def check(self, answer="[]", patch="", status=0, message="", advisories=(), fetch=0):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             crate = tmp / "vendor" / "own"
             crate.mkdir(parents=True)
             (crate / "Cargo.toml").write_text('[package]\nname = "own"\nversion = "1.2.3"\n')
             (crate / "PATCH.md").write_text(patch)
+            (tmp / "Cargo.lock").write_text('[[package]]\nname = "own"\nversion = "1.2.3"\n'
+                                            '[[package]]\nname = "dep"\nversion = "0.4.5"\nsource = "registry"\n')
+            for about, versions in (({"id": "RUSTSEC-2020-0001", "package": "other"}, {}), *advisories):
+                folder = tmp / "database" / "crates" / about["package"]
+                folder.mkdir(parents=True, exist_ok=True)
+                lines = ["[advisory]", *[f"{k} = {json.dumps(v)}" for k, v in about.items()],
+                         "[versions]", *[f"{k} = {json.dumps(v)}" for k, v in versions.items()]]
+                (folder / f"{about['id']}.md").write_text("\n".join(["```toml", *lines, "```", "", "# a leak", ""]))
             (tmp / "harness").mkdir()
             script = shutil.copy(vendored_advisories.__file__, tmp / "harness")
             (tmp / "answer").write_text(answer)
@@ -1918,35 +1929,94 @@ class VendoredAdvisories(unittest.TestCase):
             gh.write_text(f'#!/bin/sh\necho "$@" > {tmp}/asked\ncat {tmp}/answer\n'
                           f'cat {tmp}/message >&2\nexit {status}\n')
             gh.chmod(0o755)
+            git = tmp / "bin" / "git"
+            git.write_text(f'#!/bin/sh\necho "$@" > {tmp}/cloned\n[ {fetch} = 0 ] || {{ echo "no route" >&2; exit {fetch}; }}\n'
+                           f'for last; do :; done\ncp -r {tmp}/database/. "$last"\n')
+            git.chmod(0o755)
             done = subprocess.run([sys.executable, script], capture_output=True, text=True,
                                   env={**os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}"})
-            asked = (tmp / "asked").read_text()
+            cloned = (tmp / "cloned").read_text()
+            asked = (tmp / "asked").read_text() if (tmp / "asked").exists() else None
+        self.assertIn(" https://github.com/RustSec/advisory-db ", cloned)
+        if fetch:
+            return done
         self.assertTrue(asked.startswith("api advisories?ecosystem=rust&affects=own@1.2.3"), asked)
         return done
 
     def test_none_passes_with_one_line(self):
         done = self.check("[]")
-        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 0 advisories found, 0 named in PATCH.md\n"))
+        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 0 advisories found, 0 named in PATCH.md\n" + self.NO_LOCKED))
 
     def test_one_not_named_fails(self):
         done = self.check(json.dumps([self.ADVISORY]), "GHSA-aaaa-bbbb-dddd")
-        self.assertEqual((done.returncode, done.stdout), (1, "own 1.2.3: GHSA-aaaa-bbbb-cccc high a panic\n"))
+        self.assertEqual((done.returncode, done.stdout), (1, "own 1.2.3: GHSA-aaaa-bbbb-cccc high a panic\n" + self.NO_LOCKED))
 
     def test_one_named_in_patch_md_passes(self):
         done = self.check(json.dumps([self.ADVISORY]), "Fixes GHSA-aaaa-bbbb-cccc.")
-        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 1 advisories found, 1 named in PATCH.md\n"))
+        self.assertEqual((done.returncode, done.stdout), (0, "own 1.2.3: 1 advisories found, 1 named in PATCH.md\n" + self.NO_LOCKED))
 
     def test_a_failed_request_fails_with_its_message(self):
         done = self.check("[]", status=1, message="gh: Forbidden (HTTP 403)")
-        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertEqual((done.returncode, done.stdout), (1, self.NO_LOCKED))
         self.assertIn("gh: Forbidden (HTTP 403)", done.stderr)
 
     def test_an_answer_that_is_not_a_json_list_fails(self):
         for answer in ("<html></html>", "", '{"message": "Not Found"}'):
             with self.subTest(answer=answer):
                 done = self.check(answer)
-                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertEqual((done.returncode, done.stdout), (1, self.NO_LOCKED))
                 self.assertIn("the answer is not", done.stderr)
+
+    def test_one_only_in_rustsec_fails_unless_patch_md_names_it(self):
+        advisories = [(self.RUSTSEC, {"patched": [">= 1.2.4"], "unaffected": ["< 1.0.0"]})]
+        done = self.check(advisories=advisories, patch="CVE-2026-12345, RUSTSEC-2026-0002")
+        self.assertEqual((done.returncode, done.stdout), (1, "own 1.2.3: RUSTSEC-2026-0001 a leak\n" + self.NO_LOCKED))
+        for name in (self.RUSTSEC["id"], *self.RUSTSEC["aliases"]):
+            with self.subTest(name=name):
+                done = self.check(advisories=advisories, patch=f"Fixes {name}.")
+                self.assertEqual((done.returncode, done.stdout),
+                                 (0, "own 1.2.3: 1 advisories found, 1 named in PATCH.md\n" + self.NO_LOCKED))
+
+    def test_one_in_both_lists_counts_once_and_takes_any_of_its_names(self):
+        answer = json.dumps([{**self.ADVISORY, "ghsa_id": "GHSA-dddd-eeee-ffff", "cve_id": None}])
+        for versions in ({"patched": []}, {"patched": [">= 1.2.3"]}):
+            with self.subTest(versions=versions):
+                done = self.check(answer, "RUSTSEC-2026-0001", advisories=[(self.RUSTSEC, versions)])
+                self.assertEqual((done.returncode, done.stdout),
+                                 (0, "own 1.2.3: 1 advisories found, 1 named in PATCH.md\n" + self.NO_LOCKED))
+
+    def test_withdrawn_unmaintained_notice_and_patched_ones_pass(self):
+        for about, versions, code in (({"withdrawn": "2026-02-03"}, {}, 0), ({"informational": "unmaintained"}, {}, 0),
+                                      ({"informational": "notice"}, {}, 0), ({"informational": "unsound"}, {}, 1),
+                                      ({}, {"patched": ["^1.2.3"]}, 0), ({}, {"unaffected": ["< 1.3"]}, 0), ({}, {}, 1)):
+            with self.subTest(about=about, versions=versions):
+                done = self.check(advisories=[({**self.RUSTSEC, **about}, versions)])
+                self.assertEqual(done.returncode, code, done.stderr)
+
+    def test_one_for_a_crate_of_cargo_lock_fails(self):
+        done = self.check(advisories=[({**self.RUSTSEC, "package": "dep"}, {"patched": [">= 0.4.6"]})], patch="RUSTSEC-2026-0001")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("dep 0.4.5: RUSTSEC-2026-0001 a leak\n", done.stdout)
+
+    def test_a_failed_fetch_or_an_advisory_that_cannot_be_read_fails(self):
+        done = self.check(fetch=128)
+        self.assertEqual((done.returncode, done.stdout), (1, ""))
+        self.assertIn("cannot be fetched: no route", done.stderr)
+        for package in ("own", "dep"):
+            with self.subTest(package=package):
+                done = self.check(advisories=[({**self.RUSTSEC, "package": package}, {"patched": ["newer"]})])
+                self.assertEqual(done.returncode, 1)
+                self.assertIn("RUSTSEC-2026-0001.md cannot be read", done.stderr)
+
+    def test_version_requirements(self):
+        for version, requirement, expected in (
+                ("1.2.3", ">= 1.2.3, < 1.3.0", True), ("1.3.0", ">= 1.2.3, < 1.3.0", False), ("1.10.0", "> 1.9.0", True),
+                ("1.2.3", "1.2.0", True), ("2.0.0", "^1.2.0", False), ("0.4.5", "^0.4.1", True), ("0.5.0", "^0.4.1", False),
+                ("0.0.4", "^0.0.3", False), ("1.2.9", "~1.2.3", True), ("1.3.0", "~1.2.3", False), ("1.2.3", "= 1.2.3", True),
+                ("1.9.0", "> 1", False), ("2.0.0", "> 1", True), ("1.9.0", "<= 1", True), ("1.0.0-rc.2", "< 1.0.0", True),
+                ("1.0.0-rc.10", "> 1.0.0-rc.9", True), ("1.0.0-pre", ">= 1.0.0", False), ("1.0.0+wasi", "<= 1.0.0", True)):
+            with self.subTest(version=version, requirement=requirement):
+                self.assertEqual(vendored_advisories.matches(version, requirement), expected)
 
     def test_the_release_runs_it_before_the_builds(self):
         workflow = (run_tests.REPO / ".github" / "workflows" / "release.yml").read_text()

@@ -5,8 +5,8 @@ Upstream: quinn 0.11.12 from crates.io
 Every file here but this one is the published crate, byte for byte, except the
 changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`,
 with the patched quinn-proto in `vendor/quinn-proto`.
-When a published advisory is fixed in this copy, its GHSA id is written in this
-file, because `harness/vendored_advisories.py` stops a release on any other one.
+When a published advisory is fixed in this copy, its RUSTSEC, GHSA or CVE id is
+written in this file, because `harness/vendored_advisories.py` stops a release on any other one.
 
 ## Change 1: a stream read to its end leaves the waiting readers (#3557)
 
