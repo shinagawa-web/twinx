@@ -36,6 +36,8 @@ jobs:
       PROFILE: ${{ fromJSON(inputs.what).profile }}
       OTHERS: ${{ fromJSON(inputs.what).others }}
       BUILT: ${{ fromJSON(inputs.what).built }}
+      CALLS: ${{ fromJSON(inputs.what).calls }}
+      MTUS: ${{ fromJSON(inputs.what).mtus }}
     steps:
       - name: Go on only on the wanted CPU model
         id: cpu
@@ -87,9 +89,21 @@ jobs:
             pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
           fi
           for o in $OTHERS; do pick+=(--other "$o"); done
-          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${BASE:+--base "$BASE"} ${PROFILE:+--profile}
-          mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
-          [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/
+          out=perf/work/binary/aarch64
+          if [ -n "$MTUS" ]; then
+            for mtu in $MTUS; do
+              to=part/mtu-$mtu; mkdir -p "$to"
+              perf/run.sh "${what[@]}" "${pick[@]}" --profile --mtu "$mtu"
+              cp "$out/scenarios.json" "$out/out/loopback.txt" "$to/"
+              cp -r "$out/out/profile" "$to/"
+              perf/run.sh "${what[@]}" "${pick[@]}" --quick --mtu "$mtu" --packets
+              cp "$out/out/packets.json" "$to/"
+            done
+          else
+            perf/run.sh "${what[@]}" "${pick[@]}" --profile ${CALLS:+--calls}
+            mkdir -p part && cp -r "$out/out/profile" part/
+            [ -n "$CALLS" ] || cp "$out/scenarios.json" part/
+          fi
 
       - uses: actions/cache/save@v6
         if: >-
@@ -101,7 +115,7 @@ jobs:
           key: perf-build-${{ runner.arch }}-${{ steps.rust.outputs.digest }}-${{ hashFiles('perf/work/*/*/src-twinx-built/Cargo.lock') }}
 
       - uses: actions/upload-artifact@v7
-        if: steps.cpu.outputs.measured == 'true'
+        if: ${{ !cancelled() && steps.cpu.outputs.measured == 'true' }}
         with:
           name: part-${{ inputs.group }}
           path: part/

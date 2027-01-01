@@ -19,7 +19,7 @@ SCENARIOS = [
      "expect": {**OK2, "length": 100}},
     {"feature": "HTTP/2, without a limit of requests on a connection", "name": "HTTP/2, proxied, 32 streams on each of 8 connections", "tool": "h2load",
      "connections": 8, "streams": 32, "path": "/proxy", "listen": "ssl",
-     "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; }}",
+     "http": f"upstream backend {{ server 127.0.0.1:{BACKEND}; keepalive 256; }}",
      "server": H2 + UNLIMITED + "location / { proxy_pass http://backend; }", "accepts": BACKEND,
      "expect": {**OK2, "length": 100}},
     {"feature": "HTTP/2, without a limit of requests on a connection", "name": "HTTP/2, 18 headers in full, 32 streams on each of 8 connections",

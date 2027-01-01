@@ -41,6 +41,7 @@ else
   shift
 fi
 tag=$name group= named= base= rest=()
+export PERF_MTU= PERF_PACKETS=
 while [ $# -gt 0 ]; do
   case "$1" in
     --base)
@@ -49,6 +50,10 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --group) group=${2:?--group takes a group}; rest+=(--group "$group"); shift 2 ;;
     --scenario) named=scenarios; rest+=(--scenario "${2:?--scenario takes the name of a scenario}"); shift 2 ;;
+    --mtu)
+      [[ "${2:?--mtu takes a number of bytes}" =~ ^[0-9]+$ ]] || { echo "not a number of bytes: $2" >&2; exit 2; }
+      PERF_MTU=$2; shift 2 ;;
+    --packets) PERF_PACKETS=1; shift ;;
     --other)
       [[ "${2:?--other takes a server of perf/others/}" =~ ^[a-z0-9-]+$ && -f "$(dirname "$0")/others/$2/server.json" ]] ||
         { echo "not a server of perf/others/: $2" >&2; exit 2; }
@@ -186,13 +191,32 @@ done
 caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON --cap-add SYS_PTRACE); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
-exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
+sysctls=(--sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1)
+network=(--network none "${sysctls[@]}")
+if [ -n "$PERF_MTU" ]; then
+  trap "docker rm -f twinx-perf-net twinx-perf-packets >/dev/null 2>&1 || true" EXIT
+  docker run -d --name twinx-perf-net "${network[@]}" --cap-drop ALL "$image" sleep infinity >/dev/null
+  network=(--network container:twinx-perf-net)
+  docker run --rm "${network[@]}" --user 0 --cap-drop ALL --cap-add NET_ADMIN "$image" \
+    sh -c "ip link set lo mtu $PERF_MTU && ip link show lo" | tee "$work/out/loopback.txt"
+  grep -q " mtu $PERF_MTU " "$work/out/loopback.txt"
+fi
+if [ -n "$PERF_PACKETS" ]; then
+  docker run -d --name twinx-perf-packets "${network[@]}" --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW "$image" \
+    taskset -c "$(($(nproc) - 1))" python3 /perf/packets.py nginx=8080 twinx=8082 h2o=8140 >/dev/null
+  for _ in $(seq 50); do docker logs twinx-perf-packets 2>&1 | grep -q listening && break; sleep 0.1; done
+fi
+docker run --rm "${network[@]}" --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
-  --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.ip_local_reserved_ports="$reserved_ports" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \
   "${mounts[@]}" -v "$PWD/$work/out:/results" \
   "$image" python3 /perf/bench.py "${servers[@]}" \
   --tag "$name" --out "/results/$name.json" "$@"
+if [ -n "$PERF_PACKETS" ]; then
+  docker stop -t 30 twinx-perf-packets >/dev/null
+  docker logs twinx-perf-packets 2>"$work/out/packets.log" >"$work/out/packets.json"
+  cat "$work/out/packets.log"; python3 -m json.tool "$work/out/packets.json" >/dev/null
+fi
 '
 
 if [ "$(uname -s)" = Darwin ]; then

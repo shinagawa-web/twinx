@@ -954,7 +954,9 @@ def main():
     parser.add_argument("--quick", action="store_true", help="one short round, to try things out")
     parser.add_argument("--profile", action="store_true", help="a round of each server alone in each scenario under perf record and "
                         "another under strace, not measured, their results written to profile/ beside --out")
+    parser.add_argument("--calls", action="store_true", help="with --profile, only the run under strace, after one short round")
     args = parser.parse_args()
+    args.quick = args.quick or args.calls
     unknown = sorted(set(args.scenario or []) - {q["name"] for q in SCENARIOS})
     if unknown:
         raise SystemExit("no such scenario: " + "; ".join(unknown))
@@ -1151,7 +1153,8 @@ def main():
         s = servers[name]
         if q["kind"] in ("load", "slow", "beside"):
             load(s.port, q, warmup, load_cpu)
-        profiles.record(path, title, s.pids(), WORK, lambda: run(s, PROFILE_SECONDS))
+        if not args.calls:
+            profiles.record(path, title, s.pids(), WORK, lambda: run(s, PROFILE_SECONDS))
         profiles.trace(path, title, s.pids(), WORK, s.port, lambda: run(s, TRACE_SECONDS))
         stop(name)
 

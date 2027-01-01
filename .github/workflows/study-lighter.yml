@@ -14,8 +14,6 @@ concurrency:
 jobs:
   built:
     runs-on: ubuntu-24.04
-    outputs:
-      what: ${{ steps.what.outputs.what }}
     steps:
       - name: Take the twinx main that the comparison measured, built with PGO
         uses: actions/download-artifact@v8
@@ -39,51 +37,84 @@ jobs:
           path: dist/twinx
           if-no-files-found: error
 
-      - name: Name the scenarios and the servers
-        id: what
-        run: |
-          jq -nc '{
-            cpu: "0xd84",
-            built: "main of run 53070014586, built with PGO",
-            others: "h2o",
-            profile: "true",
-            names: ([
-              "proxy, 1m answer, proxy_buffering off",
-              "proxy, 1m answer",
-              "index, alias, if and expires",
-              "try_files, to a 4k file",
-              "HTTP/2, proxied, 32 streams on each of 8 connections",
-              "HTTP/2, static 1m, 8 streams on each of 8 connections",
-              "TLS, static 1m",
-              "HTTP/3, static 1m with quic_gso, 8 streams on each of 8 connections"
-            ] | tojson)
-          } | "what=\(tojson)"' -r | tee -a "$GITHUB_OUTPUT"
-
-  profile:
+  http2:
     needs: built
     uses: ./.github/workflows/perf-group.yml
     with:
-      group: scenarios
-      what: ${{ needs.built.outputs.what }}
+      group: http2-keepalive-256
+      what: |
+        {
+          "cpu": "0xd84",
+          "built": "main of run 53070014586, built with PGO",
+          "others": "h2o",
+          "profile": "true",
+          "names": "[\"HTTP/2, proxied, 32 streams on each of 8 connections\"]"
+        }
+
+  http3:
+    needs: built
+    uses: ./.github/workflows/perf-group.yml
+    with:
+      group: http3-mtu
+      what: |
+        {
+          "cpu": "0xd84",
+          "built": "main of run 53070014586, built with PGO",
+          "others": "h2o",
+          "profile": "true",
+          "names": "[\"HTTP/3, static 1m with quic_gso, 8 streams on each of 8 connections\"]",
+          "mtus": "65536 1500"
+        }
+
+  buffering-off:
+    needs: built
+    uses: ./.github/workflows/perf-group.yml
+    with:
+      group: buffering-off-calls
+      what: |
+        {
+          "cpu": "0xd84",
+          "built": "main of run 53070014586, built with PGO",
+          "others": "haproxy envoy caddy traefik pingora",
+          "profile": "true",
+          "names": "[\"proxy, 1m answer, proxy_buffering off\"]",
+          "calls": "true"
+        }
 
   check:
-    needs: profile
+    needs: [http2, http3, buffering-off]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: part-scenarios
-          path: part
+          pattern: part-*
+          path: parts
 
-      - name: Print the profiles and check that none is missing
+      - name: Print the results and check that none is missing
         run: |
-          cat part/profile/symbols-installed.txt
-          find part/profile -name '*.txt' -path '*/*/*/*' | sort | while IFS= read -r f; do
-            echo "::group::${f#part/profile/}"; cat "$f"; echo "::endgroup::"
+          cd parts
+          find . -name '*.txt' -o -name packets.json | sort | while IFS= read -r f; do
+            echo "::group::$f"; cat "$f"; echo "::endgroup::"
           done
-          for kind in symbols.json syscalls.json; do
-            n=$(find part/profile -name "*.$kind" | wc -l)
-            echo "$n of 24 $kind"
-            [ "$n" -eq 24 ] || { echo "::error::$n of 24 $kind"; missing=1; }
+          missing=
+          want() {
+            n=$(find "$1" -name "$2" 2>/dev/null | wc -l)
+            echo "$1: $n of $3 $2"
+            [ "$n" -eq "$3" ] || { echo "::error::$1: $n of $3 $2"; missing=1; }
+          }
+          want part-http2-keepalive-256 '*.syscalls.json' 3
+          want part-http2-keepalive-256 scenarios.json 1
+          want part-http3-mtu '*.syscalls.json' 6
+          want part-http3-mtu packets.json 2
+          want part-http3-mtu scenarios.json 2
+          for s in haproxy envoy caddy traefik pingora; do want part-buffering-off-calls "$s.syscalls.json" 1; done
+          for f in $(find part-http2-keepalive-256 -name '*.syscalls.json'); do
+            n=$(jq '[.calls[] | select(.call == "connect") | .per_request] | add // 0' "$f")
+            echo "$f: $n connect per request"
+            jq -en "$n < 0.05" >/dev/null || { echo "::error::$f: $n connect per request"; missing=1; }
           done
-          [ -z "${missing:-}" ]
+          for f in $(find part-http3-mtu -name packets.json); do
+            jq -e 'all(.servers[]; .packets > 0)' "$f" >/dev/null || { echo "::error::$f: a server with no packets"; missing=1; }
+          done
+          [ -z "$missing" ]
