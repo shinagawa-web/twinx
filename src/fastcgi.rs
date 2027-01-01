@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::upstream::{Addr, Conn, Upstream};
 use crate::vars::Lines;
@@ -126,7 +126,27 @@ const BEYOND: usize = 512;
 
 enum Step { Stdout, End, More, Invalid(Invalid) }
 
-struct Reading { conn: Option<Conn>, buf: Vec<u8>, at: usize, left: usize, size: usize, pad: usize, skip: usize, done: bool, over: Option<Lost>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Home, stderr: Log, buffers: Option<(usize, usize)>, came: Arc<AtomicU64>, before: usize }
+struct Reading { conn: Option<Conn>, buf: Vec<u8>, at: usize, left: usize, size: usize, pad: usize, skip: usize, done: bool, over: Option<Lost>, wait: Duration, sleep: Option<Pin<Box<tokio::time::Sleep>>>, home: Home, stderr: Log, buffers: Option<(usize, usize)>, came: Arc<AtomicU64>, before: usize, upload: Option<Upload>, unsent: bool, reset: bool, cut: bool }
+
+pub struct Upload { piece: Vec<u8>, at: usize, more: Box<dyn FnMut(&mut Vec<u8>) -> bool> }
+
+impl Upload {
+    pub fn new(piece: Vec<u8>, more: Box<dyn FnMut(&mut Vec<u8>) -> bool>) -> Upload { Upload { piece, at: 0, more } }
+
+    fn left(&mut self) -> bool {
+        if self.at < self.piece.len() { return true }
+        self.at = 0;
+        self.piece.clear();
+        (self.more)(&mut self.piece)
+    }
+
+    #[cfg(test)]
+    pub fn rest(mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while self.left() { out.extend_from_slice(&self.piece); self.at = self.piece.len(); }
+        out
+    }
+}
 
 pub struct Stdout(Option<Box<Reading>>);
 
@@ -137,7 +157,12 @@ impl std::fmt::Debug for Stdout {
 impl Stdout {
     pub fn new(conn: Conn, (buf, (left, pad)): (Vec<u8>, Sizes), wait: Duration, (home, stderr): (Home, Log), buffers: Option<(usize, usize)>, (came, before): (Arc<AtomicU64>, usize)) -> Stdout {
         let (pad, skip) = if left > 0 { (pad, 0) } else { (0, pad) };
-        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left, size: left, pad, skip, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before })))
+        Stdout(Some(Box::new(Reading { conn: Some(conn), buf, at: 0, left, size: left, pad, skip, done: false, over: None, wait, sleep: None, home, stderr, buffers, came, before, upload: None, unsent: false, reset: false, cut: false })))
+    }
+
+    pub fn sending(mut self, upload: Option<Upload>, (unsent, reset): (bool, bool)) -> Stdout {
+        if let Some(r) = &mut self.0 { (r.unsent, r.upload, r.reset) = (unsent || upload.is_some(), upload, reset); }
+        self
     }
 
     pub fn poll_read(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<std::io::Result<()>> {
@@ -146,6 +171,10 @@ impl Stdout {
 
     pub fn standing(&self) -> Option<(usize, usize)> {
         self.0.as_ref().filter(|r| r.buffers.is_some() && r.home.is_some()).map(|r| (r.left, r.size - r.left))
+    }
+
+    pub fn leave(&mut self) {
+        if self.0.as_ref().is_some_and(|r| r.upload.is_some()) { self.0 = None; }
     }
 
     pub fn settle(&mut self) -> bool {
@@ -157,7 +186,12 @@ impl Stdout {
         self.whole()
     }
 
+    pub fn cut(&self) -> bool {
+        self.0.as_ref().is_some_and(|r| r.cut)
+    }
+
     pub fn whole(&self) -> bool {
+        if self.cut() { return false }
         self.0.as_ref().and_then(|r| r.over.as_ref()).is_none_or(|over| over.as_ref().is_none_or(|lost| lost.1 == std::io::ErrorKind::UnexpectedEof))
     }
 }
@@ -203,7 +237,8 @@ impl Reading {
 
     fn end(&mut self) {
         let clean = self.at == self.buf.len();
-        if let (Some(conn), Some((up, addr, tag))) = (self.conn.take(), self.home.take().filter(|_| clean)) { up.put(conn, addr, tag) }
+        if let (Some(conn), Some((up, addr, tag))) = (self.conn.take(), self.home.take().filter(|_| clean && !self.unsent)) { up.put(conn, addr, tag) }
+        self.unsent = false;
         self.over = Some(None);
     }
 
@@ -218,7 +253,20 @@ impl Reading {
         None
     }
 
+    fn feed(&mut self, cx: &mut Context) {
+        while let (Some(upload), Some(conn)) = (&mut self.upload, &mut self.conn) {
+            if !upload.left() { (self.upload, self.unsent) = (None, false); return }
+            match Pin::new(&mut conn.stream).poll_write(cx, &upload.piece[upload.at..]) {
+                Poll::Ready(Ok(n @ 1..)) => upload.at += n,
+                Poll::Ready(Err(_)) => { (self.upload, self.reset) = (None, true); return }
+                _ => return,
+            }
+            self.sleep = None;
+        }
+    }
+
     fn received(&mut self, cx: &mut Context, read: Poll<std::io::Result<usize>>, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
+        let read = if self.reset && matches!(read, Poll::Ready(Ok(0))) { Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ECONNRESET))) } else { read };
         self.over = Some(match read {
             Poll::Pending => {
                 if !timed { return Poll::Pending }
@@ -241,6 +289,7 @@ impl Reading {
     }
 
     fn fill(&mut self, cx: &mut Context, invalid: Option<Invalid>, timed: bool) -> Poll<()> {
+        self.feed(cx);
         self.buf.drain(..std::mem::take(&mut self.at));
         if !self.done { self.buf.reserve(CHUNK); }
         let read = self.conn.as_mut().map_or(Poll::Ready(Ok(0)), |c| std::pin::pin!(crate::stream::lend(&mut c.stream, &mut self.buf, CHUNK)).poll(cx));
@@ -248,6 +297,7 @@ impl Reading {
     }
 
     fn pass(&mut self, cx: &mut Context, out: &mut ReadBuf) -> Poll<()> {
+        self.feed(cx);
         let room = out.remaining().min(self.left + BEYOND);
         let mut spare = ReadBuf::new(out.initialize_unfilled_to(room));
         let read = self.conn.as_mut().map_or(Poll::Ready(Ok(())), |c| Pin::new(&mut c.stream).poll_read(cx, &mut spare)).map_ok(|()| spare.filled().len());
@@ -268,6 +318,7 @@ impl Reading {
             let some = out.filled().len() > before;
             if out.remaining() == 0 { return Poll::Ready(Ok(())) }
             if let Some(lost) = &self.over {
+                self.cut |= !some && self.unsent && !self.done;
                 return Poll::Ready(match lost.as_ref().filter(|_| !some) {
                     None => Ok(()),
                     Some((_, kind, Some(why))) => Err(std::io::Error::new(*kind, why.clone())),
