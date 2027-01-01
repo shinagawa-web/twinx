@@ -204,6 +204,10 @@ impl Phase {
         }
     }
 
+    pub fn done(&mut self) {
+        if self.0.take().is_none() { count(Stat::Requests); }
+    }
+
     pub fn writing(&mut self) {
         if self.0.is_none() { count(Stat::Requests); }
         if self.0.as_ref().is_none_or(|h| h.0 == Stat::Reading) { self.0 = Some(Counted::new(Stat::Writing)) }
