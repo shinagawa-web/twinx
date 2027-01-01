@@ -1456,6 +1456,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             if let Some((fields, header_buffers)) = s.short.take().zip(c.shorts) {
                 match crate::http::short::answer_h2(&config, &addrs, header_buffers, &fields, (s.number, s.block)) {
                     Some(crate::http::short::Framed::Whole(chunk, (block, data))) => {
+                        #[cfg(test)]
+                        tests::QUICK.set(tests::QUICK.get() + 1);
                         (s.reading, s.chunk) = (Some(Reading::Discarded), chunk);
                         crate::shm::count(crate::shm::Stat::Requests);
                         let _ = tx.send((sid, s.exchange, Told::Answer(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() })));
@@ -4388,6 +4390,8 @@ mod tests {
         });
     }
 
+    thread_local! { pub(super) static QUICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } }
+
     #[test]
     fn a_proxied_stream_is_told_and_logged_as_on_the_usual_path_and_asked_once() {
         let _alone = crate::http::tests::alone();
@@ -4787,16 +4791,19 @@ mod tests {
                     ([window(3), get(1, "GET", "/a.html")].concat(), 1),
                     ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
                 ] {
+                    let quick = if logged < 7 { logged.min(1) } else if lines.contains("moved") { 7 } else if lines.contains("$uri/ ") { 6 } else { 5 };
                     let mut tries = 0;
                     let (short, usual) = loop {
                         let second = crate::clock::seconds();
                         crate::http::short::TRIED.set(0);
+                        QUICK.set(0);
                         let short = served(false, lines, sent.clone()).await;
+                        assert_eq!(QUICK.take(), quick, "{lines} {logged}");
                         let tried = crate::http::short::TRIED.take();
                         assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
                         if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
                         let usual = served(true, lines, sent.clone()).await;
-                        assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
+                        assert_eq!((crate::http::short::TRIED.take(), QUICK.take()), (0, 0), "{lines}");
                         tries += 1;
                         if short == usual || crate::clock::seconds() == second || tries == 9 { break (short, usual) }
                     };
