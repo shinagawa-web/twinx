@@ -4329,7 +4329,7 @@ mod tests {
 
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
-        let _busy = serving_on();
+        let (_busy, _stopped) = (serving_on(), crate::clock::stop());
         let dir = std::env::temp_dir().join(format!("twinx-h2-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
         for (name, len) in [("empty", 0), ("a.html", 5), ("b", PIPE), ("c", PIPE + 1), ("moved.css", 9), ("dir/index.html", 6)] { std::fs::write(dir.join(name), vec![b'x'; len]).unwrap(); }
@@ -4357,8 +4357,7 @@ mod tests {
                     if f.0 != HEADERS { return (f.0, f.1, f.2, Vec::new(), f.3.clone()) }
                     let mut table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
                     let fields = table.decode(&f.3, f.3.len(), (4, 8192)).unwrap();
-                    let moved = fields.iter().any(|f| f.1 == b"301");
-                    (f.0, f.1, f.2, fields.into_iter().filter(|f| f.0 != b"date" && !(moved && f.0 == b"expires")).collect(), Vec::new())
+                    (f.0, f.1, f.2, fields.into_iter().filter(|f| f.0 != b"date").collect(), Vec::new())
                 }).collect();
                 (answers, std::fs::read_to_string(log).unwrap_or_default())
             };
