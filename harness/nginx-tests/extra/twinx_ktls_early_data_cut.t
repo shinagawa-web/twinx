@@ -24,7 +24,7 @@ my @cuts = (
 );
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl rewrite/)
-	->has_daemon('openssl')->plan(2 * @cuts);
+	->has_daemon('openssl')->plan(6 * @cuts);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -51,6 +51,11 @@ http {
         location / {
             return 200 "early:$ssl_early_data:";
         }
+
+        location /big {
+            sendfile on;
+            add_header X-Early "early:$ssl_early_data:";
+        }
     }
 }
 
@@ -75,6 +80,10 @@ system('openssl req -x509 -new '
 $t->write_file('request', "GET / HTTP/1.1\r\nHost: localhost\r\n"
 	. "Connection: close\r\n\r\n");
 
+my $big = join('', map { sprintf('%07d', $_) } 1 .. 40000);
+$t->write_file('big', $big);
+$t->write_file('first', "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
 for (@cuts) {
 	my ($port, $cut) = @$_;
 	$t->run_daemon(\&cutter, port($port), port(8443), $cut);
@@ -93,11 +102,37 @@ for (@cuts) {
 
 	like($r, qr/Early data was accepted/, "$name, early data accepted");
 	like($r, qr!HTTP/1.1 200 .*early:1:!s, "$name, answer");
+
+	# a large file goes to the kernel, which then reads the next request
+
+	client($d, 8443, "-sess_out $d/session <$d/request");
+	my $before = tls_stat();
+	$r = client($d, $port, "-sess_in $d/session -early_data $d/first -quiet",
+		"(sleep 1; cat $d/request) | ");
+	my $after = tls_stat();
+
+	my ($head, $rest) = $r =~ /(HTTP.*?)\r\n\r\n(.*)/s;
+	ok(($head // '') =~ /early:1:/ && substr($rest, 0, length $big) eq $big,
+		"$name, large file");
+	like(substr($rest // '', length $big), qr!^HTTP/1.1 200 .*early:!s,
+		"$name, request after the large file");
+
+	SKIP: {
+		skip 'no Linux KTLS', 2 unless -r '/proc/net/tls_stat';
+		cmp_ok($after->{$_} - $before->{$_}, '>', 0, "$name, $_ rose")
+			for qw/TlsTxSw TlsRxSw/;
+	}
+}
+
+sub tls_stat {
+	open my $fh, '<', '/proc/net/tls_stat' or return {};
+	return { map { /^(\w+)\s+(\d+)/ } <$fh> };
 }
 
 sub client {
-	my ($dir, $port, $args) = @_;
-	return `timeout 8 openssl s_client -connect 127.0.0.1:${\port($port)} -servername localhost -tls1_3 -ign_eof $args 2>&1`;
+	my ($dir, $port, $args, $input) = @_;
+	$input //= '';
+	return `${input}timeout 8 openssl s_client -connect 127.0.0.1:${\port($port)} -servername localhost -tls1_3 -ign_eof $args 2>&1`;
 }
 
 sub cutter {
