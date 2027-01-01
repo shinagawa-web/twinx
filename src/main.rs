@@ -459,7 +459,7 @@ fn run(a: &Args) -> Result<(), String> {
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        let addrs = http::addresses(&listeners);
+        let addrs = open_addresses(&listeners);
         let mut pid = config.pid.clone();
         serve(&config, (listeners, Vec::new()), &set, 0, Some((a, &mut pid)));
         remove_unix_sockets(&config, &addrs, &taken, parent);
@@ -556,7 +556,7 @@ fn run(a: &Args) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
         dismiss(replaced, &mut old);
     };
-    let addrs = http::addresses(&listeners);
+    let addrs = open_addresses(&listeners);
     if sig == SIGQUIT { listeners.clear() }
     children.append(&mut old);
     stop(&config, &children, sig, daemonized);
@@ -604,6 +604,10 @@ fn go_back(opened: &[http::Listener], before: &mut Replaced) {
     }
 }
 
+fn open_addresses(listeners: &[http::Listener]) -> Vec<SocketAddr> {
+    http::addresses(listeners).into_iter().chain(stream_udp::addresses()).collect()
+}
+
 fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[SocketAddr], parent: pid_t) {
     let parent_runs = unsafe { libc::getppid() } == parent;
     for path in addrs.iter().filter(|a| !(parent_runs && taken.contains(a))).filter_map(unix::path) {
@@ -612,7 +616,7 @@ fn remove_unix_sockets(config: &conf::Config, addrs: &[SocketAddr], taken: &[Soc
 }
 
 fn delete_unix_sockets(config: &conf::Config, before: impl Iterator<Item = SocketAddr>, listeners: &[http::Listener]) {
-    let open: Vec<SocketAddr> = http::addresses(listeners).into_iter().chain(stream_udp::addresses()).collect();
+    let open = open_addresses(listeners);
     for path in before.filter(|a| !open.contains(a)).filter_map(|a| unix::path(&a)) {
         log(&config.warn_logs, "warn", &format!("deleting socket {}", path.display()));
         unlink(config, &path);
