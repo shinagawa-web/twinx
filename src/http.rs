@@ -2135,6 +2135,7 @@ pub trait Through {
     fn feed(&mut self, data: &[u8]);
     fn end(&mut self);
     fn next(&mut self) -> Next<'_>;
+    fn failed(&self) -> bool { false }
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::pending()) }
 }
 
@@ -3593,6 +3594,8 @@ impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 
+    fn failed(&self) -> bool { self.failed.is_some() }
+
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::poll_fn(|cx| { self.poll_all(cx); Poll::Pending })) }
 }
 
@@ -3649,6 +3652,8 @@ impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
     }
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
+
+    fn failed(&self) -> bool { self.read.failed() }
 
     fn ahead(&mut self) -> Onwards<'_> { self.read.ahead() }
 }
@@ -6340,6 +6345,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 }
                 if given.is_none() { break }
             }
+            if through.as_ref().is_some_and(|t| t.failed()) && incoming.rest.as_ref().is_some_and(|rest| rest.store.is_none()) { return Some(true) }
             match &mut coder { Some(c) => c.written(), None if through.is_none() => release(&mut incoming.buffers, &mut lent, owned, end), None => {} }
         }
     }
