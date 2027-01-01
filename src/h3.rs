@@ -3077,24 +3077,30 @@ mod tests {
         ];
         for (outside, lines, shortly) in [("", "", 8), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 8), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 7), ("", "expires max; add_header Cache-Control public;", 8), ("", "expires epoch;", 8), ("", "expires modified 1h;", 8), ("", "try_files $uri /a.html =404;", 10), ("", "try_files $uri $uri/ =404;", 8), ("", "try_files $uri /moved.css;", 10)] {
             for window in [None, Some(100u32)] {
-                let mut told = Vec::new();
-                for usual in ["", "allow all;"] {
-                    for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
-                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires modified -1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
-                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
-                    let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
-                    let got = seen.clone();
-                    SHORT.set(0);
-                    over_quic(config, |conn| async move {
-                        if let Some(window) = window { conn.set_receive_window(window.into()); }
-                        for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
-                    });
-                    assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
-                    let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
-                    let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
-                    assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
-                    told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
-                }
+                let mut tries = 0;
+                let told = loop {
+                    let second = crate::clock::seconds();
+                    let mut told = Vec::new();
+                    for usual in ["", "allow all;"] {
+                        for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
+                        let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires modified -1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                        let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                        let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
+                        let got = seen.clone();
+                        SHORT.set(0);
+                        over_quic(config, |conn| async move {
+                            if let Some(window) = window { conn.set_receive_window(window.into()); }
+                            for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
+                        });
+                        assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
+                        let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
+                        let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
+                        assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
+                        told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
+                    }
+                    tries += 1;
+                    if told[0] == told[1] || crate::clock::seconds() == second || tries == 9 { break told }
+                };
                 assert_eq!(told[0].1.lines().count(), asked.len() - 1, "{}", told[0].1);
                 assert_eq!(told[0], told[1], "{outside} {lines}");
                 assert_eq!(told[0].1.matches(" HTTP/3.0 /moved.css 200 ").count(), if lines.contains("moved") { 3 } else { 0 }, "{}", told[0].1);
