@@ -1,0 +1,12 @@
+tcp:
+  routers:
+    main:
+      entryPoints:
+      - main
+      rule: HostSNI(`*`)
+      service: backend
+  services:
+    backend:
+      loadBalancer:
+        servers:
+        - address: 127.0.0.1:8090

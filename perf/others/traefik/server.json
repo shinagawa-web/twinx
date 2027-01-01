@@ -1,0 +1,5 @@
+{
+  "name": "Traefik",
+  "command": ["sh", "-c", "GOMAXPROCS=\"$(cat conf/gomaxprocs)\" exec traefik --configFile=\"$0\"", "@prefix@/conf/traefik.yml"],
+  "version": ["traefik", "version"]
+}
