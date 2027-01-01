@@ -79,8 +79,10 @@ static_resources:
               socket_address:
                 address: 127.0.0.1
                 port_value: 1
+          load_balancing_weight: 1
         - endpoint:
             address:
               socket_address:
                 address: 127.0.0.1
                 port_value: 8090
+          load_balancing_weight: 2
