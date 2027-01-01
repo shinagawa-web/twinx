@@ -52,9 +52,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
+      - name: Let perf in the measuring container read the servers' CPU events and the kernel's symbols, and strace attach to them
         if: steps.cpu.outputs.measured == 'true' && env.PROFILE != ''
-        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.yama.ptrace_scope=0
 
       - name: Take the Rust image of the build
         id: rust

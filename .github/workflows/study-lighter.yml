@@ -1,0 +1,89 @@
+name: study-lighter
+
+on:
+  push:
+    branches: [study-lighter]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: study-lighter
+
+jobs:
+  built:
+    runs-on: ubuntu-24.04
+    outputs:
+      what: ${{ steps.what.outputs.what }}
+    steps:
+      - name: Take the twinx main that the comparison measured, built with PGO
+        uses: actions/download-artifact@v8
+        with:
+          name: twinx-built
+          path: dist
+          run-id: 53070014586
+          github-token: ${{ github.token }}
+
+      - name: Check that it has its symbols
+        run: |
+          sha256sum dist/twinx
+          symbols=$(readelf -sW dist/twinx | grep -c ' FUNC ')
+          echo "$symbols functions have symbols"
+          readelf -SW dist/twinx | grep -q ' \.symtab '
+          [ "$symbols" -gt 5000 ]
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: twinx-built
+          path: dist/twinx
+          if-no-files-found: error
+
+      - name: Name the scenarios and the servers
+        id: what
+        run: |
+          jq -nc '{
+            cpu: "0xd84",
+            built: "main of run 53070014586, built with PGO",
+            others: "h2o",
+            profile: "true",
+            names: ([
+              "proxy, 1m answer, proxy_buffering off",
+              "proxy, 1m answer",
+              "index, alias, if and expires",
+              "try_files, to a 4k file",
+              "HTTP/2, proxied, 32 streams on each of 8 connections",
+              "HTTP/2, static 1m, 8 streams on each of 8 connections",
+              "TLS, static 1m",
+              "HTTP/3, static 1m with quic_gso, 8 streams on each of 8 connections"
+            ] | tojson)
+          } | "what=\(tojson)"' -r | tee -a "$GITHUB_OUTPUT"
+
+  profile:
+    needs: built
+    uses: ./.github/workflows/perf-group.yml
+    with:
+      group: scenarios
+      what: ${{ needs.built.outputs.what }}
+
+  check:
+    needs: profile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: part-scenarios
+          path: part
+
+      - name: Print the profiles and check that none is missing
+        run: |
+          cat part/profile/symbols-installed.txt
+          find part/profile -name '*.txt' -path '*/*/*/*' | sort | while IFS= read -r f; do
+            echo "::group::${f#part/profile/}"; cat "$f"; echo "::endgroup::"
+          done
+          for kind in symbols.json syscalls.json; do
+            n=$(find part/profile -name "*.$kind" | wc -l)
+            echo "$n of 24 $kind"
+            [ "$n" -eq 24 ] || { echo "::error::$n of 24 $kind"; missing=1; }
+          done
+          [ -z "${missing:-}" ]

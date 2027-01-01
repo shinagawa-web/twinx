@@ -183,7 +183,7 @@ for a in "$@"; do
   before=$a
 done
 [ ! -d others ] || mounts+=(-v "$PWD/others:/others:ro")
-caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
+caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON --cap-add SYS_PTRACE); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
 exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
