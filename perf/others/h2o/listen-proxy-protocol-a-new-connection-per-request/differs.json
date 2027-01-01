@@ -1,0 +1,3 @@
+{
+  "x-client": "h2o reads the address from the PROXY header, but no directive puts it in a header of the answer without mruby"
+}
