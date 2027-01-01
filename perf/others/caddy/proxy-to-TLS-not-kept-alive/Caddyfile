@@ -1,0 +1,25 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy https://127.0.0.1:8490 {
+			header_up Host backend
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				tls_insecure_skip_verify
+				versions 1.1
+				keepalive off
+			}
+		}
+	}
+}

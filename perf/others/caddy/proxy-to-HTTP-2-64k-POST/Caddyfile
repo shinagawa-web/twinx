@@ -1,0 +1,31 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		request_body {
+			max_size 1MiB
+		}
+		reverse_proxy h2c://127.0.0.1:8190 {
+			request_buffers 1MiB
+			lb_retries 5
+			lb_retry_match {
+				method POST
+			}
+			header_up Host backend
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}
