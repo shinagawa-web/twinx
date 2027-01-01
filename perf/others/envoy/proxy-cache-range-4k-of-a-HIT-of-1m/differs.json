@@ -1,0 +1,3 @@
+{
+  "x-cache-status": "Envoy has no field for the state of its cache: the response code details are sent, where cache.response_from_cache_filter is a HIT and cache.insert_via_upstream a MISS that is stored"
+}
