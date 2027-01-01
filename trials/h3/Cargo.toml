@@ -1,0 +1,27 @@
+[package]
+name = "h3-trial"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+libc = { version = "0.2", optional = true }
+quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
+quinn-proto = { version = "0.11", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "time"] }
+
+[features]
+gso = []
+proto = ["dep:libc"]
+
+[patch.crates-io]
+quinn = { path = "../../vendor/quinn" }
+quinn-proto = { path = "../../vendor/quinn-proto" }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
