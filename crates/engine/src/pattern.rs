@@ -241,6 +241,7 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
             b'(' => {
                 let flags = after.strip_prefix('?').unwrap_or_default();
                 let (flags, next) = flags.split_at(flags.find(|c: char| !c.is_ascii_alphabetic() && !"^-".contains(c)).unwrap_or(flags.len()));
+                if flags.contains('R') { return Err(regex::Error::Syntax("subpattern call".into())) }
                 spaced |= flags.contains('x');
                 let (on, off) = flags.split_once('-').unwrap_or((flags, ""));
                 let set = (lines || on.contains('m')) && !off.contains('m');
@@ -413,6 +414,15 @@ mod tests {
         for p in ["(?<n>x)(?<N>y)", "(?<n>x)(?<N>y)(?!w)"] { assert_eq!(Regex::new(p, false).unwrap().names().collect::<Vec<_>>(), [None, Some("n"), None], "{p}"); }
         let re = Regex::new("(?<Q>.)\\k<Q>", false).unwrap();
         assert!(re.is_match("aa", &Steps::default()).unwrap() && !re.is_match("ab", &Steps::default()).unwrap());
+    }
+
+    #[test]
+    fn recursion_is_refused() {
+        for p in ["/A(?:(?R)|x)b", "a(?R)?", "(?i)a(?R)?b"] {
+            for e in [bytes_regex(p, false).unwrap_err(), BytesRegex::as_written(p).unwrap_err()] { assert!(e.contains("a subpattern call is not supported by twinx in "), "{p}: {e}"); }
+        }
+        for p in ["\\p{L}(?R)?z", "(?U)a(?R)?z"] { assert!(bytes_regex(p, false).unwrap_err().contains(" is not supported by twinx in "), "{p}"); }
+        for p in ["\\(?R", "[(?R)]", "(?<R>a)", "(?P<R>a)", "(?:R)", "\\Q(?R)\\E"] { assert!(bytes_regex(p, false).is_ok(), "{p}"); }
     }
 
     #[test]
