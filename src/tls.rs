@@ -1880,7 +1880,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let hello = accepted.client_hello();
     let sent = sni(&came);
     let chosen = sent.as_deref().and_then(twinx_engine::request::valid_host);
-    let name = hello.server_name().map(str::to_string).or_else(|| sent.clone()).unwrap_or_default();
+    let name = sent.or_else(|| hello.server_name().map(str::to_string)).unwrap_or_default();
     let (server, _, failed) = crate::http::server(config, listen, false, chosen.as_deref().or(hello.server_name()), &Default::default());
     named.set(Some(server));
     if let Some(failed) = failed {
@@ -1937,7 +1937,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
     let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < 16384).map(|b| b as usize);
-    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
+    Some((stream, tls, Session { protocol, server_name: name, resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
 }
 
 #[derive(Debug)]
