@@ -3076,7 +3076,7 @@ mod tests {
             of("GET", "/empty", &[]), of("GET", "/a.html?a=1", &[]), of("GET", "/b", &[]), of("HEAD", "/c", &[]), of("HEAD", "/a.html", &[]), of("GET", "/t", &[]), of("GET", "/full/a.html", &[]),
             of("HEAD", "/t", &[]), of("GET", "/c", &[]), of("GET", "/none", &[]), of("GET", "/dir", &[]), of("GET", "/a.html", &[("range", "bytes=1-2")]),
         ];
-        for (outside, lines, shortly) in [("", "", 7), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 7), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 6)] {
+        for (outside, lines, shortly) in [("", "", 7), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 7), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 6), ("", "expires max; add_header Cache-Control public;", 7), ("", "expires epoch;", 7), ("", "expires modified 1h;", 7)] {
             for window in [None, Some(100u32)] {
                 let mut told = Vec::new();
                 for usual in ["", "allow all;"] {

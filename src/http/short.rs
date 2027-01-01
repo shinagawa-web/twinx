@@ -76,6 +76,7 @@ pub struct Files {
     most: u64,
     before: Vec<u8>,
     kept: Vec<u8>,
+    expires: expires::Expires,
     after: Vec<u8>,
     plain: bool,
 }
@@ -124,10 +125,11 @@ impl Short {
     pub fn of(level: &Level) -> Option<Short> {
         let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
             && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
-            && level.expires.is_none() && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
+            && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
             && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.try_files.is_none() && level.slice == 0
             && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero();
-        if !plain { return None }
+        let files = level.proxy.is_none() && level.fastcgi.is_none() && level.script.is_empty();
+        if !plain || !files && level.expires.is_some() { return None }
         if level.proxy.is_some() { return Direct::of(level).map(Short::Proxy) }
         if level.fastcgi.is_some() { return Records::of(level).map(Short::Fastcgi) }
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
@@ -671,10 +673,10 @@ impl Files {
             && !level.add_header.iter().any(|h| OWN.iter().any(|own| h.0.eq_ignore_ascii_case(own)));
         if !plain { return None }
         let (base, cut) = match &level.alias { Some(alias) => (alias, level.alias_len?), None => (&level.root, 0) };
-        let after = format!("Accept-Ranges: bytes\r\n{}", added(level, 200)?);
+        let expires = match &level.expires { Some((modified, value)) => expires::read(value.fixed()?, *modified).ok()?, None => expires::Expires::Off };
         Some(Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
-            before: started(level, 200).into(), kept: kept_alive(level).into(), after: crate::vars::bytes(&after), plain: simple(level),
+            before: started(level, 200).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
         })
     }
 
@@ -687,7 +689,7 @@ impl Files {
         }.ok()?;
         if !meta.is_file() || !asked.head && meta.len() > most { return None }
         room.clear();
-        self.head(level, asked, &meta, room);
+        self.head(level, asked, &meta, room)?;
         let head = room.len();
         if !asked.head {
             room.resize(head + meta.len() as usize, 0);
@@ -712,8 +714,10 @@ impl Files {
         })
     }
 
-    fn head(&self, level: &Level, asked: &Asked, meta: &std::fs::Metadata, out: &mut Vec<u8>) {
+    fn head(&self, level: &Level, asked: &Asked, meta: &std::fs::Metadata, out: &mut Vec<u8>) -> Option<()> {
+        const YEAR_10000: u64 = 253_402_300_800;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        if matches!(self.expires, expires::Expires::Modified(_)) && mtime >= YEAR_10000 { return None }
         out.extend_from_slice(&self.before);
         crate::clock::date_line(|line| out.extend_from_slice(line.as_bytes()));
         out.extend_from_slice(b"Content-Type: ");
@@ -726,7 +730,10 @@ impl Files {
         out.extend_from_slice(expires::http_date(mtime as i64).as_bytes());
         out.extend_from_slice(b"\r\n");
         if level.etag { let _ = write!(out, "ETag: \"{mtime:x}-{:x}\"\r\n", meta.len()); }
+        out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
+        if let Some((expires, control)) = expires::headers(self.expires, Some(mtime as i64)) { let _ = write!(out, "Expires: {expires}\r\nCache-Control: {control}\r\n"); }
         out.extend_from_slice(&self.after);
+        Some(())
     }
 }
 
@@ -1376,14 +1383,15 @@ mod tests {
     #[test]
     fn a_location_that_only_sends_files_is_short() {
         let file = &ASKED.replace("/ ", "/a.html ");
-        for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;"] {
+        for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;",
+            "expires 1h;", "expires -1h;", "expires 0;", "expires epoch;", "expires max;", "expires off;", "expires modified 1h;", "expires modified -1h;", "expires @15h30m;", "expires 1h; add_header Cache-Control public;"] {
             for asked in [file, &file.replace("GET", "HEAD")] {
                 assert!(taken(&format!("server {{ location / {{ {lines} }} }}"), asked), "{lines}");
             }
         }
         for lines in [
             "root /$host;", "alias /$host/;", "gzip_static on;", "gzip on;", "charset utf-8;", "directio 1;", "aio threads=a$host;", "max_ranges 1;", "disable_symlinks on;", "open_file_cache max=9; open_file_cache_min_uses 2;",
-            "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files $uri =404;", "expires 1h;", "limit_rate 1k;", "internal;", "allow all;",
+            "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files $uri =404;", "expires $arg_a;", "expires modified $arg_a;", "expires max; proxy_pass http://127.0.0.1:1;", "expires off; fastcgi_pass 127.0.0.1:1;", "expires off; return 200 ok;", "limit_rate 1k;", "internal;", "allow all;",
             "add_header X $uri;", "add_header Accept-Ranges none;", "add_header Content-Range a;", "add_header Content-Encoding a;", "add_header ETag a;", "add_header Last-Modified a;", "access_log /dev/null combined if=$arg_a;", "set $x 1;",
         ] {
             assert!(!taken(&format!("server {{ location / {{ {lines} }} }}"), file), "{lines}");
@@ -1411,6 +1419,7 @@ mod tests {
         for (name, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("cut", 9)] {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
         }
+        std::fs::File::options().write(true).open(dir.join("b")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ends = async || {
@@ -1418,24 +1427,34 @@ mod tests {
                 (client, listener.accept().await.unwrap().0)
             };
             let undated = |text: String| text.split_inclusive("\r\n").filter(|line| !line.starts_with("Date: ")).collect::<String>();
-            for (lines, most) in [("", 32768), ("sendfile on;", 16384), ("etag off; keepalive_timeout 5 9; add_header X-A \u{e9};", 32768), ("open_file_cache max=9; server_tokens off;", 32768)] {
+            for (lines, most) in [("", 32768), ("sendfile on;", 16384), ("etag off; keepalive_timeout 5 9; add_header X-A \u{e9};", 32768), ("open_file_cache max=9; server_tokens off;", 32768),
+                ("expires 1h;", 32768), ("expires -1h;", 32768), ("expires 0;", 32768), ("expires epoch;", 32768), ("expires max;", 32768), ("expires off;", 32768),
+                ("expires modified 1h;", 32768), ("expires modified -1h;", 32768), ("expires modified 0;", 32768), ("expires @15h30m;", 32768), ("expires @0;", 32768), ("expires @24h;", 32768),
+                ("expires 1h; add_header Cache-Control public; add_header X-A 1;", 32768), ("expires max; add_header Expires 0 always; etag off;", 32768), ("expires off; add_header Cache-Control public;", 32768)] {
                 let config = Arc::new(built(&format!("server {{ root {}; location / {{ {lines} }} }}", dir.display())));
                 for (path, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("dir", u64::MAX), ("dir/", u64::MAX), ("none", u64::MAX), ("a.html/x", u64::MAX), ("cut", 9)] {
                     for method in ["GET", "HEAD"] {
                         let asked = format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n\r\n");
-                        let (mut client, server) = ends().await;
-                        let mut stream = Stream::Tcp(server);
-                        let write = async |stream: &mut Stream| std::future::poll_fn(|cx| Poll::Ready(answer(&config, address(), (1024, asked.as_bytes()), stream, |_| true, cx).and_then(|f| match f { Found::Answered(a) => Some(a.left), _ => None }))).await;
-                        let wrote = write(&mut stream).await;
-                        assert_eq!(wrote.is_some(), len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
-                        let Some(left) = wrote else { continue };
-                        assert!(left.is_empty());
-                        drop(stream);
-                        let mut got = Vec::new();
-                        client.read_to_end(&mut got).await.unwrap();
-                        let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>();
-                        let usual = answered_bytes(&config, &asked.replace("Host: a", "Host: a\r\nX_Any: 1"), ends().await).await;
-                        assert_eq!(undated(latin(got)), undated(latin(usual)), "{lines} {asked}");
+                        loop {
+                            let second = crate::clock::seconds();
+                            let (mut client, server) = ends().await;
+                            let mut stream = Stream::Tcp(server);
+                            let write = async |stream: &mut Stream| std::future::poll_fn(|cx| Poll::Ready(answer(&config, address(), (1024, asked.as_bytes()), stream, |_| true, cx).and_then(|f| match f { Found::Answered(a) => Some(a.left), _ => None }))).await;
+                            let wrote = write(&mut stream).await;
+                            assert_eq!(wrote.is_some(), len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
+                            let Some(left) = wrote else { break };
+                            assert!(left.is_empty());
+                            drop(stream);
+                            let mut got = Vec::new();
+                            client.read_to_end(&mut got).await.unwrap();
+                            let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>();
+                            let usual = answered_bytes(&config, &asked.replace("Host: a", "Host: a\r\nX_Any: 1"), ends().await).await;
+                            if crate::clock::seconds() != second { continue }
+                            let got = undated(latin(got));
+                            assert_eq!(got, undated(latin(usual)), "{lines} {asked}");
+                            assert_eq!(got.contains("\r\nExpires: "), lines.contains("expires") && !lines.contains("expires off;"), "{lines} {got}");
+                            break
+                        }
                     }
                 }
             }

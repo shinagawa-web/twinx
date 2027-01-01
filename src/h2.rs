@@ -4317,7 +4317,7 @@ mod tests {
                 (answers, std::fs::read_to_string(log).unwrap_or_default())
             };
             let window = |size: u32| framed(SETTINGS, 0, 0, &[&[0, 4][..], &size.to_be_bytes()].concat());
-            for lines in ["", "etag off; server_tokens off; add_header X-A 1; keepalive_timeout 5 9;", "open_file_cache max=9; http2_chunk_size 1k; sendfile on;"] {
+            for lines in ["", "etag off; server_tokens off; add_header X-A 1; keepalive_timeout 5 9;", "open_file_cache max=9; http2_chunk_size 1k; sendfile on;", "expires max; add_header Cache-Control public;", "expires epoch;", "expires modified -1h;"] {
                 for (sent, logged) in [
                     (["/empty", "/a.html?a=1", "/b", "/none", "/dir", "/t"].iter().enumerate().flat_map(|(i, path)| get(2 * i as u32 + 1, "GET", path)).collect(), 6),
                     ([get(1, "HEAD", "/a.html"), get(3, "HEAD", "/t"), get(5, "GET", "/c")].concat(), 3),
