@@ -102,6 +102,8 @@ pub type Sides<'a> = (SocketAddr, SocketAddr, &'a crate::vars::Texts);
 
 struct Made { status: u16, rest: usize, body: usize, length: usize, more: Option<Box<More>> }
 
+struct Heard { busy: Busy, phase: Phase, made: Made, more: Option<(Box<More>, Box<Request>, Conn)>, text: Vec<u8>, answer: Vec<u8>, start: Instant, took: Duration, went: usize }
+
 struct Came { at: usize, owed: crate::fastcgi::Sizes, over: bool }
 
 struct Written { status: u16, at: usize, length: Option<usize> }
@@ -406,14 +408,14 @@ impl Direct {
     }
 }
 
-async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), mut text: Vec<u8>, stream: &mut Stream, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
-    let (_busy, mut phase, begun, mut waited) = (Busy::new(), Phase::default(), crate::clock::tick_instant(), false);
+async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room): (Option<Duration>, usize), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
+    let (busy, mut phase, begun, mut waited) = (Busy::new(), Phase::default(), crate::clock::tick_instant(), false);
     phase.writing();
     let taken = match conn {
         None => up.take_in_turn(&up.peers[0].addr, tag, false, &mut waited).await,
         conn => conn,
     };
-    let ahead = |conn, phase, held| Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held }));
+    let ahead = |conn, phase, held| Err(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held }));
     let mut conn = match taken {
         Some(conn) if matches!(conn.stream, Stream::Tcp(_)) => conn,
         other => { recycle(text); return ahead(other, phase, held) }
@@ -428,7 +430,7 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     if whole {
         borrow_timer(&mut conn.timer);
         let read = crate::stream::reset_until(&mut conn.timer, || wait.and_then(|t| at.checked_add(t)), crate::stream::lend(&mut conn.stream, &mut answer, room.min(4096)));
-        tokio::select! { biased; () = crate::stream::gone(stream) => {}, () = halted() => {}, read = read => failed = read.and_then(Result::err) }
+        tokio::select! { biased; () = gone => {}, () = halted() => {}, read = read => failed = read.and_then(Result::err) }
         lend_timer(&mut conn.timer);
     }
     let took = crate::clock::since(start);
@@ -446,14 +448,25 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     };
     #[cfg(test)]
     PASSED.set((PASSED.get().0 + 1, PASSED.get().1));
-    if let Some((more, r)) = made.more.take().zip(r) {
-        drop(held);
+    let more = match made.more.take().zip(r) {
+        Some((more, r)) => Some((more, r, conn)),
+        None => { up.put(conn, up.peers[0].addr.clone(), tag); None }
+    };
+    drop(held);
+    Ok(Heard { busy, phase, made, more, text, answer, start, took, went })
+}
+
+async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), text: Vec<u8>, stream: &mut Stream, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
+    let heard = ask((up, conn, held, tag), (wait, room), text, crate::stream::gone(stream), answered, (stays, asked)).await;
+    let Heard { busy: _busy, phase: _phase, made, more, text, answer, start, took, went } = match heard {
+        Ok(heard) => heard,
+        Err(ahead) => return Went::Ahead(ahead),
+    };
+    if let Some((more, r, conn)) = more {
         let sent = Box::pin(more.pass((up, conn, tag), (level, &r), (&text, answer, made.status), stream, (start, took, [made.length, went]), log)).await;
         recycle(text);
         return Went::Sent(sent)
     }
-    up.put(conn, up.peers[0].addr.clone(), tag);
-    drop(held);
     let parts = [&text[..], &answer[made.rest..]];
     let mut pace = Pace::new(0, 0, 0);
     let written = match send_now(stream, &parts, &mut pace).await {
