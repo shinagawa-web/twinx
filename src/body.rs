@@ -97,6 +97,15 @@ impl Body {
         })
     }
 
+    fn due(&self) -> u64 {
+        if self.state == State::Length { self.left } else { 0 }
+    }
+
+    fn passed(&mut self, n: u64) {
+        self.left -= n;
+        if self.left == 0 { self.state = State::Whole; }
+    }
+
     pub fn cut(&self, failed: bool) -> bool {
         match self.state { State::Whole => false, State::Connection => failed, _ => true }
     }
@@ -276,6 +285,21 @@ impl Buffers {
             self.room = self.room.saturating_sub(part.len());
             if let Came::Whole { .. } = came { self.came = came; self.let_go(); } else if self.room == 0 { self.pass(); }
         }
+    }
+
+    pub fn due(&self) -> u64 {
+        self.body.due()
+    }
+
+    pub fn passed(&mut self, n: u64) {
+        if n == 0 { return }
+        self.body.passed(n);
+        if self.body.state == State::Whole { self.came = Came::Whole { followed: false }; }
+        self.look();
+    }
+
+    pub fn hand_on(&mut self) {
+        if self.held > 0 { self.pass(); }
     }
 
     pub fn pause(&mut self) {

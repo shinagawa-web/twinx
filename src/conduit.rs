@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{Error, ErrorKind};
 use std::os::fd::OwnedFd;
 use std::task::{Context, Poll};
@@ -11,11 +12,39 @@ pub const PIPE_SIZE: usize = 256 * 1024;
 pub const TURN: usize = 1024 * 1024;
 const PIPE_LEAST: usize = 64 * 1024;
 const PAGE: usize = 4096;
+const KEPT: usize = 8;
+
+thread_local! { static EMPTY: RefCell<Vec<Conduit>> = const { RefCell::new(Vec::new()) } }
+
+#[cfg(test)]
+thread_local! { pub static SPLICED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) } }
 
 pub struct Conduit {
     pub out: OwnedFd,
     pub into: OwnedFd,
     pub held: usize,
+}
+
+pub struct Lease(Option<Conduit>);
+
+impl Lease {
+    pub fn take() -> Option<Lease> {
+        EMPTY.with_borrow_mut(Vec::pop).or_else(Conduit::new).map(|conduit| Lease(Some(conduit)))
+    }
+
+    pub fn conduit(&mut self) -> Option<&mut Conduit> {
+        self.0.as_mut()
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(conduit) = self.0.take().filter(|conduit| conduit.held == 0) else { return };
+        let _ = EMPTY.try_with(|empty| {
+            let mut empty = empty.borrow_mut();
+            if empty.len() < KEPT { empty.push(conduit); }
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -26,7 +55,7 @@ pub enum Stop {
     ClientWaits,
     UpstreamEnded,
     UpstreamFailed(Error),
-    ClientFailed(Error),
+    ClientFailed(#[allow(dead_code)] Error),
     Impossible,
 }
 
@@ -67,6 +96,8 @@ impl Conduit {
     pub fn poll_pass(&mut self, cx: &mut Context<'_>, from: &TcpStream, to: &TcpStream, due: u64) -> Passed {
         let (mut read, mut written) = (0, 0);
         let stop = self.pass(cx, (from, to), due, (&mut read, &mut written));
+        #[cfg(test)]
+        SPLICED.set(SPLICED.get() + written);
         Passed { read, written, stop }
     }
 
@@ -346,6 +377,17 @@ mod tests {
             up.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"still here");
         });
+    }
+
+    #[test]
+    fn only_empty_pipes_are_kept_and_a_few_of_them() {
+        let many: Vec<Lease> = (0..KEPT + 2).map(|_| Lease::take().unwrap()).collect();
+        drop(many);
+        assert_eq!(EMPTY.with_borrow(Vec::len), KEPT);
+        let mut used = Lease::take().unwrap();
+        used.conduit().unwrap().held = 1;
+        drop(used);
+        assert_eq!(EMPTY.with_borrow(Vec::len), KEPT - 1);
     }
 
     #[test]
