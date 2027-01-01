@@ -63,6 +63,8 @@ unlike($t->read_file('silent.log'), qr/disconnected/, 'nobody disconnected');
 like(logged('closed.log', qr/timed out|disconnected/),
 	qr/\[info\] .* client disconnected, bytes from/, 'client disconnected');
 
+undef $t;
+
 sub session {
 	my ($port) = @_;
 	return IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port")
