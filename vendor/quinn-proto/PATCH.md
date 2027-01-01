@@ -242,7 +242,27 @@ quinn closes a connection dropped in its handshake with the application code 0.
 Upstream sends that as APPLICATION_ERROR in Initial and Handshake packets, while
 nginx sends NO_ERROR when `client_header_timeout` ends a handshake.
 
-## Change 13: sent packets are kept in a ring (#3630)
+## Change 13: a call deprecated by rustls 0.23.49 is allowed (#3700)
+
+`src/crypto/rustls.rs`: `ring::default_provider()` is still used, with an
+`#[allow(deprecated)]`. Nothing else changes. The place carries a comment
+naming #3700.
+
+## Change 14: rustls is given the packet number space of handshake data (#3702)
+
+`src/crypto.rs`, `Session::read_handshake` takes the `SpaceId` the data came in
+as a further argument. `src/lib.rs` exports `SpaceId`, whose missing doc
+comments are added in `src/packet.rs`.
+`src/connection/mod.rs`, `Connection::read_crypto`, passes it, and
+`src/crypto/rustls.rs` calls `read_hs_in_space()` with it. The changed places
+carry a comment naming #3702.
+
+### Why
+
+rustls 0.23.47 deprecated `read_hs()` for `read_hs_in_space()`, which refuses a
+handshake message that starts in one packet number space and goes on in another.
+
+## Change 15: sent packets are kept in a ring (#3630)
 
 `src/connection/sent_packets.rs` (new): `SentPackets` takes the place of the
 `BTreeMap` in `PacketSpace::sent_packets`. It holds the packets in a `VecDeque`
@@ -288,8 +308,9 @@ memory and cover the patches instead:
 - `a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts`
   (change 10)
 - `a_request_received_with_its_reset_is_read_first_and_credited_once` (change 11)
-- `an_answer_with_lost_and_reordered_packets_arrives_whole` (change 13)
-- `the_loss_timer_is_set_when_the_amplification_limit_is_reached` (change 13)
+- `a_handshake_message_split_over_two_packet_number_spaces_is_an_error` (change 14)
+- `an_answer_with_lost_and_reordered_packets_arrives_whole` (change 15)
+- `the_loss_timer_is_set_when_the_amplification_limit_is_reached` (change 15)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.

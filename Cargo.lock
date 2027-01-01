@@ -1350,9 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+version = "0.23.49"
 dependencies = [
  "once_cell",
  "ring",
@@ -1748,6 +1746,7 @@ name = "twinx"
 version = "0.17.0"
 dependencies = [
  "base64ct",
+ "bytes",
  "chrono",
  "crc32fast",
  "crypto-bigint",

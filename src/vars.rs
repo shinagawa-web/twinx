@@ -76,6 +76,7 @@ pub struct Shared {
     pub cycled: Cell<bool>,
     pub cycle_values: RefCell<Vec<(Var, Option<Vec<u8>>)>>,
     pub tables: Kept<Tables>,
+    pub ahead: RefCell<Option<Box<crate::http::Ahead>>>,
     pub texts: Lent<Texts>,
 }
 
@@ -162,7 +163,7 @@ impl Shared {
         let Shared {
             number, unread, finished, limit_rate, vars, geo, unparsed, trailers, cache_status, updater, updated, subrequest, depth, background, mirrors, config, err_status, files, id, fd, completion, gzip,
             nodelay, rewritten, prefix_lost, root_tested, unlocated, steps, internal, body_read, body_taken, discarded, timedout, reset_timedout, counted, accessed, scripted, server_scripted, moves, limited, realip, client, held, referers, browser, secure_link,
-            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard, texts: _,
+            secure_link_expires, slice_range, userid, userid_ctx, uninitialized, warned, errors, evaluating, cycled, cycle_values, tables, sent, preread, heard, ahead, texts: _,
         } = self;
         (*number, *limit_rate, *steps, *fd) = Default::default();
         (*updater, *updated, *subrequest, *depth) = (false, None, false, 0);
@@ -171,6 +172,7 @@ impl Shared {
         vars.get_mut().forget();
         (forget(geo), forget(trailers), forget(mirrors), forget(warned), forget(cycle_values));
         (*unread.get_mut(), *finished.get_mut(), *cache_status.get_mut(), *background.get_mut(), *files.get_mut(), *gzip.get_mut()) = Default::default();
+        *ahead.get_mut() = None;
         (*limited.get_mut(), *secure_link_expires.get_mut(), *slice_range.get_mut(), *userid_ctx.get_mut()) = Default::default();
         (*config, *unparsed, *completion, *realip, *client, *heard) = Default::default();
         (id.0, held.0, counted.0) = Default::default();
@@ -1152,6 +1154,105 @@ fn log(var: &Var, r: &Request, s: &Sent, now: &Now, escape: Escape, out: &mut Ve
     let direct = plain(value.as_bytes());
     if direct { escaped(value.as_bytes(), escape, out) }
     direct
+}
+
+#[derive(Clone, Copy)]
+pub struct Passed<'a> {
+    pub addr: &'a str,
+    pub status: u16,
+    pub times: [std::time::Duration; 3],
+    pub bytes: [usize; 3],
+}
+
+pub struct Brief<'a> {
+    pub method: &'a str,
+    pub uri: &'a str,
+    pub target: &'a [u8],
+    pub version: &'a str,
+    pub host: &'a str,
+    pub host_line: &'a [u8],
+    pub server_name: &'a str,
+    pub local: SocketAddr,
+    pub tls: bool,
+    pub passed: Option<Passed<'a>>,
+    pub referer: Option<&'a [u8]>,
+    pub agent: Option<&'a [u8]>,
+    pub peer: SocketAddr,
+    pub number: u64,
+    pub requests: u64,
+    pub started: crate::clock::Stamp,
+    pub length: usize,
+    pub status: u16,
+    pub bytes: usize,
+    pub body: usize,
+}
+
+impl Brief<'_> {
+    pub fn knows(line: &Template) -> bool {
+        line.0.iter().all(|part| match part {
+            Part::Text(_) => true,
+            Part::Var(Var::Http(name)) => ["referer", "user-agent", "host", "x-forwarded-for"].iter().any(|n| name.eq_ignore_ascii_case(n)),
+            Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
+                | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength
+                | Var::ServerPort | Var::ServerAddr | Var::ServerName | Var::ServerProtocol | Var::Scheme | Var::RemotePort | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)),
+        })
+    }
+
+    pub fn log_line(&self, line: &Template, escape: Escape, out: &mut Vec<u8>) {
+        let now = Now::default();
+        for part in &line.0 {
+            let var = match part { Part::Text(t) => { out.extend_from_slice(&raw(t)); continue } Part::Var(v) => v };
+            let value = match var {
+                Var::Uri => Some(self.uri.as_bytes()),
+                Var::RequestMethod => Some(self.method.as_bytes()),
+                Var::RequestUri => Some(self.target),
+                Var::Request => {
+                    out.extend_from_slice(self.method.as_bytes());
+                    out.push(b' ');
+                    escaped(self.target, escape, out);
+                    out.push(b' ');
+                    Some(self.version.as_bytes())
+                }
+                Var::Host => Some(self.host.as_bytes()),
+                Var::Http(name) if name.eq_ignore_ascii_case("referer") => self.referer,
+                Var::Http(name) if name.eq_ignore_ascii_case("user-agent") => self.agent,
+                Var::Http(name) if name.eq_ignore_ascii_case("host") => Some(self.host_line),
+                Var::RemoteUser | Var::Http(_) => None,
+                Var::ServerName => Some(self.server_name.as_bytes()),
+                Var::ServerProtocol => Some(self.version.as_bytes()),
+                Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
+                Var::UpstreamAddr => self.passed.map(|p| p.addr.as_bytes()),
+                Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_) if self.passed.is_none() => None,
+                _ => { self.number(var, &now, out); continue }
+            };
+            match (value, escape) {
+                (Some(value), _) => escaped(value, escape, out),
+                (None, Escape::Default) => out.push(b'-'),
+                (None, _) => {}
+            }
+        }
+    }
+
+    fn number(&self, var: &Var, now: &Now, out: &mut Vec<u8>) {
+        let _ = match var {
+            Var::Status => write!(out, "{:03}", self.status),
+            Var::RequestLength => write!(out, "{}", self.length),
+            Var::BytesSent => write!(out, "{}", self.bytes),
+            Var::BodyBytesSent => write!(out, "{}", self.body),
+            Var::RemoteAddr => write!(out, "{}", self.peer.ip()),
+            Var::RemotePort => if self.peer.port() == 0 { Ok(()) } else { write!(out, "{}", self.peer.port()) },
+            Var::ServerAddr => write!(out, "{}", self.local.ip()),
+            Var::ServerPort => if self.local.port() == 0 { Ok(()) } else { write!(out, "{}", self.local.port()) },
+            Var::UpstreamStatus => write!(out, "{}", self.passed.map_or(0, |p| p.status)),
+            Var::UpstreamTime(i) => write!(out, "{}", seconds(self.passed.map_or(Default::default(), |p| p.times[*i]))),
+            Var::UpstreamBytes(i) => write!(out, "{}", self.passed.map_or(0, |p| p.bytes[*i])),
+            Var::Connection => write!(out, "{}", self.number),
+            Var::ConnectionRequests => write!(out, "{}", self.requests),
+            Var::RequestTime => write!(out, "{}", seconds(crate::clock::tick_instant().saturating_duration_since(self.started.instant()))),
+            Var::Msec => { let now = now.get(); write!(out, "{}.{:03}", now.timestamp(), now.timestamp_subsec_millis()) }
+            _ => { now.with_text(matches!(var, Var::TimeIso8601), |text| out.extend_from_slice(text)); Ok(()) }
+        };
+    }
 }
 
 fn escaped(value: &[u8], escape: Escape, out: &mut Vec<u8>) {

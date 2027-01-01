@@ -345,7 +345,7 @@ impl quinn::crypto::Session for Refused {
         true
     }
 
-    fn read_handshake(&mut self, _: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+    fn read_handshake(&mut self, _: &[u8], _: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
         Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x46), frame: None, reason: self.reason.clone() })
     }
 
@@ -437,8 +437,13 @@ impl quinn::crypto::Session for Tls {
         self.tls.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
-        self.tls.read_hs(buf).map_err(|e| match self.tls.alert() {
+    fn read_handshake(&mut self, buf: &[u8], space: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
+        let space = match space {
+            quinn_proto::SpaceId::Initial => rustls::quic::Space::Initial,
+            quinn_proto::SpaceId::Handshake => rustls::quic::Space::Handshake,
+            quinn_proto::SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
+        self.tls.read_hs_in_space(buf, space).map_err(|e| match self.tls.alert() {
             Some(alert) => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(alert.into()), frame: None, reason: e.to_string() },
             None => quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION, frame: None, reason: format!("TLS error: {e}") },
         })?;
@@ -586,7 +591,7 @@ fn asked_name(hello: &[u8]) -> Option<String> {
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
-        let name = asked_name(hello);
+        let name = crate::tls::hello_name(hello).as_deref().and_then(twinx_engine::request::valid_host);
         let found = self.by_name.search(|i| &self.servers[i].names, name.as_deref(), &Default::default());
         let found = found.map_err(|failed| quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x50), frame: None, reason: failed.0 })?;
         let server = found.map_or(fallback, |(i, _, _)| &self.servers[i]);
@@ -622,7 +627,7 @@ impl quinn::crypto::ServerConfig for Crypto {
 
     fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
         let inner = session(&self.default, version, params, self.id_limit);
-        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new(), ACCEPTING.take())), cipher: None, ciphers: Vec::new(), curves: Vec::new(), signed: [None; 2] })
+        Box::new(Tracked { inner, reused: false, early_data: self.default.1, name: None, hello: Some((self.clone(), version, *params, Vec::new(), ACCEPTING.take())), cipher: None, ciphers: Vec::new(), curves: Vec::new(), signed: [None; 2] })
     }
 }
 
@@ -630,7 +635,7 @@ struct Handshake { server_name: Option<String>, reused: bool, early: bool, ciphe
 
 type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>, Option<Client>);
 
-struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16>, curves: Vec<u16>, signed: crate::tls::Signed }
+struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, name: Option<String>, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16>, curves: Vec<u16>, signed: crate::tls::Signed }
 
 impl quinn::crypto::Session for Tracked {
     fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
@@ -643,7 +648,7 @@ impl quinn::crypto::Session for Tracked {
         let cipher = self.cipher.map(|c| crate::tls_names::cipher(c)).unwrap_or_default();
         let curve = group.map(crate::tls_names::curve).unwrap_or_default();
         let curves = self.curves.iter().map(|&g| crate::tls_names::curve(g)).collect::<Vec<_>>().join(":");
-        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers), curve, curves, sigalgs: self.signed.map(crate::tls::sigalg), alpn: data.protocol.unwrap_or_default() }))
+        Some(Box::new(Handshake { server_name: self.name.clone(), reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers), curve, curves, sigalgs: self.signed.map(crate::tls::sigalg), alpn: data.protocol.unwrap_or_default() }))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
@@ -662,21 +667,22 @@ impl quinn::crypto::Session for Tracked {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+    fn read_handshake(&mut self, buf: &[u8], space: quinn_proto::SpaceId) -> Result<bool, quinn_proto::TransportError> {
         if let Some((_, _, _, hello, _)) = &mut self.hello {
             hello.extend_from_slice(buf);
             let length = hello.get(1..4).map(|l| usize::from(l[0]) << 16 | usize::from(l[1]) << 8 | usize::from(l[2]));
             if length.is_none_or(|l| hello.len() < 4 + l) { return Ok(false) }
             let Some((crypto, version, params, hello, client)) = self.hello.take() else { return Ok(false) };
+            self.name = crate::tls::hello_name(&hello);
             self.ciphers = crate::tls::hello_ciphers(&hello).unwrap_or_default();
             self.curves = crate::tls::hello_groups(&hello).unwrap_or_default();
             let chosen = crypto.loaded(crypto.chosen(&hello)?, &hello, client)?;
             if !Arc::ptr_eq(&chosen.2, &crypto.default.2) { self.inner = session(&chosen, version, &params, crypto.id_limit); }
             self.early_data = chosen.1;
-            return self.read_handshake(&hello);
+            return self.read_handshake(&hello, space);
         }
         crate::tls::take_resumed();
-        let (read, signed) = crate::tls::with_signed(self.signed, || self.inner.read_handshake(buf));
+        let (read, signed) = crate::tls::with_signed(self.signed, || self.inner.read_handshake(buf, space));
         self.signed = signed;
         self.reused |= crate::tls::take_resumed();
         read
@@ -837,7 +843,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let [sigalg, client_sigalg] = conn.handshake_data().and_then(|d| d.downcast::<Handshake>().ok()).map(|d| d.sigalgs).unwrap_or_default();
     let mut session = crate::tls::Session { id, sigalg, client_sigalg, protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: crate::vars::text(&data.alpn), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), curve: data.curve.clone(), curves: data.curves.clone(), quic: true, ..crate::tls::Session::default() };
     let chain = conn.peer_identity().and_then(|p| p.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()).map(|c| *c).unwrap_or_default();
-    let server = crate::http::server(&config, listen, true, data.server_name.as_deref(), &Default::default()).0;
+    let server = crate::http::server(&config, listen, true, data.server_name.as_deref().and_then(twinx_engine::request::valid_host).as_deref(), &Default::default()).0;
     let owner = if server.tls.is_some() { server } else { crate::http::default_of(&config, listen, true) };
     if let Some(tls) = &owner.tls {
         if crate::tls::peer(&mut session, chain, tls, owner.level.resolver.as_ref().map(|r| (r, owner.level.resolver_timeout)), (&server.level.error_log, number)).await.is_none() { return }
@@ -865,6 +871,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     });
     let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), since: Cell::new(crate::clock::tick_instant()), done: crate::stream::Bell::default(), unheard: RefCell::new(Unheard::new()) }));
     let (mut number, mut next) = (0, 0);
+    let shorts = Shorts::of(&config, listen);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     let mut unused = std::pin::pin!(active.unused(level.keepalive_timeout));
     loop {
@@ -876,17 +883,43 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
             () = std::future::ready(()), if crate::http::shutting() => break,
             () = &mut unused => return conn.close(NO_ERROR.into(), b"keepalive timeout"),
         };
-        let Ok((send, recv)) = accepted else { return };
+        let Ok((mut send, mut recv)) = accepted else { return };
         number += 1;
         let index = u64::from(recv.id()) >> 2;
         next = next.max(index + 1);
         let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
         seat.idle(false);
+        let mut early = Early::default();
+        if let Some(shorts) = shorts.as_ref().filter(|_| !last) {
+            match shorts.answer(&mut send, &mut recv, &session, number).await {
+                Ok(left) if left.is_empty() => {
+                    active.unheard.borrow_mut().add(send.stopped());
+                    active.count.set(active.count.get() - 1);
+                    if active.count.get() == 0 { seat.idle(true); }
+                    active.since.set(crate::clock::tick_instant());
+                    continue;
+                }
+                Ok(left) => {
+                    let (active, seat, stopped) = (active.clone(), seat.clone(), send.stopped());
+                    crate::clock::spawn_local(async move {
+                        let _ = send.write_chunk(left).await;
+                        drop(send);
+                        active.unheard.borrow_mut().add(stopped);
+                        active.count.set(active.count.get() - 1);
+                        if active.count.get() == 0 { seat.idle(true); }
+                        active.since.set(crate::clock::tick_instant());
+                        active.done.ring();
+                    });
+                    continue;
+                }
+                Err(read) => early = read,
+            }
+        }
         let (from, session, active, seat) = ((conn.remote_address(), handshaking.get()), session.clone(), active.clone(), seat.clone());
         let stopped = send.stopped();
         crate::clock::begin(Box::pin(async move {
-            request((send, recv), from, &session, (connected, number)).await;
+            request((send, recv), from, &session, (connected, number), early).await;
             active.unheard.borrow_mut().add(stopped);
             active.count.set(active.count.get() - 1);
             if active.count.get() == 0 { seat.idle(true); }
@@ -990,13 +1023,15 @@ fn recycle_small(mut buf: Vec<u8>) {
     HEADS.with_borrow_mut(|spare| if (256..=2048).contains(&buf.capacity()) && spare.len() < 64 { spare.push(buf) });
 }
 
-async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64)) {
+async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAddr, bool), session: &Session, (connected, number): (Instant, u64), early: Early) {
     let conn = &session.conn;
     let sid = u64::from(recv.id());
-    let mut frames = Frames { buf: small(), count: session.count.clone(), ..Frames::default() };
+    let mut frames = Frames { buf: if early.read.capacity() == 0 { small() } else { early.read }, reset: early.reset, count: session.count.clone(), ..Frames::default() };
     let (number_of, size) = session.limits;
     let mut scan = Scan::new(&session.table, size, number_of * size, session);
-    let mut wait = Wait::default();
+    let mut wait = Wait { heard: frames.buf.len(), ..Wait::default() };
+    session.count.add(wait.heard, 0);
+    if wait.heard > 0 && session.count.flooded() { return session.flooded(" while reading client request", None) }
     let (block, over, seen) = loop {
         let read = read_head(&mut recv, &mut frames, &mut scan, (session, &mut wait)).await;
         if matches!(&read, Err(broken) if !matches!(broken, Broken::Blocked(_) | Broken::Flood)) { session.count.add(0, spelled(&scan.seen(&frames.buf))); }
@@ -1174,6 +1209,86 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
     tokio::join!(biased; exchanging, reading, writing);
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Ready { bytes: bytes::Bytes, payload: usize }
+
+impl Ready {
+    pub(crate) fn of(head: &[u8], body: &[u8]) -> Ready {
+        let Some((status, headers)) = crate::h2::answer_head(head) else { return Ready::default() };
+        let block = encode(status, &headers);
+        let mut bytes = Vec::with_capacity(framed(block.len()) + framed(body.len()));
+        frame(&mut bytes, HEADERS, &block);
+        if !body.is_empty() { frame(&mut bytes, DATA, body); }
+        let payload = block.len() + body.len();
+        recycle_small(block);
+        Ready { bytes: bytes.into(), payload }
+    }
+}
+
+#[derive(Default)]
+struct Early { read: Vec<u8>, reset: bool }
+
+struct Shorts { header_buffer: usize, stream_buffer: u64 }
+
+impl Shorts {
+    fn of(config: &Config, listen: SocketAddr) -> Option<Shorts> {
+        let level = &crate::http::default_of(config, listen, true).level;
+        crate::http::short::over_h3(config, listen).then(|| Shorts { header_buffer: level.header_buffer, stream_buffer: level.http3_stream_buffer_size })
+    }
+
+    async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, session: &Session, number: u64) -> Result<bytes::Bytes, Early> {
+        let mut early = Early { read: small(), reset: false };
+        if !whole(recv, &mut early).await { return Err(early) }
+        let Some((fields, required, length)) = self.fields(&early.read, session) else { return Err(early) };
+        let Some(mut streamed) = crate::http::short::answer_h3(&session.config, session.addrs.0, self.header_buffer, &fields, self.stream_buffer) else { return Err(early) };
+        let ready = std::mem::take(&mut streamed.ready);
+        let whole = ready.bytes.len();
+        if whole == 0 || whole as u64 > self.stream_buffer { return Err(early) }
+        let mut out = [ready.bytes];
+        let wrote = std::future::poll_fn(|cx| Poll::Ready(matches!(std::pin::pin!(send.write_chunks(&mut out)).poll(cx), Poll::Ready(Ok(_))))).await;
+        if !wrote { return Err(early) }
+        #[cfg(test)]
+        tests::SHORT.set(tests::SHORT.get() + 1);
+        session.count.add(early.read.len(), spelled(&fields));
+        session.count.add(whole, ready.payload);
+        recycle_small(early.read);
+        session.decoded(required, recv.id().into());
+        crate::shm::count(crate::shm::Stat::Requests);
+        let addrs = session.addrs((session.conn.remote_address(), false));
+        streamed.log(&session.config, &addrs, &fields, (number, length));
+        let [left] = out;
+        Ok(left)
+    }
+
+    fn fields(&self, read: &[u8], session: &Session) -> Option<(Block, u64, usize)> {
+        let mut at = 0;
+        let (_, length) = read_varint(read, &mut at).zip(read_varint(read, &mut at))?;
+        let block = &read[at..];
+        let (number, size) = session.limits;
+        if length != block.len() as u64 || block.len() > size || session.count.flooded_with(read.len()) { return None }
+        let table = session.table.borrow();
+        let (required, base, at) = table.prefix(block).ok()?;
+        if required > table.inserted() { return None }
+        let fields = table.fields(block, at, base, size, number * size).ok()?;
+        (fields.bytes.len() <= number * size).then(|| (fields, required, framed(block.len())))
+    }
+}
+
+async fn whole(recv: &mut RecvStream, Early { read, reset }: &mut Early) -> bool {
+    std::future::poll_fn(|cx| loop {
+        let chunk = std::pin::pin!(recv.read_chunk(usize::MAX, true)).poll(cx);
+        match chunk {
+            Poll::Ready(Ok(Some(chunk))) => read.extend_from_slice(&chunk.bytes),
+            Poll::Ready(Ok(None)) => return Poll::Ready(read.first() == Some(&(HEADERS as u8))),
+            Poll::Ready(Err(quinn::ReadError::Reset(_))) => { *reset = true; return Poll::Ready(false) }
+            _ => return Poll::Ready(false),
+        }
+        let mut at = 0;
+        let ends = read_varint(read, &mut at).zip(read_varint(read, &mut at));
+        if !ends.is_some_and(|(kind, length)| kind == HEADERS && length == (read.len() - at) as u64) { return Poll::Ready(false) }
+    }).await
+}
+
 #[derive(Default)]
 struct Wait { until: Option<tokio::time::Instant>, heard: usize }
 
@@ -1345,6 +1460,7 @@ impl Turns {
 }
 
 async fn finished(recv: &mut RecvStream, frames: &mut Frames) -> bool {
+    if frames.reset { return false }
     tokio::select! {
         biased;
         chunk = recv.read_chunk(usize::MAX, true) => match chunk {
@@ -1525,7 +1641,11 @@ impl Count {
     }
 
     fn flooded(&self) -> bool {
-        self.total.get() / 8 > self.payload.get() + UNPAID_ALLOWANCE
+        self.flooded_with(0)
+    }
+
+    fn flooded_with(&self, more: usize) -> bool {
+        (self.total.get() + more as u64) / 8 > self.payload.get() + UNPAID_ALLOWANCE
     }
 }
 
@@ -1609,6 +1729,7 @@ async fn read_checked(recv: &mut RecvStream, frames: &mut Frames, mut scan: Opti
 async fn read_head(recv: &mut RecvStream, frames: &mut Frames, scan: &mut Scan<'_>, (session, wait): (&Session, &mut Wait)) -> Result<(u64, Vec<u8>), Broken> {
     loop {
         if let Some(next) = frames.next(&mut Some(&mut *scan), true) { return next }
+        if frames.reset { return Err(Broken::Reset) }
         let chunk = tokio::select! {
             biased;
             chunk = recv.read_chunk(usize::MAX, true) => chunk,
@@ -1803,14 +1924,17 @@ impl Session {
         let (required, base, at) = self.table.borrow().prefix(block).map_err(Broken::Field)?;
         if !self.wait(required, recv, wait).await? { return Ok(None) }
         let fields = self.table.borrow().fields(block, at, base, self.limits.1, self.limits.0 * self.limits.1).map_err(Broken::Field)?;
-        if required > 0 {
-            let mut out = Vec::new();
-            write_integer(&mut out, 0x80, 7, sid as usize);
-            self.instruct(&out);
-            let mut table = self.table.borrow_mut();
-            table.acked = table.acked.max(required);
-        }
+        self.decoded(required, sid);
         Ok(Some(fields))
+    }
+
+    fn decoded(&self, required: u64, sid: u64) {
+        if required == 0 { return }
+        let mut out = Vec::new();
+        write_integer(&mut out, 0x80, 7, sid as usize);
+        self.instruct(&out);
+        let mut table = self.table.borrow_mut();
+        table.acked = table.acked.max(required);
     }
 }
 
@@ -2183,7 +2307,7 @@ mod tests {
     #[test]
     fn with_retry_an_unvalidated_address_is_retried_and_a_new_token_validates_the_next_connection() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2219,7 +2343,7 @@ mod tests {
     #[test]
     fn after_shutdown_starts_an_open_connection_still_answers_and_a_new_initial_gets_no_connection() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2358,7 +2482,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
@@ -2417,7 +2541,7 @@ mod tests {
 
     fn over_quic_with<F: std::future::Future<Output = ()>>(config: Arc<Config>, alpn: &[u8], user: impl FnOnce(Connection) -> F) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2448,7 +2572,7 @@ mod tests {
         let _alone = crate::http::tests::alone();
         let dir = std::env::temp_dir().join(format!("twinx-h3-drain-{}", std::process::id()));
         let config = configured(&dir, "location / { return 200 ok; }");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2478,7 +2602,7 @@ mod tests {
         let _alone = crate::http::tests::alone();
         let dir = std::env::temp_dir().join(format!("twinx-h3-lost-{}", std::process::id()));
         let config = configured(&dir, "client_header_timeout 30s; location / { return 200 ok; }");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2595,7 +2719,7 @@ mod tests {
         let quic = |early: bool| {
             let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
             let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
-            let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+            let tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
             quic_of(tls, early)
         };
         let exact = |n: &str| vec![crate::conf::ServerName::Exact(n.into())];
@@ -2621,9 +2745,57 @@ mod tests {
     }
 
     #[test]
+    fn a_handshake_message_split_over_two_packet_number_spaces_is_an_error() {
+        use quinn::crypto::{ClientConfig, ServerConfig, Session};
+        use quinn_proto::SpaceId::{Data, Handshake, Initial};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let params = quinn_proto::transport_parameters::TransportParameters::read(quinn::Side::Server, &mut &[][..]).unwrap();
+        let written = |session: &mut dyn Session| {
+            let mut out = Vec::new();
+            session.write_handshake(&mut out);
+            out
+        };
+        let peers = || {
+            let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+            let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+            let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::provider()).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+            client.alpn_protocols = vec![b"h3".to_vec()];
+            let client = Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap());
+            let server = Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 });
+            let (mut client, mut server) = (client.start_session(1, "localhost", &params).unwrap(), server.start_session(1, &params));
+            let hello = written(&mut *client);
+            let (start, end) = hello.split_at(hello.len() / 2);
+            server.read_handshake(start, Initial).unwrap();
+            server.read_handshake(end, Initial).unwrap();
+            client.read_handshake(&written(&mut *server), Initial).unwrap();
+            let flight = written(&mut *server);
+            (client, server, flight)
+        };
+        let halves = |session: &mut dyn Session, message: &[u8], second| {
+            let (start, end) = message.split_at(message.len() / 2);
+            session.read_handshake(start, Handshake).unwrap();
+            session.read_handshake(end, second).map(|_| session.is_handshaking()).map_err(|e| e.code)
+        };
+        let unexpected = Err(quinn_proto::TransportErrorCode::crypto(10));
+
+        let (mut client, _, flight) = peers();
+        assert_eq!(halves(&mut *client, &flight, Data), unexpected);
+
+        for (second, result) in [(Handshake, Ok(false)), (Data, unexpected)] {
+            let (mut client, mut server, flight) = peers();
+            assert_eq!(halves(&mut *client, &flight, Handshake), Ok(false));
+            let mut finished = written(&mut *client);
+            finished.extend(written(&mut *client));
+            assert_eq!(halves(&mut *server, &finished, second), result);
+        }
+    }
+
+    #[test]
     fn a_resumed_quic_session_is_reused_and_takes_early_data() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
@@ -2881,6 +3053,164 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(*got.borrow(), Some((true, true)));
+    }
+
+    thread_local! { pub(super) static SHORT: Cell<usize> = const { Cell::new(0) } }
+
+    #[test]
+    fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir")).unwrap();
+        for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385), ("moved.css", 9), ("dir/index.html", 6)] {
+            std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        }
+        let of = |method: &str, path: &str, more: &[(&str, &str)]| {
+            let mut block = vec![0, 0];
+            for (n, v) in [(":method", method), (":scheme", "https"), (":path", path), (":authority", "h:81"), ("referer", "http://r/\"")].iter().chain(more) { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            out
+        };
+        let asked = [
+            of("GET", "/empty", &[]), of("GET", "/a.html?a=1", &[]), of("GET", "/b", &[]), of("HEAD", "/c", &[]), of("HEAD", "/a.html", &[]), of("GET", "/t", &[]), of("GET", "/full/a.html", &[]),
+            of("HEAD", "/t", &[]), of("GET", "/c", &[]), of("GET", "/none", &[]), of("GET", "/dir", &[]), of("GET", "/dir/?a=1", &[]), of("GET", "/a.html", &[("range", "bytes=1-2")]),
+        ];
+        for (outside, lines, shortly) in [("", "", 8), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 8), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 7), ("", "expires max; add_header Cache-Control public;", 8), ("", "expires epoch;", 8), ("", "expires modified 1h;", 8), ("", "try_files $uri /a.html =404;", 10), ("", "try_files $uri $uri/ =404;", 8), ("", "try_files $uri /moved.css;", 10)] {
+            for window in [None, Some(100u32)] {
+                let mut told = Vec::new();
+                for usual in ["", "allow all;"] {
+                    for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
+                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires modified -1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                    let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
+                    let got = seen.clone();
+                    SHORT.set(0);
+                    over_quic(config, |conn| async move {
+                        if let Some(window) = window { conn.set_receive_window(window.into()); }
+                        for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
+                    });
+                    assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
+                    let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
+                    let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
+                    assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
+                    told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
+                }
+                assert_eq!(told[0].1.lines().count(), asked.len() - 1, "{}", told[0].1);
+                assert_eq!(told[0], told[1], "{outside} {lines}");
+                assert_eq!(told[0].1.matches(" HTTP/3.0 /moved.css 200 ").count(), if lines.contains("moved") { 3 } else { 0 }, "{}", told[0].1);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn used(short: &crate::http::Short) -> bool {
+        matches!(short, crate::http::Short::Text(text) if text.used_over_h3())
+    }
+
+    fn quiet(dir: &std::path::Path, http: &str, location: &str) -> Arc<Config> {
+        let text = format!("events {{ }} http {{ access_log off; ssl_reject_handshake on; {http} server {{ listen 127.0.0.1:1 quic; location / {{ {location} }} }} }}");
+        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
+    }
+
+    fn undated(mut answer: Vec<u8>) -> Vec<u8> {
+        for ago in 0..5 {
+            let mut date = Vec::new();
+            write_prefixed(&mut date, crate::expires::http_date(crate::clock::seconds() - ago).as_bytes(), false, (0, 0x80, 7));
+            if let Some(at) = answer.windows(date.len()).position(|w| w == date) { answer.splice(at..at + date.len(), *b"date"); }
+        }
+        answer
+    }
+
+    async fn answers(conn: &Connection, asked: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut streams = Vec::new();
+        for asked in asked {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(asked).await.unwrap();
+            send.finish().unwrap();
+            streams.push(recv);
+        }
+        let mut answers = Vec::new();
+        for mut recv in streams {
+            answers.push(undated(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap()));
+        }
+        answers
+    }
+
+    #[test]
+    fn a_text_is_answered_alike_on_the_short_and_the_usual_path() {
+        let long = "x".repeat(1200);
+        let data = |head: Vec<u8>| { let mut out = head; frame(&mut out, DATA, b"four"); out };
+        let of = |fields: &[(&str, &str)]| {
+            let mut block = vec![0, 0];
+            for (n, v) in fields { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            out
+        };
+        let cases = [
+            (head("/", &[]), true), (head("/a?b=c", &[("user-agent", "x"), ("cookie", "a=b"), ("cookie", "c=d"), ("priority", "u=1")]), true),
+            (head("/", &[("x-any", "1")]), false), (head("/", &[("host", "localhost")]), false), (head("/", &[("user-agent", &long)]), false),
+            (head("/", &[(":method", "GET")]), false), (head("/%41", &[]), false), (data(head("/", &[])), false),
+            (of(&[(":method", "HEAD"), (":scheme", "https"), (":path", "/"), (":authority", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("host", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":authority", "a")]), false),
+            (of(&[(":method", "GET"), (":scheme", "https"), (":path", "/"), ("accept", "x"), (":authority", "a")]), false),
+        ];
+        let dir = std::env::temp_dir();
+        for lines in ["return 200 ok;", "add_header X-A 1; add_header Connection close; server_tokens off; return 404 none;", "types { } default_type a/b; return 503 busy;"] {
+            let mut got = Vec::new();
+            for before in ["", "set $x 1;"] {
+                let config = quiet(&dir, "", &format!("{before} {lines}"));
+                let (kept, seen, cases) = (config.clone(), Rc::new(RefCell::new(Vec::new())), &cases);
+                let answered = seen.clone();
+                over_quic(config, |conn| async move {
+                    for (asked, takes) in cases {
+                        let answer = answers(&conn, std::slice::from_ref(asked)).await;
+                        let used = kept.servers[0].locations[0].level.short.as_deref().is_some_and(used);
+                        assert_eq!(used, *takes && before.is_empty(), "{lines} {asked:?}");
+                        answered.borrow_mut().extend(answer);
+                    }
+                });
+                got.push(seen.take());
+            }
+            assert!(got[0].iter().all(|a| !a.is_empty()));
+            assert_eq!(got[0], got[1], "{lines}");
+        }
+    }
+
+    #[test]
+    fn the_last_request_of_a_connection_takes_the_usual_path() {
+        let config = quiet(&std::env::temp_dir(), "keepalive_requests 2;", "return 200 ok;");
+        let kept = config.clone();
+        over_quic(config, |conn| async move {
+            for short in [true, false] {
+                assert!(!answers(&conn, &[head("/", &[])]).await[0].is_empty());
+                assert_eq!(kept.servers[0].locations[0].level.short.as_deref().is_some_and(used), short);
+            }
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await.unwrap();
+            assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
+        });
+    }
+
+    #[test]
+    fn a_text_longer_than_the_window_of_the_client_arrives_whole() {
+        let text = "x".repeat(4000);
+        over_quic(quiet(&std::env::temp_dir(), "", &format!("return 200 {text};")), |conn| async move {
+            conn.set_receive_window(100u32.into());
+            for answer in answers(&conn, &vec![head("/", &[]); 20]).await { assert!(answer.ends_with(text.as_bytes())); }
+        });
+    }
+
+    #[test]
+    fn a_stream_reset_while_the_short_path_reads_it_is_reset_in_turn() {
+        over_quic(quiet(&std::env::temp_dir(), "", "return 200 ok;"), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/", &[])).await.unwrap();
+            send.reset(0x010c_u32.into()).unwrap();
+            let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_chunk(usize::MAX, true)).await;
+            assert!(matches!(reset, Ok(Err(quinn::ReadError::Reset(code))) if u64::from(code) == u64::from(NO_ERROR)), "{reset:?}");
+        });
     }
 
     #[test]
@@ -3200,7 +3530,7 @@ mod tests {
 
     fn quic_server() -> (quinn_proto::ServerConfig, rustls::ClientConfig) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
         let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
