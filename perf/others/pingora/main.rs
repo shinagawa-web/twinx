@@ -15,7 +15,11 @@ impl ProxyHttp for Proxy {
     fn new_ctx(&self) {}
 
     async fn upstream_peer(&self, _: &mut Session, _: &mut ()) -> Result<Box<HttpPeer>> {
-        Ok(Box::new(HttpPeer::new(&self.upstream, false, String::new())))
+        Ok(Box::new(HttpPeer::new(
+            &self.upstream,
+            false,
+            String::new(),
+        )))
     }
 
     async fn upstream_request_filter(
