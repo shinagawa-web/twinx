@@ -2016,19 +2016,44 @@ class ReleaseCounts(unittest.TestCase):
         self.assertTrue(self.failing(nginx, [("-t, a", "not ok"), *twinx]))
         self.assertTrue(self.failing(nginx, [("check, b", "ok")]))
 
+    def checked(self, nginx, twinx, record=None):
+        with tempfile.TemporaryDirectory() as directory:
+            harness = Path(directory) / "harness"
+            (harness / "nginx-tests" / "extra").mkdir(parents=True)
+            (harness / "nginx-not-passing").mkdir()
+            for module in ("release_counts.py", "run_tests.py", "ci.py"):
+                shutil.copy(Path(release_counts.__file__).parent / module, harness)
+            write_harness(harness, {DONE: "judged"})
+            if record:
+                (harness / "nginx-not-passing" / f"{DONE}.json").write_text(json.dumps(record))
+            for target, files in (("nginx", nginx), ("twinx", twinx)):
+                (harness.parent / f"nginx-tests-{target}-aarch64.json").write_text(json.dumps({"files": files}))
+            return subprocess.run([sys.executable, harness / "release_counts.py", directory, "aarch64"],
+                                  capture_output=True, text=True)
+
     def test_a_release_stops_when_a_file_fails(self):
         def written(states):
-            return json.dumps({"files": {DONE: {"planned": len(states), "tests": states}}})
-        with tempfile.TemporaryDirectory() as directory:
-            dist = Path(directory)
-            (dist / "nginx-tests-nginx-aarch64.json").write_text(written({"1 a": "ok", "2 b": "ok"}))
-            for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
-                                ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
-                (dist / "nginx-tests-twinx-aarch64.json").write_text(written(twinx))
-                done = subprocess.run([sys.executable, release_counts.__file__, str(dist), "aarch64"],
-                                      capture_output=True, text=True)
-                self.assertEqual(done.returncode, code)
-                self.assertEqual(DONE in done.stderr, code == 1)
+            return {DONE: {"planned": len(states), "tests": states}}
+        for twinx, code in (({"1 a": "ok", "2 b": "ok"}, 0), ({"1 a": "ok", "2 b refused": "ok"}, 0),
+                            ({"1 a": "ok", "2 b": "not ok"}, 1), ({"1 a": "ok", "2 b": "skip"}, 1)):
+            done = self.checked(written({"1 a": "ok", "2 b": "ok"}), written(twinx))
+            self.assertEqual(done.returncode, code)
+            self.assertEqual(DONE in done.stderr, code == 1)
+
+    def test_a_release_stops_when_a_file_did_not_run_on_nginx(self):
+        none = {DONE: {"planned": None, "skip_all": None, "tests": {}, "exit": 1}}
+        passed = {DONE: {"planned": 1, "skip_all": None, "tests": {"1 a": "ok"}, "exit": 0}}
+        failed = {DONE: {"planned": 1, "skip_all": None, "tests": {"1 a": "not ok"}, "exit": 1}}
+        skipped = {DONE: {"planned": 0, "skip_all": "no x", "tests": {}, "exit": 0}}
+        late = {DONE: {**passed[DONE], "exit": None, "timed_out": True}}
+        for nginx, twinx in ((none, failed), ({}, failed), (none, none), ({}, {}), (skipped, failed), (late, passed)):
+            with self.subTest(nginx=nginx, twinx=twinx):
+                done = self.checked(nginx, twinx)
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(f"1 files did not run on nginx on aarch64: {DONE}", done.stderr)
+        self.assertEqual(self.checked(passed, passed).returncode, 0)
+        self.assertEqual(self.checked(none, failed, {"did_not_run": "exit 1"}).returncode, 0)
+        self.assertEqual(self.checked(skipped, failed, {"skip_all": "no x"}).returncode, 0)
 
     def test_one_failing_of_a_name_that_occurs_twice(self):
         nginx = [("a", "ok"), ("a", "ok")]

@@ -164,21 +164,25 @@ fn udp(addr: SocketAddr, reuseport: bool, ipv6only: bool, buffers: [Option<usize
 pub fn serve(config: &Arc<Config>, worker: usize) {
     let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
     for (socket, addr) in sockets {
-        let Some(endpoint) = endpoint(config, socket, addr) else { continue };
+        let endpoint = match endpoint(config, socket, addr) {
+            Ok(endpoint) => endpoint,
+            Err(e) => { error(&crate::http::default_of(config, addr, true).level.error_log, &format!("no QUIC endpoint for {addr}: {e}")); continue }
+        };
         crate::clock::spawn_local(accept(config.clone(), endpoint, addr));
     }
 }
 
-fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
+fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Result<quinn::Endpoint, String> {
     let default_server = crate::http::default_of(config, addr, true);
     let tls_of = |s: &crate::conf::Server| s.tls.as_ref().map(|t| (t.quic(alpn(&s.level)), t.named().map(|n| Arc::new(Loads(n.clone(), s.level.error_log.clone())))));
-    let tls = tls_of(default_server).or_else(|| config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(tls_of))?;
+    let tls = tls_of(default_server).or_else(|| config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(tls_of)).ok_or("no certificate")?;
     let quic = |(tls, loads): (rustls::ServerConfig, Option<Arc<Loads>>)| {
         let tls = Arc::new(tls);
-        Some((Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).ok()?), tls.max_early_data_size > 0, tls, loads))
+        let initial = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13().and_then(|s| s.quic_suite()).ok_or("no cipher suite for the first packets")?;
+        Ok::<Quic, String>((Arc::new(quinn::crypto::rustls::QuicServerConfig::with_initial(tls.clone(), initial).map_err(|e| e.to_string())?), tls.max_early_data_size > 0, tls, loads))
     };
     let default = quic(tls)?;
-    let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(quic) };
+    let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(|tls| quic(tls).ok()) };
     let servers: Vec<Choice> = config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).map(choice).collect();
     let level = &default_server.level;
     let id_limit = level.quic_active_connection_id_limit.min(5);
@@ -190,12 +194,13 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (reset, token) = host_keys(level.quic_host_key.as_deref().and_then(std::sync::OnceLock::get).map_or(&random[..], |k| &k[..]));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token(level.quic_retry)).token_key(token);
-    socket.set_nonblocking(true).ok()?;
+    let failed = |e: std::io::Error| crate::http::os_error(&e).to_string();
+    socket.set_nonblocking(true).map_err(failed)?;
     let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
-    let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
+    let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).map_err(failed)?, level.quic_gso);
     let mut ends = quinn::EndpointConfig::new(reset);
     ends.cid_generator(move || Box::new(ids.clone()));
-    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(Passes)).ok()
+    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(Passes)).map_err(failed)
 }
 
 const SERVER_CID_LEN: usize = 20;
@@ -206,12 +211,10 @@ struct ServerIds {
     logs: Vec<(Arc<crate::log::Log>, usize)>,
 }
 
-impl ServerIds {
-    fn error(&self, msg: &str) {
-        let least = crate::conf::LEVELS.iter().position(|l| *l == "error");
-        let line = format!("{} [error] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
-        self.logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
-    }
+fn error(logs: &[(Arc<crate::log::Log>, usize)], msg: &str) {
+    let least = crate::conf::LEVELS.iter().position(|l| *l == "error");
+    let line = format!("{} [error] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 #[cfg(target_os = "linux")]
@@ -230,7 +233,7 @@ impl quinn_proto::ConnectionIdGenerator for ServerIds {
         let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id);
         match socket_key(self.fd) {
             Some(Ok(key)) => id[..8].copy_from_slice(&key.to_be_bytes()),
-            Some(Err(msg)) => { self.error(&msg); self.error("quic bpf failed to generate socket key") }
+            Some(Err(msg)) => { error(&self.logs, &msg); error(&self.logs, "quic bpf failed to generate socket key") }
             None => {}
         }
         quinn_proto::ConnectionId::new(&id)
@@ -584,10 +587,6 @@ type Client = ((SocketAddr, SocketAddr), SocketAddr, u64);
 
 thread_local! { static ACCEPTING: Cell<Option<Client>> = const { Cell::new(None) } }
 
-fn asked_name(hello: &[u8]) -> Option<String> {
-    crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase())
-}
-
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
@@ -603,7 +602,7 @@ impl Crypto {
 
     fn loaded(&self, chosen: &Quic, hello: &[u8], client: Option<Client>) -> Result<Quic, quinn_proto::TransportError> {
         let Some((loads, (addrs, listen, number))) = chosen.3.as_ref().zip(client) else { return Ok(chosen.clone()) };
-        match loads.0.load(&chosen.2, addrs, &asked_name(hello).unwrap_or_default()) {
+        match loads.0.load(&chosen.2, addrs, &crate::tls::hello_name(hello).unwrap_or_default()) {
             Some(Ok(tls)) => return Ok((chosen.0.clone(), chosen.1, tls, None)),
             Some(Err(crate::tls::Unloaded::File(e))) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
             Some(Err(crate::tls::Unloaded::OtherKey(e))) => {
@@ -3059,6 +3058,7 @@ mod tests {
 
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
+        let _stopped = crate::clock::stop();
         let dir = std::env::temp_dir().join(format!("twinx-h3-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
         for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385), ("moved.css", 9), ("dir/index.html", 6)] {
@@ -3113,15 +3113,6 @@ mod tests {
         Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
     }
 
-    fn undated(mut answer: Vec<u8>) -> Vec<u8> {
-        for ago in 0..5 {
-            let mut date = Vec::new();
-            write_prefixed(&mut date, crate::expires::http_date(crate::clock::seconds() - ago).as_bytes(), false, (0, 0x80, 7));
-            if let Some(at) = answer.windows(date.len()).position(|w| w == date) { answer.splice(at..at + date.len(), *b"date"); }
-        }
-        answer
-    }
-
     async fn answers(conn: &Connection, asked: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let mut streams = Vec::new();
         for asked in asked {
@@ -3132,13 +3123,14 @@ mod tests {
         }
         let mut answers = Vec::new();
         for mut recv in streams {
-            answers.push(undated(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap()));
+            answers.push(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap());
         }
         answers
     }
 
     #[test]
     fn a_text_is_answered_alike_on_the_short_and_the_usual_path() {
+        let _stopped = crate::clock::stop();
         let long = "x".repeat(1200);
         let data = |head: Vec<u8>| { let mut out = head; frame(&mut out, DATA, b"four"); out };
         let of = |fields: &[(&str, &str)]| {

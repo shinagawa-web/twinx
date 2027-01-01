@@ -18,7 +18,7 @@ pub struct Inherited {
 
 impl Inherited {
     pub fn unix(&self) -> Vec<SocketAddr> {
-        self.stream.iter().map(|s| s.1).filter(crate::unix::is).collect()
+        self.stream.iter().map(|s| s.1).chain(self.datagram.iter().map(|s| s.1)).filter(crate::unix::is).collect()
     }
 }
 
