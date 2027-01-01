@@ -55,7 +55,7 @@ impl std::fmt::Debug for Ahead {
 
 type Opened = (crate::ofc::Handle, std::fs::Metadata);
 
-enum Tried { File(Opened), Missing, Left }
+enum Tried<'a> { File(Opened), Moved(Cow<'a, str>), Missing, Left }
 
 pub enum Went { Sent(bool), Ahead(Box<Ahead>) }
 
@@ -84,11 +84,12 @@ pub struct Files {
     expires: expires::Expires,
     after: Vec<u8>,
     plain: bool,
+    indexed: bool,
 }
 
 const CLOSE: &str = "Connection: close\r\n";
 
-pub struct Asked<'a> { head: bool, pub path: &'a str, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
+pub struct Asked<'a> { head: bool, pub path: Cow<'a, str>, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
 
@@ -107,7 +108,7 @@ struct Written { status: u16, at: usize, length: Option<usize> }
 struct More { content: Vec<u8>, came: Came, at: usize, length: Option<usize> }
 
 impl Asked<'_> {
-    fn uri(&self) -> &str { self.found.get().map_or(self.path, String::as_str) }
+    fn uri(&self) -> &str { self.found.get().map_or(&self.path, String::as_str) }
 
     pub fn log(&self, (server, level): (&Server, &Level), (size, passed): (&Size, Option<Passed>), (local, peer, requests, started, length): (SocketAddr, (SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
         if level.access_log.is_empty() { return }
@@ -681,6 +682,7 @@ impl Files {
         Some(Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
             before: started(level, 200).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
+            indexed: !level.random_index && level.index.iter().all(|name| name.fixed().is_some()),
         })
     }
 
@@ -691,16 +693,36 @@ impl Files {
         }
     }
 
-    fn found(&self, level: &Level, asked: &Asked) -> Tried {
+    fn tested(&self, level: &Level, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+        if level.open_file_cache.is_none() { std::fs::metadata(path) } else { self.open(level, path).map(|(_, meta)| meta) }
+    }
+
+    fn index<'a>(&self, level: &'a Level, asked: &Asked) -> Option<Cow<'a, str>> {
+        if !self.indexed { return None }
+        let dir = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
+        let mut dir_tested = false;
+        for name in level.index.iter().filter_map(|name| name.fixed()) {
+            if name.starts_with('/') { return Some(Cow::Borrowed(name)) }
+            match self.tested(level, &dir.join(os_path(name))) {
+                Ok(_) => return Some(Cow::Owned(format!("{}{name}", asked.path))),
+                Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return None,
+                Err(_) if !dir_tested && !self.tested(level, &dir).is_ok_and(|meta| meta.is_dir()) => return None,
+                Err(_) => dir_tested = true,
+            }
+        }
+        None
+    }
+
+    fn found<'a>(&self, level: &'a Level, asked: &Asked) -> Tried<'a> {
         let Some(tf) = &level.try_files else {
-            if asked.path.ends_with('/') { return Tried::Left }
+            if asked.path.ends_with('/') { return self.index(level, asked).map_or(Tried::Left, Tried::Moved) }
             let Some(rest) = asked.path.get(self.cut..) else { return Tried::Left };
             return self.open(level, &twinx_engine::try_files::under(&self.base, rest)).map_or(Tried::Left, Tried::File)
         };
         for (name, wants_dir) in &tf.files {
             let name = match &name.0[..] {
-                [Part::Var(_)] => Cow::Borrowed(asked.path),
-                parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => asked.path }).collect()),
+                [Part::Var(_)] => Cow::Borrowed(&*asked.path),
+                parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => &asked.path }).collect()),
             };
             let path = twinx_engine::try_files::under(&self.base, &name);
             let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path).map(|(file, meta)| (Some(file), meta)) };
@@ -721,13 +743,14 @@ impl Files {
     fn settled<'a, 'b>(&'a self, (server, level): (&'a Server, &'a Level), asked: &mut Asked<'b>, fits: impl Fn(&Level) -> bool) -> Option<(&'a Level, &'a Files, Opened)> where 'a: 'b {
         let (mut level, mut files) = (level, self);
         for moves in 0..=MOST_MOVES {
-            if level.try_files.is_none() && !fits(level) { return None }
+            if level.try_files.is_none() && !fits(level) && !asked.path.ends_with('/') { return None }
             match files.found(level, asked) {
                 Tried::File(file) => return fits(level).then_some((level, files, file)),
                 Tried::Missing if moves < MOST_MOVES => {
                     let Fallback::Uri(uri) = &level.try_files.as_ref()?.fallback else { return None };
-                    (level, files) = moved(server, asked, uri.fixed()?)?;
+                    (level, files) = moved(server, asked, Cow::Borrowed(uri.fixed()?))?;
                 }
+                Tried::Moved(uri) if moves < MOST_MOVES => (level, files) = moved(server, asked, uri)?,
                 _ => return None,
             }
         }
@@ -881,7 +904,7 @@ pub(crate) fn answer_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_b
 
 fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usize, usize), asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     let (server, level, short, asked) = found_fields(config, (listen, false), header_buffers, asked)?;
-    (http2(config, listen, server) && (short.over_h2() || level.try_files.is_some())).then_some((server, level, short, asked))
+    (http2(config, listen, server) && (short.over_h2() || level.try_files.is_some() || asked.path.ends_with('/'))).then_some((server, level, short, asked))
 }
 
 fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
@@ -911,7 +934,7 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
     let (path, dot, rest) = target(whole)?;
     if !rest.is_empty() { return None }
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path, found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, close: false };
+    let asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, close: false };
     let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
@@ -921,7 +944,7 @@ fn placed<'a>(config: &'a Config, (listen, quic): (SocketAddr, bool), asked: &As
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, quic, Some(asked.host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < most { return None }
-    let (level, short, regex) = short_at(server, asked.path, &steps)?;
+    let (level, short, regex) = short_at(server, &asked.path, &steps)?;
     let (files, scripted) = (matches!(short, Short::Files(_)), matches!(short, Short::Fastcgi(_)));
     if regex && !scripted || asked.head && !files || asked.dot && !files && !scripted { return None }
     Some((server, level, short))
@@ -933,9 +956,9 @@ fn short_at<'a>(server: &'a Server, path: &str, steps: &Steps) -> Option<(&'a Le
     Some((level, level.short.as_deref()?, regex.is_some()))
 }
 
-fn moved<'a, 'b>(server: &'a Server, asked: &mut Asked<'b>, uri: &'b str) -> Option<(&'a Level, &'a Files)> {
+fn moved<'a, 'b>(server: &'a Server, asked: &mut Asked<'b>, uri: Cow<'b, str>) -> Option<(&'a Level, &'a Files)> {
     target(uri.as_bytes()).filter(|(path, ..)| path.len() == uri.len())?;
-    let (level, Short::Files(files), false) = short_at(server, uri, &Steps::default())? else { return None };
+    let (level, Short::Files(files), false) = short_at(server, &uri, &Steps::default())? else { return None };
     if asked.unlogged && !level.access_log.is_empty() { return None }
     asked.path = uri;
     Some((level, files))
@@ -950,7 +973,7 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
     let (mut host, mut host_line, mut referer, mut agent, mut seen, mut count, mut odd) = (None, None, None, None, 0u32, 0, false);
     let mut close = false;
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, found: Default::default(), dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, close }) }
+        if rest == b"\r\n" { return Some(Asked { head, path: path.into(), found: Default::default(), dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, close }) }
         let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
         let mut colon = rest.iter().position(|&c| !plain(c))?;
         if rest[colon] != b':' {
@@ -1496,6 +1519,8 @@ mod tests {
         }
         std::fs::create_dir(dir.join("own")).unwrap();
         std::fs::write(dir.join("own/spare.gif"), "moved g").unwrap();
+        for at in ["site/sub", "own/site"] { std::fs::create_dir_all(dir.join(at)).unwrap(); }
+        for (name, text) in [("site/index.html", "index"), ("site/i.html", "second"), ("site/sub/index.html", "index of sub"), ("own/site/index.html", "nested")] { std::fs::write(dir.join(name), text).unwrap(); }
         std::fs::File::options().write(true).open(dir.join("b")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1504,6 +1529,22 @@ mod tests {
                 (client, listener.accept().await.unwrap().0)
             };
             let undated = |text: String| text.split_inclusive("\r\n").filter(|line| !line.starts_with("Date: ")).collect::<String>();
+            let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>();
+            let compared = async |config: &Arc<Config>, asked: &str| loop {
+                let second = crate::clock::seconds();
+                let (mut client, server) = ends().await;
+                let mut stream = Stream::Tcp(server);
+                let left = std::future::poll_fn(|cx| Poll::Ready(answer(config, address(), (1024, asked.as_bytes()), &mut stream, |_| true, cx).and_then(|f| match f { Found::Answered(a) => Some(a.left), _ => None }))).await?;
+                assert!(left.is_empty());
+                drop(stream);
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                let usual = answered_bytes(config, &asked.replace("Host: a", "Host: a\r\nX_Any: 1"), ends().await).await;
+                if crate::clock::seconds() != second { continue }
+                let got = undated(latin(got));
+                assert_eq!(got, undated(latin(usual)), "{asked}");
+                break Some(got)
+            };
             for (lines, most) in [("", 32768), ("sendfile on;", 16384), ("etag off; keepalive_timeout 5 9; add_header X-A \u{e9};", 32768), ("open_file_cache max=9; server_tokens off;", 32768),
                 ("expires 1h;", 32768), ("expires -1h;", 32768), ("expires 0;", 32768), ("expires epoch;", 32768), ("expires max;", 32768), ("expires off;", 32768),
                 ("expires modified 1h;", 32768), ("expires modified -1h;", 32768), ("expires modified 0;", 32768), ("expires @15h30m;", 32768), ("expires @0;", 32768), ("expires @24h;", 32768),
@@ -1524,29 +1565,36 @@ mod tests {
                     let len = if spare { 7 } else { len };
                     for method in ["GET", "HEAD"] {
                         let asked = format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n\r\n");
-                        loop {
-                            let second = crate::clock::seconds();
-                            let (mut client, server) = ends().await;
-                            let mut stream = Stream::Tcp(server);
-                            let write = async |stream: &mut Stream| std::future::poll_fn(|cx| Poll::Ready(answer(&config, address(), (1024, asked.as_bytes()), stream, |_| true, cx).and_then(|f| match f { Found::Answered(a) => Some(a.left), _ => None }))).await;
-                            let wrote = write(&mut stream).await;
-                            let elsewhere = ["/a.html", "/b"].iter().any(|p| path == &p[1..] && (lines.contains(&format!("location = {p} {{ internal")) || *p == "/a.html" && lines.contains("location ~ html")));
-                            assert_eq!(wrote.is_some(), !elsewhere && len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
-                            let Some(left) = wrote else { break };
-                            assert!(left.is_empty());
-                            drop(stream);
-                            let mut got = Vec::new();
-                            client.read_to_end(&mut got).await.unwrap();
-                            let latin = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>();
-                            let usual = answered_bytes(&config, &asked.replace("Host: a", "Host: a\r\nX_Any: 1"), ends().await).await;
-                            if crate::clock::seconds() != second { continue }
-                            let got = undated(latin(got));
-                            assert!(!spare || got.contains("\r\nContent-Type: image/gif\r\nContent-Length: 7\r\n"), "{lines} {got}");
-                            assert_eq!(got, undated(latin(usual)), "{lines} {asked}");
-                            assert_eq!(got.contains("\r\nExpires: "), if lines.contains("location") { lines.split("location").nth(spare as usize).unwrap().contains("expires 1h") } else { lines.contains("expires") && !lines.contains("expires off;") }, "{lines} {got}");
-                            break
-                        }
+                        let got = compared(&config, &asked).await;
+                        let elsewhere = ["/a.html", "/b"].iter().any(|p| path == &p[1..] && (lines.contains(&format!("location = {p} {{ internal")) || *p == "/a.html" && lines.contains("location ~ html")));
+                        assert_eq!(got.is_some(), !elsewhere && len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
+                        let Some(got) = got else { continue };
+                        assert!(!spare || got.contains("\r\nContent-Type: image/gif\r\nContent-Length: 7\r\n"), "{lines} {got}");
+                        assert_eq!(got.contains("\r\nExpires: "), if lines.contains("location") { lines.split("location").nth(spare as usize).unwrap().contains("expires 1h") } else { lines.contains("expires") && !lines.contains("expires off;") }, "{lines} {got}");
                     }
+                }
+            }
+            for (lines, path, body) in [
+                ("", "site/", "index"), ("", "site/?a=1", "index"), ("index none.html i.html;", "site/", "second"), ("} location /al/ { alias DIR/site/;", "al/", "index"), ("} location /al/ { index no i.html; alias DIR/site/;", "al/", "second"),
+                ("expires 1h; add_header X-A 1;", "site/", "index"), ("expires 1h; } location = /site/index.html { root DIR/own; add_header X-N 1; etag off; keepalive_timeout 5 9;", "site/", "nested"), ("} location /site/ { add_header X-N 1;", "site/", "index"),
+                ("index sub;", "site/", ""), ("index sub/;", "site/", ""), ("index sub/; } location /site/sub/ {", "site/", "index of sub"), ("index i.html/x index.html;", "site/", ""),
+                ("index /site/i.html;", "dir/", "second"), ("index none.html /site/i.html;", "dir/", "second"), ("index /site/i.html;", "none/", "second"), ("index none.html /site/i.html;", "none/", ""), ("index none.html /site/i.html;", "a.html/", ""), ("index //site/i.html;", "dir/", ""),
+                ("", "dir/", ""), ("autoindex on;", "dir/", ""), ("autoindex on;", "site/", "index"), ("random_index on;", "site/", ""), ("random_index on;", "dir/", ""), ("", "none/", ""), ("index $host i.html;", "site/", ""), ("index i.html $host;", "site/", ""),
+                ("open_file_cache max=9;", "site/", "index"), ("open_file_cache max=9; open_file_cache_errors on; index none.html i.html;", "site/", "second"), ("open_file_cache max=9;", "dir/", ""),
+                ("index i.html; } location ~ html {", "site/", ""), ("index i.html; } location = /site/i.html { internal;", "site/", ""), ("index i.html; } location = /site/i.html { return 200 ok;", "site/", ""),
+                ("index i.html; } location = /site/i.html { try_files /none /site/index.html;", "site/", "index"), ("try_files $uri /site/; } location /site/ {", "none", "index"), ("try_files $uri $uri/ =404;", "site/", ""),
+                ("index /1/; } location /1/ { index /2/; } location /2/ { index /site/i.html;", "dir/", "second"), ("index /1/; } location /1/ { index /2/; } location /2/ { index /3/; } location /3/ { index /site/i.html;", "dir/", ""), ("index /dir/;", "dir/", ""),
+            ] {
+                let lines = &lines.replace("DIR", dir.to_str().unwrap());
+                let config = Arc::new(built(&format!("server {{ root {}; location / {{ {lines} }} }}", dir.display())));
+                for method in ["GET", "HEAD", "GET"] {
+                    let got = compared(&config, &format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n\r\n")).await;
+                    assert_eq!(got.is_some(), !body.is_empty(), "{lines} {path}");
+                    let Some(got) = got else { continue };
+                    let (head, sent) = got.split_once("\r\n\r\n").unwrap();
+                    assert_eq!(sent, if method == "GET" { body } else { "" }, "{lines} {path}");
+                    assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("\r\nContent-Type: text/html\r\n"), "{lines} {head}");
+                    assert_eq!((head.contains("\r\nX-N: 1"), head.contains("\r\nExpires: ")), (lines.contains("X-N"), lines.contains("X-A")), "{lines} {head}");
                 }
             }
             let config = built(&format!("server {{ root {}; location / {{ open_file_cache max=9; }} }}", dir.display()));
@@ -1652,6 +1700,8 @@ mod tests {
         std::fs::write(dir.join("f"), vec![b'x'; 32768]).unwrap();
         std::fs::write(dir.join("g.html"), vec![b'x'; 200]).unwrap();
         std::fs::write(dir.join("h.html"), vec![b'x'; 201]).unwrap();
+        std::fs::create_dir(dir.join("z")).unwrap();
+        std::fs::write(dir.join("z/i.html"), vec![b'x'; 202]).unwrap();
         let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1666,23 +1716,24 @@ mod tests {
             let line = "$server_port $server_addr $server_name $server_protocol $scheme $remote_port $http_host $http_x_forwarded_for $upstream_addr $upstream_status $upstream_response_time $upstream_connect_time $upstream_header_time $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
             let config = |escape: &str, usual: bool| {
                 let (name, also) = if usual { ("usual", "access_log /dev/null p;") } else { ("short", "") };
-                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /y/ {{ access_log {0}/first l; {also} try_files $uri /h.html; }} location = /h.html {{ access_log {0}/{name} l; {also} }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
+                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /y/ {{ access_log {0}/first l; {also} try_files $uri /h.html; }} location = /h.html {{ access_log {0}/{name} l; {also} }} location /z/ {{ access_log {0}/first l; {also} index none.html i.html; }} location = /z/i.html {{ access_log {0}/{name} l; {also} }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
                 assert_eq!(taken(&http, &ASKED.replace("/ ", "/f ")), !usual);
                 Arc::new(built(&http))
             };
             for escape in ["default", "json", "none"] {
-                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /y/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
+                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /y/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /z/?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
                     &format!("GET /t HTTP/1.1\r\nReferer: \t\u{e9} \r\nX-Any: 1\r\nHost: a\r\nCookie: {}\r\nUser-Agent: \t\r\n\r\n", "c".repeat(2000))] {
                     for usual in [false, true] {
                         TRIED.set(0);
                         logged(&config(escape, usual), asked, ends(false).await, 100).await;
-                        assert_eq!(TRIED.take(), (!usual && ["/x/", "/y/"].iter().any(|at| asked.contains(at))) as u32, "{asked}");
+                        assert_eq!(TRIED.take(), (!usual && ["/x/", "/y/", "/z/"].iter().any(|at| asked.contains(at))) as u32, "{asked}");
                     }
                     assert_eq!(log("short"), log("usual"), "{escape} {asked}");
                 }
             }
-            assert_eq!(log("short").lines().count(), 18);
+            assert_eq!(log("short").lines().count(), 21);
             assert_eq!(log("first"), "");
+            assert!(log("short").contains("192.0.2.7 - GET /z/i.html /z/?a=1 GET /z/?a=1 HTTP/1.1 200 202 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /h.html /y/none?a=1 GET /y/none?a=1 HTTP/1.1 200 201 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /g.html /x/none?a=1 GET /x/none?a=1 HTTP/1.1 200 200 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /f /f?a=%20b GET /f?a=%20b HTTP/1.1 200 32768 "), "{}", log("short"));
@@ -2035,7 +2086,7 @@ mod tests {
     fn params_of(config: &Config, asked: &str, tls: bool) -> Option<Vec<(String, String)>> {
         let (server, _, _, found) = found(config, (address(), tls), config.servers[0].level.large_header_buffers.1, asked.as_bytes()).unwrap();
         let mut sent = Vec::new();
-        records(config).asking(asked.as_bytes(), (found.path, found.host, &server.name), (("127.0.0.1:80".parse().unwrap(), "127.0.0.2:99".parse().unwrap(), &Default::default()), tls), &mut sent)?;
+        records(config).asking(asked.as_bytes(), (&found.path, found.host, &server.name), (("127.0.0.1:80".parse().unwrap(), "127.0.0.2:99".parse().unwrap(), &Default::default()), tls), &mut sent)?;
         assert_eq!(sent[..16], record(1, &[0, 1, 1, 0, 0, 0, 0, 0]));
         assert!(sent.len() % 8 == 0 && sent.ends_with(&[record(4, &[]), record(5, &[])].concat()));
         let (_, content, total) = crate::fastcgi::whole(&sent[16..]).unwrap();
