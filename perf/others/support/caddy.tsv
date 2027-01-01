@@ -77,9 +77,9 @@ latency	return, 16 connections, beside gzip of 5m	yes	respond, and encode { gzip
 latency	TLS, return, 16 connections, beside full handshakes	yes	tls c.pem k.pem and handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/tls
 latency	first byte, return	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
 latency	first byte, TLS	yes	tls c.pem k.pem and handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/tls
-latency	first byte, TLS, resumed	yes	tls c.pem k.pem and handle /return { respond "ok\n" 200 }; the placeholder {http.request.tls.resumed} gives true, and map turns it into "." for X-Reused	https://caddyserver.com/docs/json/apps/http/
+latency	first byte, TLS, resumed	yes	tls c.pem k.pem and handle /return { respond "ok\n" 200 }; the placeholder {http.request.tls.resumed} gives true, and map turns it into "r", anything else into "." for X-Reused	https://caddyserver.com/docs/json/apps/http/
 latency	first byte, HTTP/2	yes	tls c.pem k.pem (HTTP/2 is on by default) and handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/options#protocols
-latency	first byte, proxied as it comes	yes	reverse_proxy { flush_interval -1 }	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
+latency	first byte, proxied as it comes	yes	reverse_proxy { flush_interval -1 }, with keepalive off, as nginx keeps no connection here	https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming
 latency	return, a new connection per request, for 40 s	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
 latency	HTTP/2, 32 streams on each of 8 connections, for 40 s	yes	tls c.pem k.pem (HTTP/2 is on by default) and handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/options#protocols
 memory	static 10m, 50 slow readers	yes	root and file_server (Vary: Accept-Encoding and an ETag of its own kind are sent as well)	https://caddyserver.com/docs/caddyfile/directives/file_server

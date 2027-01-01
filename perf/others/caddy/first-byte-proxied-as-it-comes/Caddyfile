@@ -1,0 +1,24 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy 127.0.0.1:8091 {
+			flush_interval -1
+			header_up Host 127.0.0.1:8091
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive off
+			}
+		}
+	}
+}
