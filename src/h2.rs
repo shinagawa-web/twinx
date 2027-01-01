@@ -4333,7 +4333,7 @@ mod tests {
 
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
-        let _busy = serving_on();
+        let (_busy, _stopped) = (serving_on(), crate::clock::stop());
         let dir = std::env::temp_dir().join(format!("twinx-h2-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
         for (name, len) in [("empty", 0), ("a.html", 5), ("b", PIPE), ("c", PIPE + 1), ("moved.css", 9), ("dir/index.html", 6)] { std::fs::write(dir.join(name), vec![b'x'; len]).unwrap(); }

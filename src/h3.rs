@@ -3058,6 +3058,7 @@ mod tests {
 
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
+        let _stopped = crate::clock::stop();
         let dir = std::env::temp_dir().join(format!("twinx-h3-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
         for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385), ("moved.css", 9), ("dir/index.html", 6)] {
@@ -3112,15 +3113,6 @@ mod tests {
         Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
     }
 
-    fn undated(mut answer: Vec<u8>) -> Vec<u8> {
-        for ago in 0..5 {
-            let mut date = Vec::new();
-            write_prefixed(&mut date, crate::expires::http_date(crate::clock::seconds() - ago).as_bytes(), false, (0, 0x80, 7));
-            if let Some(at) = answer.windows(date.len()).position(|w| w == date) { answer.splice(at..at + date.len(), *b"date"); }
-        }
-        answer
-    }
-
     async fn answers(conn: &Connection, asked: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let mut streams = Vec::new();
         for asked in asked {
@@ -3131,13 +3123,14 @@ mod tests {
         }
         let mut answers = Vec::new();
         for mut recv in streams {
-            answers.push(undated(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap()));
+            answers.push(tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_to_end(1 << 16)).await.unwrap().unwrap());
         }
         answers
     }
 
     #[test]
     fn a_text_is_answered_alike_on_the_short_and_the_usual_path() {
+        let _stopped = crate::clock::stop();
         let long = "x".repeat(1200);
         let data = |head: Vec<u8>| { let mut out = head; frame(&mut out, DATA, b"four"); out };
         let of = |fields: &[(&str, &str)]| {
