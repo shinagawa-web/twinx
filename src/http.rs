@@ -142,11 +142,11 @@ pub fn bind(config: &Config, open: &[Listener], mut busy: impl FnMut(Option<&str
     let plan: Vec<(SocketAddr, Module, usize)> = addrs.into_iter().flat_map(|(addr, module)| (0..clones(addr)).map(move |n| (addr, module, n))).collect();
     let mut bound: Vec<Option<TcpListener>> = plan.iter().map(|_| None).collect();
     let in_use = os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
-    let mut datagram = false;
+    let (mut datagram, mut udp) = (false, Vec::new());
     for _ in 0..5 {
         let mut failed = false;
         if !datagram {
-            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config)) {
+            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config, &mut udp)) {
                 Ok(()) => datagram = true,
                 Err(e) if e.ends_with(&in_use) => { busy(Some(&e)); failed = true }
                 Err(e) => return Err(e),
