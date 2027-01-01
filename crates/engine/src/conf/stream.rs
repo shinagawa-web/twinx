@@ -995,7 +995,7 @@ impl Builder<'_> {
                 "ssl_stapling" => p.tls.stapling.0 = flag(d).map_err(at)?,
                 "ssl_stapling_verify" => p.tls.stapling.1.verify = flag(d).map_err(at)?,
                 "ssl_stapling_responder" => p.tls.stapling.1.responder = Some(d.args[0].clone()),
-                "ssl_stapling_file" => p.tls.stapling.1.file = Some(self.conf_path(&d.args[0])),
+                "ssl_stapling_file" => p.tls.stapling.1.file = self.optional_path(&d.args[0]),
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
                 "proxy_ssl_session_reuse" => { p.proxy_tls.reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {

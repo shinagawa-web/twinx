@@ -6,6 +6,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+import run_tests
+
 NUMBER = re.compile(r"\d+(?: |$)")
 SERVER_WAY = "-t, "
 CHECK_WAYS = ("check, ", "check --offline, ")
@@ -68,8 +70,20 @@ def all_ok(result):
     return result["planned"] == len(states) > 0 and set(states) == {"ok"} and not result.get("exit")
 
 
+def not_run(reference, names, records):
+    def ran(result, record):
+        if result.get("skip_all"):
+            return bool(record["skip_all"])
+        return bool(result.get("tests") and not result.get("timed_out") or record["did_not_run"])
+    return [name for name in names if not ran(reference.get(name, {}), records[name])]
+
+
 def check(dist, arch):
     reference, results = files_of(dist, arch)
+    names = sorted(set(run_tests.run_files()) | set(reference) | set(results))
+    missing = not_run(reference, names, run_tests.nginx_not_passing(names))
+    if missing:
+        sys.exit(f"release: {len(missing)} files did not run on nginx on {arch}: {', '.join(missing)}")
     failing = [name for name in count(reference, results)["failing"] if not all_ok(results[name])]
     if failing:
         sys.exit(f"release: {len(failing)} files fail on {arch}: {', '.join(failing)}")
