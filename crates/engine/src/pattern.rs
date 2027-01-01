@@ -241,6 +241,7 @@ fn classes(p: &str, end: &str) -> Result<String, regex::Error> {
             b'(' => {
                 let flags = after.strip_prefix('?').unwrap_or_default();
                 let (flags, next) = flags.split_at(flags.find(|c: char| !c.is_ascii_alphabetic() && !"^-".contains(c)).unwrap_or(flags.len()));
+                if flags.contains('R') { return Err(regex::Error::Syntax("subpattern call".into())) }
                 spaced |= flags.contains('x');
                 let (on, off) = flags.split_once('-').unwrap_or((flags, ""));
                 let set = (lines || on.contains('m')) && !off.contains('m');
@@ -344,7 +345,7 @@ pub fn pcre(p: &str) -> String {
         if let Some(quote) = after.strip_prefix('Q') {
             let (quoted, next) = quote.split_once("\\E").unwrap_or((quote, ""));
             out += &rest[..i];
-            out += &regex::escape(quoted);
+            for c in regex::escape(quoted).chars() { if c.is_ascii() && c.is_whitespace() { out += &format!("\\x{:02x}", u32::from(c)) } else { out.push(c) } }
             rest = next;
         } else {
             let end = i + 1 + after.chars().next().map_or(0, char::len_utf8);
@@ -420,10 +421,29 @@ mod tests {
     }
 
     #[test]
+    fn recursion_is_refused() {
+        for p in ["/A(?:(?R)|x)b", "a(?R)?", "(?i)a(?R)?b"] {
+            for e in [bytes_regex(p, false).unwrap_err(), BytesRegex::as_written(p).unwrap_err()] { assert!(e.contains("a subpattern call is not supported by twinx in "), "{p}: {e}"); }
+        }
+        for p in ["\\p{L}(?R)?z", "(?U)a(?R)?z"] { assert!(bytes_regex(p, false).unwrap_err().contains(" is not supported by twinx in "), "{p}"); }
+        for p in ["\\(?R", "[(?R)]", "(?<R>a)", "(?P<R>a)", "(?:R)", "\\Q(?R)\\E"] { assert!(bytes_regex(p, false).is_ok(), "{p}"); }
+    }
+
+    #[test]
     fn only_what_the_regex_crate_cannot_run_is_backtracked() {
         for p in ["^/a(b+)$", "[*+]", "[a++]", "\\Qa++\\E"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Plain(..)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Plain(..)), "{p}"); }
         for p in ["/(?!a)", "(a)\\1", "a++b", "(?>a)", "(?'n'a)", "a{X}"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Back(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Back(_)), "{p}"); }
         assert_eq!(Regex::new("/(?!a)(", false).unwrap_err(), "pcre2_compile() failed: missing closing parenthesis in \"/(?!a)(\"");
+    }
+
+    #[test]
+    fn blanks_count_in_quotes_and_not_in_a_class_with_two_x() {
+        let matches = |p: &str, text: &str| bytes_regex(p, false).unwrap().is_match(text.as_bytes(), &Steps::default()).unwrap();
+        for p in ["(?x)^ \\Qc d\\E $", "(?x)^ \\Qc d\\E (?!x) $", "(?x)^c[\\Q \\E]d$", "(?xx)^c[\\Q \\E]d$"] { assert!(matches(p, "c d") && !matches(p, "cd"), "{p}"); }
+        for (p, text, found) in [("(?xx)^[a - c]$", "b", true), ("(?xx)^[a - c]$", "-", false), ("(?xx)^[a - ]$", "-", true), ("(?xx)^[a - ]$", " ", false), ("(?xx)^[ ^a]$", "b", true), ("(?xx)^[ ]a]$", "]", true), ("(?xx)^[a\\ ]$", " ", true), ("(?xx)(?x)^[a b]$", " ", true), ("(?xx)(?-x)^[a b]$", " ", true), ("(?xx:^[a b])$", " ", false), ("(?:(?xx))^[a b]$", " ", true)] {
+            assert_eq!(matches(p, text), found, "{p} {text}");
+        }
+        crate::nginx_version::with(crate::nginx_version::NginxVersion::find("1.20").ok(), || assert!(matches("(?xx)^[a b]$", " ")));
     }
 
     #[test]
