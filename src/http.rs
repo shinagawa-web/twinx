@@ -2135,6 +2135,7 @@ pub trait Through {
     fn feed(&mut self, data: &[u8]);
     fn end(&mut self);
     fn next(&mut self) -> Next<'_>;
+    fn failed(&self) -> bool { false }
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::pending()) }
 }
 
@@ -2721,14 +2722,10 @@ pub(crate) fn server_when_read<'a>(config: &'a Config, listen: SocketAddr, ssl: 
 
 fn misdirected(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8) -> bool {
     let Some(ssl) = ssl.filter(|s| !s.server_name.is_empty() && verify > 0) else { return false };
-    match host {
-        Some(host) => valid_host(&ssl.server_name).is_some_and(|name| !name.eq_ignore_ascii_case(host)),
-        None => {
-            let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
-            let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
-            (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
-        }
-    }
+    if host.is_some_and(|host| valid_host(&ssl.server_name).is_none_or(|name| name.eq_ignore_ascii_case(host))) { return false }
+    let mut here = config.servers.iter().filter(|s| s.sockets.contains(&(listen, ssl.quic)));
+    let captures = here.next().is_some_and(|s| s.names.iter().any(|n| matches!(n, twinx_engine::server_name::ServerName::Regex(re) if re.groups() > 1)));
+    (captures || here.next().is_some()) && negotiated(config, listen, ssl).is_some()
 }
 
 fn log_misdirected(config: &Config, listen: SocketAddr, r: &mut Request) {
@@ -3593,6 +3590,8 @@ impl<'a, 's: 'a> Through for SsiRead<'a, 's> {
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
 
+    fn failed(&self) -> bool { self.failed.is_some() }
+
     fn ahead(&mut self) -> Onwards<'_> { Box::pin(std::future::poll_fn(|cx| { self.poll_all(cx); Poll::Pending })) }
 }
 
@@ -3649,6 +3648,8 @@ impl<'a, 's: 'a> Through for SsiCoded<'a, 's> {
     }
 
     fn next(&mut self) -> Next<'_> { Box::pin(self.piece()) }
+
+    fn failed(&self) -> bool { self.read.failed() }
 
     fn ahead(&mut self) -> Onwards<'_> { self.read.ahead() }
 }
@@ -6340,6 +6341,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 }
                 if given.is_none() { break }
             }
+            if through.as_ref().is_some_and(|t| t.failed()) && incoming.rest.as_ref().is_some_and(|rest| rest.store.is_none()) { return Some(true) }
             match &mut coder { Some(c) => c.written(), None if through.is_none() => release(&mut incoming.buffers, &mut lent, owned, end), None => {} }
         }
     }
@@ -12030,6 +12032,7 @@ pub(crate) mod tests {
         assert!(on(two, ssl("a"), None, 1) && on(two, ssl("B."), None, 1));
         assert!(!on(two, ssl("a"), None, 0) && !on(two, ssl("c"), None, 1) && !on(two, ssl(""), None, 1) && !on(two, None, None, 1));
         assert!(!on(one, ssl("a"), None, 1));
+        assert!(!on(one, ssl("a"), Some("b"), 2) && !on(two, ssl("c"), Some("b"), 2));
         assert!(String::from_utf8(special(421).body).unwrap().contains("<title>421 Misdirected Request</title>"));
     }
 
