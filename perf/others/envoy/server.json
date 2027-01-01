@@ -1,0 +1,5 @@
+{
+  "name": "Envoy",
+  "command": ["sh", "-c", "exec envoy --config-path \"$0\" --concurrency \"$(cat conf/concurrency)\" --disable-hot-restart", "@prefix@/conf/envoy.yaml"],
+  "version": ["envoy", "--version"]
+}
