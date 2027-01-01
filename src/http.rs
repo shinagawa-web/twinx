@@ -1402,7 +1402,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
         let level = found.1;
         let framing = framing.and_then(|n| if n.unwrap_or(0) > level.max_body { discard_unread(&r); Err(413) } else { Ok(n) });
         let expect = framing.is_ok() && expects(&r);
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0 || framing.is_ok_and(|n| n != Some(0)) && a_page_reads_body(server, found, &r)) { Reading::Discarded } else if with_ifs(level, |l| sends_unread(l, (l.scgi || l.uwsgi) && matches!(framing, Ok(None)))) { Reading::Unbuffered } else { Reading::Buffered };
         let mut widen = framing.as_ref().ok().and_then(|_| origin.as_mut()?.reading.take()).and_then(|tell| tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.auth_request.is_none()));
         let discarded = origin.is_some() && reading == Reading::Discarded;
         if reading == Reading::Unbuffered {
@@ -3028,14 +3028,25 @@ async fn preaccess(server: &Server, (prefix, level, auto): Found<'_>, r: &mut Re
 }
 
 fn page_reads_body(server: &Server, level: &Level, r: &Request, status: u16) -> bool {
-    let Some(page) = error_page_for(&level.error_page, status, true) else { return false };
+    error_page_for(&level.error_page, status, true).is_some_and(|page| leads_to_body(server, page, r))
+}
+
+fn a_page_reads_body(server: &Server, (prefix, level, _): Found<'_>, r: &Request) -> bool {
+    let later = |page: &&ErrorPage| !level.script.is_empty() || page.codes.iter().any(|c| !matches!(c, 400 | 408 | 413 | 414 | 421 | 494..=497));
+    let mut pages = level.error_page.iter().filter(later).peekable();
+    if pages.peek().is_none() { return false }
+    prepare(server, level, prefix, r);
+    pages.any(|page| leads_to_body(server, page, r))
+}
+
+fn leads_to_body(server: &Server, page: &ErrorPage, r: &Request) -> bool {
     let url = page.url.render(r, &Sent::default());
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
     let to = match error_page_target(page, &url, named.is_some()) {
         ErrorPageTarget::Failed | ErrorPageTarget::Redirect(_) => return false,
         _ => named.map_or_else(|| route::search(server, url.split('?').next().unwrap_or_default(), &r.shared.steps).0.1, |l| &l.level),
     };
-    reads_body(to, &server.level.script)
+    reads_body(to, &server.level.script) || named.is_some() && r.method == "PUT" && to.dav_methods & 1 != 0
 }
 
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
