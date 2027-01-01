@@ -114,7 +114,7 @@ run_test_binaries() {
     elif [ "$name" = twinx ]; then
       start_tests twinx-own-process rust_in "$tree" none "$dir" "$binary" --test-threads=1 "$OWN_PROCESS"
       start_tests twinx rust_in "$tree" none "$dir" "$binary" --test-threads="$SERVER_TEST_THREADS" --skip "$OWN_PROCESS"
-    elif [ "${UNIT_PART:-1/2}" = 1/2 ]; then
+    elif [ "${UNIT_PART:-2/2}" = 2/2 ]; then
       start_tests "$name" rust_in "$tree" none "$dir" "$binary" --test-threads="$TWINX_UNIT_THREADS"
     fi
   done

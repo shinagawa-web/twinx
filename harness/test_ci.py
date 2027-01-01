@@ -1374,10 +1374,10 @@ class BuildCopyTest(unittest.TestCase):
     def test_the_two_parts_run_every_test_once(self):
         both = 'echo "$LIB"; echo "$TWINX"'
         self.assertEqual(self.run_unit_tests(both, part="1/2"),
-                         ["ran /target/lib in /crates/lib", "ran /target/twinx in /crates/twinx --exact b",
-                          "ran doc-tests", "passed"])
+                         ["ran /target/twinx in /crates/twinx --exact b", "ran doc-tests", "passed"])
         self.assertEqual(self.run_unit_tests(both, part="2/2"),
-                         ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --exact a c", "passed"])
+                         ["ran /target/lib in /crates/lib", "ran /target/twinx in /crates/twinx _own",
+                          "ran /target/twinx in /crates/twinx --exact a c", "passed"])
         for part in ("1/2", "2/2"):
             self.assertEqual(self.run_unit_tests(both, "twinx", part)[-1], "failed")
             self.assertEqual(self.run_unit_tests(both, part=part, listed="")[-1], "failed")
