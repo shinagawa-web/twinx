@@ -1,0 +1,3 @@
+{
+  "length": "Envoy's gzip at level 1 makes a longer body than nginx's from the same text"
+}
