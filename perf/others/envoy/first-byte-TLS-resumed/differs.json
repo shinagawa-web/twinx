@@ -1,0 +1,3 @@
+{
+  "x-reused": "Envoy has no field for a reused session: a fixed text, so it does not show that the session was resumed"
+}
