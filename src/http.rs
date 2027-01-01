@@ -1159,8 +1159,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
-        let mut handed = origin.as_mut().and_then(|o| o.ahead.take());
-        let mut phase = handed.as_mut().map(|(begun, _)| std::mem::take(&mut begun.phase)).unwrap_or_default();
+        let mut phase = origin.as_mut().and_then(|o| o.ahead.as_mut()).map(|(begun, _)| std::mem::take(&mut begun.phase)).unwrap_or_default();
         let known = Cell::new(None::<Box<(String, (usize, usize))>>);
         let h3 = ssl.as_ref().is_some_and(|s| s.alpn == "h3");
         let sni = ssl.as_deref().filter(|_| h3 || !matches!(stream, Stream::Pipe(_)));
@@ -1281,7 +1280,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
         }
         drop(known);
         if let Some(begun) = &mut ahead { phase = std::mem::take(&mut begun.phase); }
-        if let Some((begun, at)) = handed { (ahead, started) = (Some(begun), at); }
+        if let Some((begun, at)) = origin.as_mut().and_then(|o| o.ahead.take()) { (ahead, started) = (Some(begun), at); }
         if read_on && !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut ssl); }
         let client = Client { config: owned, stream, buf, addrs: (listen, local, peer, ssl), fresh, origin, connected, requests, piped, nodelay, to_https, idle, between, texts };
         let asked = Asked { default: at, end, ends, overflowed, room, gone, started, pipelined, phase, ahead };
