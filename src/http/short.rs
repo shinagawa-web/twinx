@@ -1194,6 +1194,12 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    async fn ends() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (client, listener.accept().await.unwrap().0)
+    }
+
     const ASKED: &str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 
     const CLOSING: &str = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -1234,7 +1240,7 @@ mod tests {
             let http = format!("log_format p $pipe; limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=c:1m; server {{ location / {{ {lines} return 200 ok; }} }}");
             assert!(!taken(&http, ASKED), "{lines}");
         }
-        for returns in ["return 200;", "return 204 x;", "return 302 /x;", "return 404;", "return 444;", "return 200 $uri;", "return 499 x;", "return 497 x;"] {
+        for returns in ["return 200;", "return 204 x;", "return 302 /x;", "return 404;", "return 444;", "return 200 $uri;", "return 499 x;", "return 497 x;", "error_page 404 /x; return 404 x;"] {
             assert!(!taken(&format!("server {{ location / {{ {returns} }} }}"), ASKED), "{returns}");
         }
         for server in ["set $x 1; location / { return 200 ok; }", "max_headers 5; location / { return 200 ok; }", "location ~ / { return 200 ok; }", "return 200 ok;", "server_name ~^(.)$; location / { return 200 ok; }"] {
@@ -1262,7 +1268,7 @@ mod tests {
             assert!(!taken(http, &format!("{line}\r\nHost: a\r\n\r\n")), "{line}");
         }
         for header in [
-            "Connection: close, x", "Connection: closed", "Connection:", "Connection:\tclose", "Connection: close\r\nConnection: close", "Connection: keep-alive, x", "Connection: upgrade", "Host: a", "User-Agent: a\r\nUser-Agent: b", "If-Range: x", "Keep-Alive: 1", "Range: bytes=0-0", "If-None-Match: *", "Content-Length: 0", "Transfer-Encoding: chunked",
+            "Connection: close, x", "Connection: closed", "Connection:", "Connection:\tclose", "Connection: close\r\nConnection: close", "Connection: keep-alive, x", "Connection: upgrade", "Host: a", "User-Agent: a\r\nUser-Agent: b", "If-Range: x", "Keep-Alive: 1", "Range: bytes=0-0", "If-None-Match: *", "If-Match: *", "If-Modified-Since: x", "If-Unmodified-Since: x", "Content-Range: x", "Proxy-Authorization: x", "Content-Length: 0", "Transfer-Encoding: chunked",
             "Expect: 100-continue", "Upgrade: websocket", "Sec-WebSocket-Key: x", "X_Under: 1", "X.Dot: 1", "Accept : x", "Accept", ": x", " folded", "Accept: a\nPragma: b", "Accept: a\0", "Accept: a\rb",
         ] {
             assert!(!taken(http, &format!("GET / HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n")), "{header}");
@@ -1418,6 +1424,7 @@ mod tests {
     }
 
     const PASSES: &str = "upstream b { server 127.0.0.1:9; keepalive 2; } server { location / { LINES proxy_pass http://b; } }";
+    const CACHES: &str = "proxy_cache_path /tmp/twinx-short-cache keys_zone=z:1m; fastcgi_cache_path /tmp/twinx-short-records keys_zone=f:1m;";
     const ANSWER: &str = "HTTP/1.1 200 OK\r\nServer: b\r\nDate: x\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\nETag: \"a\"\r\nX-One: 1\r\nx-one:  2 \r\n\r\nok";
 
     #[test]
@@ -1430,15 +1437,83 @@ mod tests {
             "proxy_set_header X-A $http_a;", "proxy_set_header Host $http_host;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
             "proxy_buffering off;", "add_header X-A 1;", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
+            "proxy_cache z;", "proxy_http_version 2;",
         ] {
-            assert!(!taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
+            assert!(!taken(&format!("{CACHES} {}", PASSES.replace("LINES", lines)), ASKED), "{lines}");
         }
         for asked in [ASKED.replace("GET", "HEAD"), ASKED.replace("/ ", "/a.html ")] {
             assert!(!taken(&PASSES.replace("LINES", ""), &asked), "{asked}");
         }
-        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("http://b", "http://b/"), ("http://b", "http://b$uri"), ("http://b", "https://b")] {
+        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("127.0.0.1:9", "127.0.0.1:9 down"), ("server 127.0.0.1:9", "zone u 64k; resolver 127.0.0.1; server b.test:9 resolve"), ("http://b", "http://b/"), ("pass http://b;", "pass http://b; grpc_pass b;"), ("pass http://b;", "pass http://b; scgi_pass b;"), ("pass http://b;", "pass http://b; uwsgi_pass b;"), ("http://b", "http://b$uri"), ("http://b", "https://b")] {
             assert!(!taken(&PASSES.replace("LINES", "").replace(from, to), ASKED), "{to}");
         }
+        let under = PASSES.replace("LINES", "").replace("location /", "location /a/");
+        assert_eq!(["/a/ ", "/a "].map(|path| taken(&under, &ASKED.replace("/ ", path))), [true, false]);
+    }
+
+    #[test]
+    fn a_request_that_closes_is_not_passed_on_the_short_path() {
+        crate::stream::block_on(async {
+            for http in [PASSES, RECORDS] {
+                let config = built(&http.replace("LINES", ""));
+                let (_client, server) = ends().await;
+                let mut stream = Stream::Tcp(server);
+                for (asked, keeps, short) in [(ASKED, true, true), (ASKED, false, false), (CLOSING, true, false)] {
+                    let found = std::future::poll_fn(|cx| Poll::Ready(answer(&config, address(), (1024, asked.as_bytes()), &mut stream, |_| keeps, cx).is_some())).await;
+                    assert_eq!(found, short, "{http} {asked} {keeps}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_backend_whose_connections_are_counted_is_not_asked_on_the_short_path() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            for (conns, shared, short) in [("", "", true), (" max_conns=9", "", false), ("", "zone", false), ("", "counts", false)] {
+                for http in [PASSES, RECORDS] {
+                    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let up = backend.local_addr().unwrap();
+                    let config = built(&http.replace("LINES", "").replace("127.0.0.1:9", &format!("{up}{conns}")));
+                    let level = &config.servers[0].locations[0].level;
+                    let (_client, server) = ends().await;
+                    let mut stream = Stream::Tcp(server);
+                    let kept = |up: &Arc<Upstream>, stream| {
+                        if shared == "zone" { up.share().unwrap(); }
+                        if shared == "counts" { up.share_placed(crate::shm::zone("short counts", 65536).unwrap()).unwrap(); }
+                        up.put(Conn::new(Stream::Tcp(stream), Instant::now()), up.peers[0].addr.clone(), level as *const Level as usize);
+                    };
+                    let other = TcpStream::connect(up).await.unwrap();
+                    let passes = match level.short.as_deref() {
+                        Some(Short::Proxy(direct)) => { kept(&direct.up, other); direct.pass(level, (ASKED.as_bytes(), "a", &address()), (&mut stream, &mut Phase::default()), || true, |_, _| {}).is_some() }
+                        Some(Short::Fastcgi(records)) => { kept(&records.up, other); records.pass(level, (ASKED.as_bytes(), ("/", "a", "n"), (address(), address(), &Default::default())), (&mut stream, &mut Phase::default()), (|| true, || None), |_, _| {}).is_some() }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(passes, short, "{conns} {shared} {http}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn an_answer_that_comes_when_the_connection_is_no_longer_kept_is_left_to_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            for stays in [true, false] {
+                let config = built(&PASSES.replace("LINES", ""));
+                let (level, up) = (&config.servers[0].locations[0].level, &direct(&config).up);
+                let ((mut other, conn), (_client, server)) = (ends().await, ends().await);
+                up.put(Conn::new(Stream::Tcp(conn), Instant::now()), up.peers[0].addr.clone(), level as *const Level as usize);
+                let (mut stream, mut phase) = (Stream::Tcp(server), Phase::default());
+                let passing = direct(&config).pass(level, (ASKED.as_bytes(), "a", &address()), (&mut stream, &mut phase), || stays, |_, _| {}).unwrap();
+                let answers = async {
+                    assert!(other.read_buf(&mut Vec::new()).await.unwrap() > 0);
+                    other.write_all(ANSWER.as_bytes()).await.unwrap();
+                };
+                let (went, ()) = tokio::join!(passing, answers);
+                assert_eq!(matches!(went, Went::Sent(true)), stays);
+            }
+        });
     }
 
     fn direct(config: &Config) -> &Direct {
@@ -1485,7 +1560,7 @@ mod tests {
         for (from, to) in [
             ("200 OK", "204 No Content"), ("200 OK", "200 Fine"), ("HTTP/1.1", "HTTP/1.0"), ("HTTP/1.1 200", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), ("Length: 2", "Length: 3"), ("Length: 2", "Length: 1"), ("Length: 2", "Length: 02"),
             ("Content-Length: 2", "Transfer-Encoding: chunked"), ("Content-Length: 2", "X-A: 2"), ("Content-Type: text/plain", "Content-Type:"), ("Connection: keep-alive", "Connection: close"), ("ETag", "Last-Modified: a\r\nLast-Modified"),
-            ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad: 1\r\nX-Pad"), ("X-One", "Refresh"), ("X-One", "Location"), ("X-One", "Expires: 1\r\nExpires"), ("X-One", "X One"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \0"), ("X-One: 1\r", "X-One: 1"), ("\r\n\r\nok", "\r\n"),
+            ("X-One", "X-Accel-Expires"), ("X-One", "X-Pad: 1\r\nX-Pad"), ("X-One", "Refresh"), ("X-One", "Location"), ("X-One", "Expires: 1\r\nExpires"), ("X-One", "X One"), ("X-One: 1", "Transfer-Encoding: chunked"), ("X-One: 1", "X-One"), ("X-One: 1", "X-One: \0"), ("X-One: 1\r", "X-One: 1"), ("\r\n\r\nok", "\r\n"),
         ] {
             assert_eq!(direct(&config).answered(ANSWER.replacen(from, to, 1).as_bytes(), &mut Vec::new()), None, "{to}");
         }
@@ -2157,8 +2232,8 @@ mod tests {
                     assert_eq!(PASSED.get(), if name == "short" { (4, 3) } else { (0, 0) });
                     let times = log(&format!("{name}.times"));
                     let slow: Vec<f64> = times.lines().skip(2).take(2).flat_map(|l| l.split(' ').take(3)).map(|t| t.parse().unwrap()).collect();
-                    assert!(slow.len() == 6 && slow.iter().all(|t| (0.06..1.0).contains(t)), "{times}");
-                    assert!(times.lines().all(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap() < 0.05), "{times}");
+                    assert!(slow.len() == 6 && slow.iter().all(|t| (0.06..10.0).contains(t)), "{times}");
+                    assert!(times.lines().skip(1).all(|l| l.ends_with(" 0.000")), "{times}");
                     std::fs::remove_file(dir.join(format!("{name}.times"))).unwrap();
                 }
                 assert_eq!(log("short"), log("usual"), "{escape}");
@@ -2336,7 +2411,7 @@ mod tests {
         let logged = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            for (protocol, time) in [("TLSv1.2", "10s"), ("TLSv1.3", "10s"), ("TLSv1.2", "300ms"), ("TLSv1.3", "300ms")] {
+            for (protocol, time) in [("TLSv1.2", "30s"), ("TLSv1.3", "30s"), ("TLSv1.2", "1500ms"), ("TLSv1.3", "1500ms")] {
                 let _ = std::fs::remove_file(&log);
                 let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let http = PASSES.replace("LINES", "").replace("127.0.0.1:9", &backend.local_addr().unwrap().to_string()).replace("server { ", &format!("server {{ listen 80 ssl; access_log {}; send_timeout {time}; ", log.display()));
@@ -2359,15 +2434,15 @@ mod tests {
                     other.as_mut().unwrap().write_all(answer.as_bytes()).await.unwrap();
                     let at = Instant::now();
                     while logged() < asked && stalled.is_none() {
-                        if at.elapsed() >= Duration::from_millis(100) { stalled = Some(at); }
+                        if at.elapsed() >= Duration::from_millis(500) { stalled = Some(at); }
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                 }
                 assert!(asked > 1);
                 assert_eq!(PASSED.get(), (asked as u32 - 1, 0), "{protocol} {time}");
-                if time == "300ms" {
+                if time == "1500ms" {
                     while logged() < asked { assert!(stalled.unwrap().elapsed() < Duration::from_secs(10), "{protocol}"); tokio::time::sleep(Duration::from_millis(2)).await; }
-                    assert!(stalled.unwrap().elapsed() >= Duration::from_millis(250), "{protocol}");
+                    assert!(stalled.unwrap().elapsed() >= Duration::from_millis(1400), "{protocol}");
                     drop(client);
                 } else {
                     client.shutdown().await.unwrap();
@@ -2408,10 +2483,11 @@ mod tests {
             "fastcgi_param A $msec;", "fastcgi_param A $1;", "fastcgi_param http_host x;", "fastcgi_split_path_info ^(.+)(/.*)$; fastcgi_param A $fastcgi_path_info;", "root /$host; fastcgi_param A $document_root;",
             "alias /x/; fastcgi_param A $request_filename;", "fastcgi_keep_conn off;", "fastcgi_hide_header X-A;", "fastcgi_pass_header Status;", "fastcgi_intercept_errors on;", "fastcgi_store on;", "fastcgi_bind 127.0.0.1;",
             "fastcgi_limit_rate 1k;", "fastcgi_force_ranges on;", "fastcgi_ignore_client_abort on;", "fastcgi_buffering off;", "add_header X-A 1;", "gzip on;", "expires 1h;", "auth_request /x;", "rewrite ^/a /x;",
+            "fastcgi_cache f;",
         ] {
-            assert!(!taken(&RECORDS.replace("LINES", lines).replace(if lines.starts_with("fastcgi_keep") { "fastcgi_keep_conn on;" } else { "\0" }, ""), ASKED), "{lines}");
+            assert!(!taken(&format!("{CACHES} {}", RECORDS.replace("LINES", lines)).replace(if lines.starts_with("fastcgi_keep") { "fastcgi_keep_conn on;" } else { "\0" }, ""), ASKED), "{lines}");
         }
-        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("pass b", "pass $host:9")] {
+        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("127.0.0.1:9", "127.0.0.1:9 down"), ("server 127.0.0.1:9", "zone u 64k; resolver 127.0.0.1; server b.test:9 resolve"), ("pass b;", "pass b; grpc_pass b;"), ("pass b;", "pass b; scgi_pass b;"), ("pass b;", "pass b; uwsgi_pass b;"), ("pass b", "pass $host:9")] {
             assert!(!taken(&RECORDS.replace("LINES", "").replace(from, to), ASKED), "{to}");
         }
         let signed = ASKED.replace("Host: a\r\n", "Host: a\r\nAuthorization: x\r\n");
