@@ -7,6 +7,8 @@ entryPoints:
     address: 127.0.0.1:@port@/udp
     udp:
       timeout: 5s
+  tcp:
+    address: 127.0.0.1:@port@
 
 providers:
   file:

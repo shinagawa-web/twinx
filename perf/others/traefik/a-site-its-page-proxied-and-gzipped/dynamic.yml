@@ -1,0 +1,55 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - safe
+      - compress
+      - buffering
+      - headers
+      service: backend
+      tls: {}
+  middlewares:
+    safe:
+      headers:
+        stsSeconds: 31536000
+        contentTypeNosniff: true
+    compress:
+      compress:
+        encodings:
+        - gzip
+        includedContentTypes:
+        - text/html
+        - text/css
+        - application/javascript
+        - application/json
+        - image/svg+xml
+        minResponseBodyBytes: 1024
+    buffering:
+      buffering:
+        maxRequestBodyBytes: 20971520
+        memRequestBodyBytes: 16384
+        disableResponseBuffer: true
+    headers:
+      headers:
+        customRequestHeaders:
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Server: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: http://127.0.0.1:8095
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /work/c.pem
+        keyFile: /work/k.pem

@@ -1,0 +1,24 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  main:
+    address: 127.0.0.1:@port@
+    forwardedHeaders:
+      insecure: true
+    http:
+      aliasHeadersStrategy: delete
+
+accessLog:
+  filePath: @prefix@/logs/access.log
+  format: genericCLF
+  fields:
+    headers:
+      names:
+        User-Agent: keep
+        Referer: keep
+
+providers:
+  file:
+    filename: @prefix@/conf/dynamic.yml
