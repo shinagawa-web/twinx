@@ -720,23 +720,33 @@ def load(port, q, seconds, load_cpu):
     return TOOLS[q.get("tool", "wrk")](port, q, seconds, load_cpu)
 
 
-def reloading(server, q, seconds, load_cpu):
-    """The load while the server reloads every 0.7 s."""
-    before, stop_event, sent = server.note_workers(), threading.Event(), []
+def reloading(server, q, seconds, load_cpu, how):
+    """The load while the server reloads every 0.7 s. how has the signal for its first process and,
+    when a new worker does not show that the reload is done, what the server then writes to stderr."""
+    before, stop_event, sent, untold = server.note_workers(), threading.Event(), [], []
     before = set(before)
 
     def hup():
         while not stop_event.wait(0.7):
-            had = set(server.children())
+            had, written = set(server.children()), os.path.getsize(server.stderr)
+
+            def done():
+                if "done" not in how:
+                    return bool(set(server.children()) - had)
+                with open(server.stderr, "rb") as f:
+                    f.seek(written)
+                    return how["done"].encode() in f.read()
+
             try:
-                os.kill(server.proc.pid, signal.SIGHUP)
+                os.kill(server.proc.pid, signal.Signals[how["signal"]])
             except ProcessLookupError:
                 return
-            # Until there is a worker that was not there before.
             began = time.monotonic()
-            while time.monotonic() < began + 2 and not set(server.children()) - had:
+            while time.monotonic() < began + 2 and not done():
                 time.sleep(0.005)
             sent.append((time.monotonic() - began) * 1000)
+            if "done" in how and not done():
+                untold.append(len(sent))
 
     thread = threading.Thread(target=hup)
     thread.start()
@@ -754,6 +764,8 @@ def reloading(server, q, seconds, load_cpu):
     elif sent and server.proc.poll() is None:
         r["error"] = f"the workers before {len(sent)} reloads are still there: {sorted(now & before)} of {sorted(now)}"
         server.workers = now
+    if untold:
+        r["error"] = f"{len(untold)} of {len(sent)} reloads were not done after 2 s: no {how['done']!r} on stderr"
     return r
 
 
@@ -982,6 +994,9 @@ def main():
             if conf is None:
                 state[name] = {"not_measured": "it has no configuration for this scenario"}
                 continue
+            if q.get("reload") and name in others and "reload" not in others[name]:
+                state[name] = {"not_measured": "its server.json does not say how it reloads"}
+                continue
             write_prefix(prefix, q.get("files", ()), q.get("gzipped", False))
             servers[name] = start(binaries[name], prefix, conf, server_cpu, name)
             try:
@@ -1118,7 +1133,7 @@ def main():
 
         def run(s):
             if q.get("reload"):
-                return reloading(s, q, wanted_seconds, load_cpu)
+                return reloading(s, q, wanted_seconds, load_cpu, others.get(s.name, {}).get("reload", {"signal": "SIGHUP"}))
             if q["kind"] == "load":
                 return load(s.port, q, wanted_seconds, load_cpu)
             if q["kind"] == "memory":

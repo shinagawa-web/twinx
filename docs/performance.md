@@ -97,6 +97,7 @@ With `profile` checked, which is taken only with scenarios named, each of them i
 - A scenario is a directory in it, named as the scenario with everything but letters and digits made a hyphen: `return-64-connections`. Its files are put in `@prefix@/conf`. In them, `@prefix@` is the server's directory, `@port@` its port and `@workers@` the number of workers or threads it gets.
 - Its answer must have nginx's status, HTTP version and body, and the headers that the scenario expects, but for `Connection`. The other headers that differ are recorded as `headers_not_as_nginx`.
 - CPU time, memory and threads are summed over all processes below the one started.
+- `reload` in `server.json` says how the server reloads, for the two scenarios that do so: `signal`, sent to the process started, and `done`, a text the server writes to stderr when the reload is done. Without `done`, a reload counts as done when there is a process that was not there before, as for nginx and twinx, whose master reads the configuration before it starts new workers. HAProxy's new worker is there before it has read the configuration, so its entry has `done`. A server without `reload` is not measured in them, and the results say so. In each, the processes from before the first reload must be gone 1 s after the load, so a server that reloads within one process, as Caddy does, cannot be measured this way.
 
 ## One CPU model
 

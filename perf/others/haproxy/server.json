@@ -1,5 +1,6 @@
 {
   "name": "HAProxy",
   "command": ["sh", "-c", "exec haproxy -W -db -f \"$0\" > logs/access.log", "@prefix@/conf/haproxy.cfg"],
+  "reload": {"signal": "SIGUSR2", "done": "Loading success"},
   "version": ["haproxy", "-v"]
 }
