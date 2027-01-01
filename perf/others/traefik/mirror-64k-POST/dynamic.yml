@@ -1,0 +1,39 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - buffering
+      - headers
+      service: copied
+  middlewares:
+    buffering:
+      buffering:
+        memRequestBodyBytes: 16384
+        disableResponseBuffer: true
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: http://127.0.0.1:8090
+    copied:
+      mirroring:
+        service: backend
+        mirrors:
+        - name: backend
+          percent: 100
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 128

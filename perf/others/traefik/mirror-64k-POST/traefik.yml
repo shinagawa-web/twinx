@@ -1,0 +1,29 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  main:
+    address: 127.0.0.1:@port@
+    forwardedHeaders:
+      insecure: true
+      notAppendXForwardedFor: true
+    http:
+      aliasHeadersStrategy: delete
+
+accessLog:
+  filePath: @prefix@/logs/mirror.log
+  format: genericCLF
+  bufferingSize: 100
+  filters:
+    statusCodes:
+    - "200"
+  fields:
+    headers:
+      names:
+        User-Agent: keep
+        Referer: keep
+
+providers:
+  file:
+    filename: @prefix@/conf/dynamic.yml
