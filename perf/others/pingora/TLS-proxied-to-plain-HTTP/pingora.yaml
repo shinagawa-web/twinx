@@ -1,0 +1,13 @@
+version: 1
+threads: @workers@
+pid_file: @prefix@/pingora.pid
+upgrade_sock: @prefix@/pingora_upgrade.sock
+upstream_keepalive_pool_size: 64
+
+listen: 127.0.0.1:@port@
+tls:
+  certificate: /work/c.pem
+  key: /work/k.pem
+requests_per_connection: 999
+upstream: 127.0.0.1:8090
+host: backend
