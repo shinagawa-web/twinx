@@ -121,7 +121,7 @@ enum Node {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Flags { caseless: bool, lines: bool, dotall: bool, spaced: bool }
+struct Flags { caseless: bool, lines: bool, dotall: bool, spaced: bool, class_spaced: bool }
 
 struct Parser<'a> {
     p: &'a [u8],
@@ -335,7 +335,7 @@ impl Parser<'_> {
                 b'i' => self.flags.caseless = on,
                 b'm' => self.flags.lines = on,
                 b's' => self.flags.dotall = on,
-                b'x' => self.flags.spaced = on,
+                b'x' => (self.flags.spaced, self.flags.class_spaced) = (on, self.eat("x") && on && crate::nginx_version::since("1.21")),
                 b'-' if on && !reset => on = false,
                 b')' => return Ok(true),
                 b':' => return Ok(false),
@@ -571,10 +571,17 @@ impl Parser<'_> {
         }
     }
 
+    fn class_blanks(&self, from: usize) -> usize {
+        if self.quoted || !self.flags.class_spaced { return from }
+        from + self.p[from..].iter().take_while(|c| matches!(c, b' ' | b'\t')).count()
+    }
+
     fn class(&mut self) -> Parsed<Node> {
+        self.at = self.class_blanks(self.at);
         let negative = self.eat("^");
         let (mut singles, mut sets, mut first) = ([0; 4], [0u64; 4], true);
         loop {
+            self.at = self.class_blanks(self.at);
             if !self.quoted && self.peek() == Some(b']') && !first { self.at += 1; break }
             let Some(item) = self.class_item()? else { continue };
             first = false;
@@ -586,9 +593,10 @@ impl Parser<'_> {
                 }
                 Err(c) => c,
             };
-            if self.quoted || self.peek() != Some(b'-') || matches!(self.p.get(self.at + 1), None | Some(b']')) { add(&mut singles, low); continue }
+            self.at = self.class_blanks(self.at);
+            if self.quoted || self.peek() != Some(b'-') || matches!(self.p.get(self.class_blanks(self.at + 1)), None | Some(b']')) { add(&mut singles, low); continue }
             self.at += 1;
-            let high = loop { if let Some(item) = self.class_item()? { break item } };
+            let high = loop { self.at = self.class_blanks(self.at); if let Some(item) = self.class_item()? { break item } };
             match high {
                 Ok(_) => return self.err("invalid range in character class"),
                 Err(high) if high < low => return self.err("range out of order in character class"),
