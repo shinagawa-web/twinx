@@ -697,14 +697,14 @@ impl Files {
         if level.open_file_cache.is_none() { std::fs::metadata(path) } else { self.open(level, path).map(|(_, meta)| meta) }
     }
 
-    fn index<'a>(&self, level: &'a Level, asked: &Asked) -> Option<Cow<'a, str>> {
+    fn index<'a>(&self, level: &'a Level, uri: &str) -> Option<Cow<'a, str>> {
         if !self.indexed { return None }
-        let dir = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
+        let dir = twinx_engine::try_files::under(&self.base, uri.get(self.cut..)?);
         let mut dir_tested = false;
         for name in level.index.iter().filter_map(|name| name.fixed()) {
             if name.starts_with('/') { return Some(Cow::Borrowed(name)) }
             match self.tested(level, &dir.join(os_path(name))) {
-                Ok(_) => return Some(Cow::Owned(format!("{}{name}", asked.path))),
+                Ok(_) => return Some(Cow::Owned(format!("{uri}{name}"))),
                 Err(e) if e.raw_os_error() != Some(libc::ENOENT) => return None,
                 Err(_) if !dir_tested && !self.tested(level, &dir).is_ok_and(|meta| meta.is_dir()) => return None,
                 Err(_) => dir_tested = true,
@@ -715,7 +715,7 @@ impl Files {
 
     fn found<'a>(&self, level: &'a Level, asked: &Asked) -> Tried<'a> {
         let Some(tf) = &level.try_files else {
-            if asked.path.ends_with('/') { return self.index(level, asked).map_or(Tried::Left, Tried::Moved) }
+            if asked.path.ends_with('/') { return self.index(level, &asked.path).map_or(Tried::Left, Tried::Moved) }
             let Some(rest) = asked.path.get(self.cut..) else { return Tried::Left };
             return self.open(level, &twinx_engine::try_files::under(&self.base, rest)).map_or(Tried::Left, Tried::File)
         };
@@ -732,6 +732,7 @@ impl Files {
                     if let Cow::Owned(name) = name { let _ = asked.found.set(name); }
                     return Tried::File((file, meta))
                 }
+                Ok(_) if name.ends_with('/') => return self.index(level, &name).map_or(Tried::Left, Tried::Moved),
                 Ok(_) => return Tried::Left,
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
                 Err(_) => return Tried::Left,
@@ -1520,7 +1521,7 @@ mod tests {
         std::fs::create_dir(dir.join("own")).unwrap();
         std::fs::write(dir.join("own/spare.gif"), "moved g").unwrap();
         for at in ["site/sub", "own/site"] { std::fs::create_dir_all(dir.join(at)).unwrap(); }
-        for (name, text) in [("site/index.html", "index"), ("site/i.html", "second"), ("site/sub/index.html", "index of sub"), ("own/site/index.html", "nested")] { std::fs::write(dir.join(name), text).unwrap(); }
+        for (name, text) in [("index.html", "root"), ("site/index.html", "index"), ("site/i.html", "second"), ("site/sub/index.html", "index of sub"), ("own/site/index.html", "nested")] { std::fs::write(dir.join(name), text).unwrap(); }
         std::fs::File::options().write(true).open(dir.join("b")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1582,7 +1583,12 @@ mod tests {
                 ("", "dir/", ""), ("autoindex on;", "dir/", ""), ("autoindex on;", "site/", "index"), ("random_index on;", "site/", ""), ("random_index on;", "dir/", ""), ("", "none/", ""), ("index $host i.html;", "site/", ""), ("index i.html $host;", "site/", ""),
                 ("open_file_cache max=9;", "site/", "index"), ("open_file_cache max=9; open_file_cache_errors on; index none.html i.html;", "site/", "second"), ("open_file_cache max=9;", "dir/", ""),
                 ("index i.html; } location ~ html {", "site/", ""), ("index i.html; } location = /site/i.html { internal;", "site/", ""), ("index i.html; } location = /site/i.html { return 200 ok;", "site/", ""),
-                ("index i.html; } location = /site/i.html { try_files /none /site/index.html;", "site/", "index"), ("try_files $uri /site/; } location /site/ {", "none", "index"), ("try_files $uri $uri/ =404;", "site/", ""),
+                ("index i.html; } location = /site/i.html { try_files /none /site/index.html;", "site/", "index"), ("try_files $uri /site/; } location /site/ {", "none", "index"), ("try_files $uri $uri/ =404;", "site/", "index"),
+                ("try_files $uri $uri/ =404;", "", "root"), ("try_files $uri $uri/ =404;", "?a=1", "root"), ("try_files $uri $uri/ =404;", "site", ""), ("try_files $uri $uri/ =404;", "dir/", ""), ("autoindex on; try_files $uri $uri/ =404;", "dir/", ""), ("try_files $uri $uri/ =404;", "none/", ""),
+                ("try_files $uri $uri/ /index.html;", "", "root"), ("try_files $uri $uri/ /index.html;", "site/", "index"), ("try_files $uri $uri/ /index.html;", "site", ""), ("try_files $uri $uri/ /index.html;", "dir/", ""), ("autoindex on; try_files $uri $uri/ /index.html;", "dir/", ""), ("try_files $uri $uri/ /index.html;", "none/", "root"),
+                ("index none.html i.html; try_files $uri $uri/ =404;", "site/", "second"), ("open_file_cache max=9; index none.html i.html; try_files $uri $uri/ =404;", "site/", "second"), ("random_index on; try_files $uri $uri/ =404;", "site/", ""), ("index /site/i.html; try_files $uri $uri/ =404;", "dir/", "second"),
+                ("try_files $uri $uri// =404;", "site", "index"), ("try_files /site/ =404; } location /site/ {", "none", ""), ("try_files /site// =404; } location /site/ { add_header X-N 1;", "none", "index"), ("try_files $uri $uri/ =404; } location = /site/index.html { root DIR/own; add_header X-N 1;", "site/", "nested"),
+                ("index /1/; try_files $uri $uri/ =404; } location /1/ { index /2/; } location /2/ { index /site/i.html;", "dir/", "second"), ("index /1/; try_files $uri $uri/ =404; } location /1/ { index /2/; } location /2/ { index /3/; } location /3/ { index /site/i.html;", "dir/", ""),
                 ("index /1/; } location /1/ { index /2/; } location /2/ { index /site/i.html;", "dir/", "second"), ("index /1/; } location /1/ { index /2/; } location /2/ { index /3/; } location /3/ { index /site/i.html;", "dir/", ""), ("index /dir/;", "dir/", ""),
             ] {
                 let lines = &lines.replace("DIR", dir.to_str().unwrap());
@@ -1702,6 +1708,9 @@ mod tests {
         std::fs::write(dir.join("h.html"), vec![b'x'; 201]).unwrap();
         std::fs::create_dir(dir.join("z")).unwrap();
         std::fs::write(dir.join("z/i.html"), vec![b'x'; 202]).unwrap();
+        std::fs::create_dir(dir.join("w")).unwrap();
+        std::fs::write(dir.join("w/i.html"), vec![b'x'; 203]).unwrap();
+        std::fs::write(dir.join("r.html"), vec![b'x'; 204]).unwrap();
         let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1716,23 +1725,25 @@ mod tests {
             let line = "$server_port $server_addr $server_name $server_protocol $scheme $remote_port $http_host $http_x_forwarded_for $upstream_addr $upstream_status $upstream_response_time $upstream_connect_time $upstream_header_time $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
             let config = |escape: &str, usual: bool| {
                 let (name, also) = if usual { ("usual", "access_log /dev/null p;") } else { ("short", "") };
-                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /y/ {{ access_log {0}/first l; {also} try_files $uri /h.html; }} location = /h.html {{ access_log {0}/{name} l; {also} }} location /z/ {{ access_log {0}/first l; {also} index none.html i.html; }} location = /z/i.html {{ access_log {0}/{name} l; {also} }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
+                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /y/ {{ access_log {0}/first l; {also} try_files $uri /h.html; }} location = /h.html {{ access_log {0}/{name} l; {also} }} location /z/ {{ access_log {0}/first l; {also} index none.html i.html; }} location = /z/i.html {{ access_log {0}/{name} l; {also} }} location /w/ {{ access_log {0}/{name} l; {also} index none.html i.html; try_files $uri $uri/ =404; }} location = / {{ access_log {0}/first l; {also} index r.html; try_files $uri $uri/ /g.html; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
                 assert_eq!(taken(&http, &ASKED.replace("/ ", "/f ")), !usual);
                 Arc::new(built(&http))
             };
             for escape in ["default", "json", "none"] {
-                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /y/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /z/?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
+                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /y/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /z/?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /w/?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
                     &format!("GET /t HTTP/1.1\r\nReferer: \t\u{e9} \r\nX-Any: 1\r\nHost: a\r\nCookie: {}\r\nUser-Agent: \t\r\n\r\n", "c".repeat(2000))] {
                     for usual in [false, true] {
                         TRIED.set(0);
                         logged(&config(escape, usual), asked, ends(false).await, 100).await;
-                        assert_eq!(TRIED.take(), (!usual && ["/x/", "/y/", "/z/"].iter().any(|at| asked.contains(at))) as u32, "{asked}");
+                        assert_eq!(TRIED.take(), (!usual && ["/x/", "/y/", "/z/", "/w/", "GET /?"].iter().any(|at| asked.contains(at))) as u32, "{asked}");
                     }
                     assert_eq!(log("short"), log("usual"), "{escape} {asked}");
                 }
             }
-            assert_eq!(log("short").lines().count(), 21);
+            assert_eq!(log("short").lines().count(), 27);
             assert_eq!(log("first"), "");
+            assert!(log("short").contains("192.0.2.7 - GET /w/i.html /w/?a=1 GET /w/?a=1 HTTP/1.1 200 203 "), "{}", log("short"));
+            assert!(log("short").contains("192.0.2.7 - GET /r.html /?a=1 GET /?a=1 HTTP/1.1 200 204 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /z/i.html /z/?a=1 GET /z/?a=1 HTTP/1.1 200 202 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /h.html /y/none?a=1 GET /y/none?a=1 HTTP/1.1 200 201 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /g.html /x/none?a=1 GET /x/none?a=1 HTTP/1.1 200 200 "), "{}", log("short"));

@@ -4326,7 +4326,9 @@ mod tests {
                 ] {
                     crate::http::short::TRIED.set(0);
                     let short = served(false, lines, sent.clone()).await;
-                    assert_eq!(crate::http::short::TRIED.take() > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
+                    let tried = crate::http::short::TRIED.take();
+                    assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
+                    if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
                     let usual = served(true, lines, sent).await;
                     assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
                     assert_eq!(short, usual, "{lines}");
