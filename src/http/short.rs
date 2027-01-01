@@ -6,6 +6,7 @@ use std::task::{Context, Poll};
 
 use super::*;
 use crate::vars::{Part, Passed, Var};
+use twinx_engine::{pattern::Regex, rewrite::Condition};
 
 const MOST_HEADERS: usize = 32;
 const MOST_LINES: usize = 64;
@@ -136,11 +137,12 @@ impl Short {
             && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
             && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.slice == 0
             && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero();
-        let files = level.proxy.is_none() && level.fastcgi.is_none() && level.script.is_empty();
+        let idle = level.script.iter().all(idle);
+        let files = level.proxy.is_none() && level.fastcgi.is_none() && idle;
         if !plain || !files && (level.expires.is_some() || level.try_files.is_some()) { return None }
         if level.proxy.is_some() { return Direct::of(level).map(Short::Proxy) }
         if level.fastcgi.is_some() { return Records::of(level).map(Short::Fastcgi) }
-        if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
+        if idle { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
     }
 
     fn over_h2(&self) -> bool {
@@ -163,6 +165,21 @@ impl Short {
             }
             Short::Proxy(_) | Short::Fastcgi(_) => None,
         }
+    }
+}
+
+fn idle(op: &Op) -> bool {
+    let Op::If(cond, ..) = op else { return false };
+    ["GET", "HEAD"].iter().all(|method| holds_for(cond, method) == Some(false))
+}
+
+fn holds_for(cond: &Condition, method: &str) -> Option<bool> {
+    let (Condition::Equal(var, ..) | Condition::Match(var, ..)) = cond else { return None };
+    if !matches!(var.0[..], [Part::Var(Var::RequestMethod)]) { return None }
+    match cond {
+        Condition::Equal(_, to, not) => Some((to.fixed()? == method) != *not),
+        Condition::Match(_, re @ Regex::Plain(..), not) => Some(re.is_match(method, &Steps::default()).ok()? != *not),
+        _ => None,
     }
 }
 
@@ -1483,7 +1500,9 @@ mod tests {
         let file = &ASKED.replace("/ ", "/a.html ");
         for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;",
             "expires 1h;", "expires -1h;", "expires 0;", "expires epoch;", "expires max;", "expires off;", "expires modified 1h;", "expires modified -1h;", "expires @15h30m;", "expires 1h; add_header Cache-Control public;",
-            "try_files $uri =404;", "try_files $uri $uri/ =404;", "try_files $uri $uri.html /x/$uri/y /z /$host;", "try_files $document_uri @n;"] {
+            "try_files $uri =404;", "try_files $uri $uri/ =404;", "try_files $uri $uri.html /x/$uri/y /z /$host;", "try_files $document_uri @n;",
+            "if ($request_method = POST) { return 405; }", "if ($request_method = get) { return 405; }", "if ($request_method = \"\") { return 405; }", "if ($request_method ~ ^P) { return 405; }", "if ($request_method ~ ^get$) { return 405; }", "if ($request_method ~* ^post$) { set $x 1; }",
+            "if ($request_method !~ ^(GET|HEAD)$) { return 405; }", "if ($request_method !~* ^(get|head)$) { return 405; }", "if ($request_method = POST) { return 405; } if ($request_method = PUT) { rewrite ^ /x; }", "if ($request_method = POST) { return 405; } expires 1h; try_files $uri =404;"] {
             for asked in [file, &file.replace("GET", "HEAD")] {
                 assert!(taken(&format!("server {{ location / {{ {lines} }} }}"), asked), "{lines}");
             }
@@ -1492,6 +1511,10 @@ mod tests {
             "root /$host;", "alias /$host/;", "gzip_static on;", "gzip on;", "charset utf-8;", "directio 1;", "aio threads=a$host;", "max_ranges 1;", "disable_symlinks on;", "open_file_cache max=9; open_file_cache_min_uses 2;",
             "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files /$host =404;", "try_files $uri $uri$is_args =404;", "alias /x/; try_files $uri =404;", "try_files $uri =404; proxy_pass http://127.0.0.1:1;", "try_files $uri =404; fastcgi_pass 127.0.0.1:1;", "expires $arg_a;", "expires modified $arg_a;", "expires max; proxy_pass http://127.0.0.1:1;", "expires off; fastcgi_pass 127.0.0.1:1;", "expires off; return 200 ok;", "limit_rate 1k;", "internal;", "allow all;",
             "add_header X $uri;", "add_header Accept-Ranges none;", "add_header Content-Range a;", "add_header Content-Encoding a;", "add_header ETag a;", "add_header Last-Modified a;", "access_log /dev/null combined if=$arg_a;", "set $x 1;",
+            "if ($request_method = GET) { return 405; }", "if ($request_method != GET) { return 405; }", "if ($request_method = HEAD) { return 405; }", "if ($request_method != POST) { }", "if ($request_method ~* ^get$) { return 405; }", "if ($request_method !~ ^GET$) { return 405; }", "if ($request_method !~ ^(get|head)$) { return 405; }",
+            "if ($request_method ~ ^P(?!UT)) { return 405; }", "if ($request_method = $arg_a) { return 405; }", "if ($arg_a) { return 405; }", "if ($arg_a = POST) { return 405; }", "if ($request_method) { return 405; }", "if (-f /x) { return 405; }",
+            "if ($request_method = POST) { return 405; } set $x 1;", "set $x 1; if ($request_method = POST) { return 405; }", "if ($request_method = POST) { return 405; } rewrite ^/x /y;", "if ($request_method = POST) { return 405; } break;", "if ($request_method = POST) { return 405; } return 200 ok;",
+            "if ($request_method = POST) { return 405; } if ($arg_a) { return 405; }", "if ($request_method = POST) { return 405; } proxy_pass http://127.0.0.1:1;", "if ($request_method = POST) { return 405; } fastcgi_pass 127.0.0.1:1;", "} if ($request_method = POST) { return 405; } location /x {",
         ] {
             assert!(!taken(&format!("server {{ location / {{ {lines} }} }}"), file), "{lines}");
         }
@@ -1601,6 +1624,22 @@ mod tests {
                     assert_eq!(sent, if method == "GET" { body } else { "" }, "{lines} {path}");
                     assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("\r\nContent-Type: text/html\r\n"), "{lines} {head}");
                     assert_eq!((head.contains("\r\nX-N: 1"), head.contains("\r\nExpires: ")), (lines.contains("X-N"), lines.contains("X-A")), "{lines} {head}");
+                }
+            }
+            for cond in ["= POST", "!~ ^(GET|HEAD)$"] {
+                let lines = format!("location /a/ {{ alias {}/site/; index none.html i.html; expires 1h; rewrite_log on; if ($request_method {cond}) {{ return 405; }} }}", dir.display());
+                let config = Arc::new(built(&format!("server {{ {lines} }}")));
+                for (path, body) in [("", "second"), ("i.html", "second"), ("index.html", "index")] {
+                    for method in ["GET", "HEAD"] {
+                        let got = compared(&config, &format!("{method} /a/{path} HTTP/1.1\r\nHost: a\r\n\r\n")).await.expect("not taken");
+                        let (head, sent) = got.split_once("\r\n\r\n").unwrap();
+                        assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("\r\nExpires: "), "{cond} {head}");
+                        assert_eq!(sent, if method == "GET" { body } else { "" }, "{cond} {path}");
+                    }
+                    let post = format!("POST /a/{path} HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n");
+                    assert_eq!(compared(&config, &post).await, None, "{cond} {path}");
+                    let got = latin(answered_bytes(&config, &post, ends().await).await);
+                    assert!(got.starts_with("HTTP/1.1 405 Not Allowed\r\n"), "{cond} {got}");
                 }
             }
             let config = built(&format!("server {{ root {}; location / {{ open_file_cache max=9; }} }}", dir.display()));
