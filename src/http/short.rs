@@ -9,6 +9,7 @@ use crate::vars::{Part, Passed, Var};
 
 const MOST_HEADERS: usize = 32;
 const MOST_LINES: usize = 64;
+const MOST_MOVES: usize = 3;
 
 const NAMES: &[&str] = &[
     "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
@@ -51,6 +52,10 @@ pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bo
 impl std::fmt::Debug for Ahead {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Ahead") }
 }
+
+type Opened = (crate::ofc::Handle, std::fs::Metadata);
+
+enum Tried { File(Opened), Missing, Left }
 
 pub enum Went { Sent(bool), Ahead(Box<Ahead>) }
 
@@ -137,14 +142,6 @@ impl Short {
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
     }
 
-    fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
-        match self {
-            Short::Text(text) => text.write(asked.close, stream, cx),
-            Short::Files(files) => files.write(level, asked, stream, cx),
-            Short::Proxy(_) | Short::Fastcgi(_) => None,
-        }
-    }
-
     fn over_h2(&self) -> bool {
         match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(_) | Short::Fastcgi(_) => false }
     }
@@ -153,13 +150,16 @@ impl Short {
         matches!(self, Short::Text(_) | Short::Files(_))
     }
 
-    fn part<T>(&self, level: &Level, asked: &Asked, most: u64, (text_of, file_of): (impl FnOnce(&Text) -> T, impl FnOnce(&[u8], &[u8]) -> Option<T>)) -> Option<(T, Size)> {
+    fn part<'a, 'b, T>(&'a self, (server, level): (&'a Server, &'a Level), asked: &mut Asked<'b>, most: u64, fits: impl Fn(&Short) -> bool, (text_of, file_of): (impl FnOnce(&Text) -> T, impl FnOnce(&[u8], &[u8]) -> Option<T>)) -> Option<(&'a Level, (T, Size))> where 'a: 'b {
         match self {
             Short::Text(text) => {
                 let size = Size { status: text.code, head: text.closing_head(), body: text.length };
-                Some((text_of(text), size))
+                Some((level, (text_of(text), size)))
             }
-            Short::Files(files) => files.part(level, asked, most, file_of),
+            Short::Files(files) => {
+                let (level, files, file) = files.settled((server, level), asked, |level| level.short.as_deref().is_some_and(&fits))?;
+                Some((level, files.part(level, asked, file, most, file_of)?))
+            }
             Short::Proxy(_) | Short::Fastcgi(_) => None,
         }
     }
@@ -691,10 +691,11 @@ impl Files {
         }
     }
 
-    fn found(&self, level: &Level, asked: &Asked) -> Option<(crate::ofc::Handle, std::fs::Metadata)> {
+    fn found(&self, level: &Level, asked: &Asked) -> Tried {
         let Some(tf) = &level.try_files else {
-            if asked.path.ends_with('/') { return None }
-            return self.open(level, &twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?)).ok()
+            if asked.path.ends_with('/') { return Tried::Left }
+            let Some(rest) = asked.path.get(self.cut..) else { return Tried::Left };
+            return self.open(level, &twinx_engine::try_files::under(&self.base, rest)).map_or(Tried::Left, Tried::File)
         };
         for (name, wants_dir) in &tf.files {
             let name = match &name.0[..] {
@@ -705,20 +706,35 @@ impl Files {
             let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path).map(|(file, meta)| (Some(file), meta)) };
             match got {
                 Ok((_, meta)) if meta.is_dir() != *wants_dir => {}
-                Ok(_) if *wants_dir => return None,
-                Ok((file, meta)) => {
+                Ok((Some(file), meta)) if !*wants_dir => {
                     if let Cow::Owned(name) = name { let _ = asked.found.set(name); }
-                    return Some((file?, meta))
+                    return Tried::File((file, meta))
                 }
+                Ok(_) => return Tried::Left,
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
-                Err(_) => return None,
+                Err(_) => return Tried::Left,
+            }
+        }
+        Tried::Missing
+    }
+
+    fn settled<'a, 'b>(&'a self, (server, level): (&'a Server, &'a Level), asked: &mut Asked<'b>, fits: impl Fn(&Level) -> bool) -> Option<(&'a Level, &'a Files, Opened)> where 'a: 'b {
+        let (mut level, mut files) = (level, self);
+        for moves in 0..=MOST_MOVES {
+            if level.try_files.is_none() && !fits(level) { return None }
+            match files.found(level, asked) {
+                Tried::File(file) => return fits(level).then_some((level, files, file)),
+                Tried::Missing if moves < MOST_MOVES => {
+                    let Fallback::Uri(uri) = &level.try_files.as_ref()?.fallback else { return None };
+                    (level, files) = moved(server, asked, uri.fixed()?)?;
+                }
+                _ => return None,
             }
         }
         None
     }
 
-    fn read(&self, level: &Level, asked: &Asked, most: u64, room: &mut Vec<u8>) -> Option<usize> {
-        let (file, meta) = self.found(level, asked)?;
+    fn read(&self, level: &Level, asked: &Asked, (file, meta): Opened, most: u64, room: &mut Vec<u8>) -> Option<usize> {
         if !meta.is_file() || !asked.head && meta.len() > most { return None }
         room.clear();
         self.head(level, asked, &meta, room)?;
@@ -728,20 +744,20 @@ impl Files {
             file.read_exact_at(&mut room[head..], 0).ok()?;
         }
         #[cfg(test)]
-        if level.try_files.is_some() { TRIED.set(TRIED.get() + 1) }
+        if level.try_files.is_some() || asked.path.as_ptr() != asked.target.as_ptr() { TRIED.set(TRIED.get() + 1) }
         Some(head)
     }
 
-    fn write(&self, level: &Level, asked: &Asked, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
+    fn write(&self, level: &Level, asked: &Asked, file: Opened, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         ROOM.with_borrow_mut(|room| {
-            let head = self.read(level, asked, self.most, room)?;
+            let head = self.read(level, asked, file, self.most, room)?;
             Some((put(stream, cx, room)?, Size { status: 200, head, body: room.len() - head }))
         })
     }
 
-    fn part<T>(&self, level: &Level, asked: &Asked, most: u64, of: impl FnOnce(&[u8], &[u8]) -> Option<T>) -> Option<(T, Size)> {
+    fn part<T>(&self, level: &Level, asked: &Asked, file: Opened, most: u64, of: impl FnOnce(&[u8], &[u8]) -> Option<T>) -> Option<(T, Size)> {
         ROOM.with_borrow_mut(|room| {
-            let head = self.read(level, asked, self.most.min(most), room)?;
+            let head = self.read(level, asked, file, self.most.min(most), room)?;
             let (head, data) = room.split_at(head);
             let size = Size { status: 200, head: head.len() - self.kept.len() + CLOSE.len(), body: data.len() };
             Some((of(&head[..head.len() - 4], data)?, size))
@@ -777,13 +793,22 @@ thread_local! { pub(crate) static TRIED: std::cell::Cell<u32> = const { std::cel
 #[cfg(test)]
 thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
 
-pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> {
+pub fn answer<'a, 'b>(config: &'a Config, listen: SocketAddr, (header_buffer, buf): (usize, &'b [u8]), stream: &mut Stream, keeps: impl Fn(&Level) -> bool, cx: &mut Context) -> Option<Found<'a, 'b>> where 'a: 'b {
     let tls = match stream { Stream::Tcp(_) | Stream::Fresh(_) => false, Stream::Server(..) => true, _ => return None };
-    let (server, level, short, asked) = found(config, (listen, tls), header_buffer, buf)?;
-    if asked.close && matches!(short, Short::Proxy(_) | Short::Fastcgi(_)) || !asked.close && !keeps(level) { return None }
-    if let Short::Proxy(direct) = short { return Some(Found::Proxied(server, level, direct, asked)) }
-    if let Short::Fastcgi(records) = short { return Some(Found::Scripted(server, level, records, asked)) }
-    let (left, size) = short.write(level, &asked, stream, cx)?;
+    let (server, level, short, mut asked) = found(config, (listen, tls), header_buffer, buf)?;
+    let close = asked.close;
+    let (level, (left, size)) = match short {
+        Short::Proxy(direct) => return (!close && keeps(level)).then_some(Found::Proxied(server, level, direct, asked)),
+        Short::Fastcgi(records) => return (!close && keeps(level)).then_some(Found::Scripted(server, level, records, asked)),
+        Short::Text(text) => {
+            if !close && !keeps(level) { return None }
+            (level, text.write(close, stream, cx)?)
+        }
+        Short::Files(files) => {
+            let (level, files, file) = files.settled((server, level), &mut asked, |level| close || keeps(level))?;
+            (level, files.write(level, &asked, file, stream, cx)?)
+        }
+    };
     Some(Found::Answered(Answered { server, level, asked, left, size }))
 }
 
@@ -831,9 +856,9 @@ pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
 pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<(usize, (Vec<u8>, Vec<u8>))> {
     let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
-    let asked = Asked { tls: addrs.3.is_some(), ..asked };
+    let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
     let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
-    let (answer, size) = short.part(level, &asked, crate::h2::PIPE as u64, (Text::block_and_text, file))?;
+    let (level, (answer, size)) = short.part((server, level), &mut asked, crate::h2::PIPE as u64, Short::over_h2, (Text::block_and_text, file))?;
     asked.log_framed(config, (server, level), addrs, fields, (started, counted, &size));
     Some((level.http2_chunk_size, answer))
 }
@@ -846,17 +871,17 @@ impl Streamed<'_, '_> {
     }
 }
 
-pub(crate) fn answer_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, fields: &'b crate::h2::Block, most: u64) -> Option<Streamed<'a, 'b>> {
+pub(crate) fn answer_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, fields: &'b crate::h2::Block, most: u64) -> Option<Streamed<'a, 'b>> where 'a: 'b {
     let started = crate::clock::Stamp::now();
-    let (server, level, short, asked) = found_h3(config, listen, header_buffer, (fields.fields(), fields.bytes.len()))?;
+    let (server, level, short, mut asked) = found_h3(config, listen, header_buffer, (fields.fields(), fields.bytes.len()))?;
     let file = |head: &[u8], data: &[u8]| Some(crate::h3::Ready::of(head, data));
-    let (ready, size) = short.part(level, &asked, most.min(crate::h2::PIPE as u64), (Text::streamed, file))?;
+    let (level, (ready, size)) = short.part((server, level), &mut asked, most.min(crate::h2::PIPE as u64), Short::over_h3, (Text::streamed, file))?;
     Some(Streamed { ready, started, server, level, asked, size })
 }
 
 fn found_h2<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffers: (usize, usize), asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     let (server, level, short, asked) = found_fields(config, (listen, false), header_buffers, asked)?;
-    (http2(config, listen, server) && short.over_h2()).then_some((server, level, short, asked))
+    (http2(config, listen, server) && (short.over_h2() || level.try_files.is_some())).then_some((server, level, short, asked))
 }
 
 fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize, asked: (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
@@ -896,12 +921,24 @@ fn placed<'a>(config: &'a Config, (listen, quic): (SocketAddr, bool), asked: &As
     let steps = Steps::default();
     let (server, captures, failed) = server(config, listen, quic, Some(asked.host), &steps);
     if failed.is_some() || !captures.is_empty() || !server.level.script.is_empty() || server.level.max_headers < most { return None }
-    let ((_, level, redirect), at, regex, failed) = route::search(server, asked.path, &steps);
-    if at.is_none() || redirect || failed.is_some() { return None }
-    let short = level.short.as_deref()?;
+    let (level, short, regex) = short_at(server, asked.path, &steps)?;
     let (files, scripted) = (matches!(short, Short::Files(_)), matches!(short, Short::Fastcgi(_)));
-    if regex.is_some() && !scripted || asked.head && !files || asked.dot && !files && !scripted { return None }
+    if regex && !scripted || asked.head && !files || asked.dot && !files && !scripted { return None }
     Some((server, level, short))
+}
+
+fn short_at<'a>(server: &'a Server, path: &str, steps: &Steps) -> Option<(&'a Level, &'a Short, bool)> {
+    let ((_, level, redirect), at, regex, failed) = route::search(server, path, steps);
+    if at.is_none() || redirect || failed.is_some() { return None }
+    Some((level, level.short.as_deref()?, regex.is_some()))
+}
+
+fn moved<'a, 'b>(server: &'a Server, asked: &mut Asked<'b>, uri: &'b str) -> Option<(&'a Level, &'a Files)> {
+    target(uri.as_bytes()).filter(|(path, ..)| path.len() == uri.len())?;
+    let (level, Short::Files(files), false) = short_at(server, uri, &Steps::default())? else { return None };
+    if asked.unlogged && !level.access_log.is_empty() { return None }
+    asked.path = uri;
+    Some((level, files))
 }
 
 fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<'_>> {
@@ -1457,6 +1494,8 @@ mod tests {
         for (name, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("cut", 9), ("spare.gif", 7)] {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
         }
+        std::fs::create_dir(dir.join("own")).unwrap();
+        std::fs::write(dir.join("own/spare.gif"), "moved g").unwrap();
         std::fs::File::options().write(true).open(dir.join("b")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1470,7 +1509,15 @@ mod tests {
                 ("expires modified 1h;", 32768), ("expires modified -1h;", 32768), ("expires modified 0;", 32768), ("expires @15h30m;", 32768), ("expires @0;", 32768), ("expires @24h;", 32768),
                 ("expires 1h; add_header Cache-Control public; add_header X-A 1;", 32768), ("expires max; add_header Expires 0 always; etag off;", 32768), ("expires off; add_header Cache-Control public;", 32768),
                 ("try_files $uri $uri/ =404;", 32768), ("open_file_cache max=9; try_files $uri $uri/ =404;", 32768), ("open_file_cache max=9 inactive=9s; open_file_cache_errors on; try_files $uri /spare.gif =404;", 32768),
-                ("try_files $uri /spare.gif =404;", 32768), ("sendfile on; expires 1h; try_files $uri /dir /none/ /spare.gif/ $uri.none /spare.gif @none;", 16384)] {
+                ("try_files $uri /spare.gif =404;", 32768), ("sendfile on; expires 1h; try_files $uri /dir /none/ /spare.gif/ $uri.none /spare.gif @none;", 16384),
+                ("try_files $uri /spare.gif;", 32768), ("try_files /none/ $uri.none $uri /spare.gif; } location = /spare.gif { root DIR/own; expires 1h; add_header X-A 1; keepalive_timeout 5 9; etag off;", 32768),
+                ("expires 1h; add_header X-B 1; keepalive_timeout 5 9; try_files $uri /spare.gif; } location = /spare.gif { expires off; root DIR/own;", 32768), ("try_files $uri /one; } location /one { try_files $uri.none /spare.gif =404;", 32768),
+                ("try_files $uri /one; } location /one { try_files $uri /two; } location /two { try_files $uri /spare.gif; } location = /spare.gif { root DIR/own; server_tokens off;", 32768),
+                ("try_files $uri /one; } location /one { try_files $uri /two; } location /two { try_files $uri /three; } location /three { try_files $uri /a.html; } location = /a.html {", 32768),
+                ("try_files $uri /text; } location /text { return 200 ok;", 32768), ("try_files $uri /b; } location = /b { internal;", 32768), ("try_files $uri /one;", 32768), ("try_files $uri /one; } location /one { try_files $uri /two; } location /two { try_files $uri /one;", 32768),
+                ("try_files $uri /one; } location /one {", 32768), ("try_files $uri /one/; } location /one/ {", 32768), ("try_files $uri =404;", 32768), ("try_files $uri @one; } location @one {", 32768), ("try_files $uri /a.html?a=1;", 32768), ("try_files $uri /a.html$is_args;", 32768), ("try_files $uri //a.html;", 32768),
+                ("try_files $uri /a.html; } location ~ html { expires 1h;", 32768)] {
+                let lines = &lines.replace("DIR", dir.to_str().unwrap());
                 let config = Arc::new(built(&format!("server {{ root {}; location / {{ {lines} }} }}", dir.display())));
                 for (path, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("dir", u64::MAX), ("dir/", u64::MAX), ("none", u64::MAX), ("a.html/x", u64::MAX), ("cut", 9)] {
                     let spare = len == u64::MAX && lines.contains("/spare.gif");
@@ -1483,7 +1530,8 @@ mod tests {
                             let mut stream = Stream::Tcp(server);
                             let write = async |stream: &mut Stream| std::future::poll_fn(|cx| Poll::Ready(answer(&config, address(), (1024, asked.as_bytes()), stream, |_| true, cx).and_then(|f| match f { Found::Answered(a) => Some(a.left), _ => None }))).await;
                             let wrote = write(&mut stream).await;
-                            assert_eq!(wrote.is_some(), len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
+                            let elsewhere = ["/a.html", "/b"].iter().any(|p| path == &p[1..] && (lines.contains(&format!("location = {p} {{ internal")) || *p == "/a.html" && lines.contains("location ~ html")));
+                            assert_eq!(wrote.is_some(), !elsewhere && len != u64::MAX && (len <= most || method == "HEAD"), "{lines} {asked}");
                             let Some(left) = wrote else { break };
                             assert!(left.is_empty());
                             drop(stream);
@@ -1495,7 +1543,7 @@ mod tests {
                             let got = undated(latin(got));
                             assert!(!spare || got.contains("\r\nContent-Type: image/gif\r\nContent-Length: 7\r\n"), "{lines} {got}");
                             assert_eq!(got, undated(latin(usual)), "{lines} {asked}");
-                            assert_eq!(got.contains("\r\nExpires: "), lines.contains("expires") && !lines.contains("expires off;"), "{lines} {got}");
+                            assert_eq!(got.contains("\r\nExpires: "), if lines.contains("location") { lines.split("location").nth(spare as usize).unwrap().contains("expires 1h") } else { lines.contains("expires") && !lines.contains("expires off;") }, "{lines} {got}");
                             break
                         }
                     }
@@ -1561,6 +1609,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_location_a_request_moves_to_decides_whether_the_short_path_takes_it() {
+        let dir = std::env::temp_dir().join(format!("twinx-short-moves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "f").unwrap();
+        let settles = |first: &str, second: &str, unlogged: bool, fits: fn(&Level) -> bool| {
+            let config = built(&format!("server {{ root {}; location / {{ {first} try_files $uri /f; }} location = /f {{ {second} }} }}", dir.display()));
+            let asked = ASKED.replace("/ ", "/none?a=1 ").replace("\r\n\r\n", if unlogged { "\r\nAuthorization: Basic YTpi\r\n\r\n" } else { "\r\n\r\n" });
+            let (server, level, short, mut asked) = found(&config, (address(), false), 1024, asked.as_bytes()).unwrap();
+            let Short::Files(files) = short else { panic!("{short:?}") };
+            let settled = files.settled((server, level), &mut asked, fits).is_some();
+            assert!(!settled || asked.uri() == "/f" && asked.target == b"/none?a=1");
+            settled
+        };
+        let (keeps, over_h2): (fn(&Level) -> bool, fn(&Level) -> bool) = (|level| stays(level, 1, Instant::now()), |level| level.short.as_ref().unwrap().over_h2());
+        for (first, second, unlogged, fits, settled) in [
+            ("", "", false, keeps, true), ("keepalive_requests 1;", "", false, keeps, true), ("", "keepalive_requests 1;", false, keeps, false),
+            ("", "", false, over_h2, true), ("add_header X_A 1;", "", false, over_h2, true), ("", "add_header X_A 1;", false, over_h2, false),
+            ("", "", true, keeps, true), ("", "access_log /dev/null;", false, keeps, true), ("", "access_log /dev/null;", true, keeps, false),
+        ] {
+            assert_eq!(settles(first, second, unlogged, fits), settled, "{first} {second} {unlogged}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     async fn logged(config: &Arc<Config>, asked: &str, (mut client, server): (TcpStream, TcpStream), wants: usize) {
         client.write_all(asked.as_bytes()).await.unwrap();
         let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
@@ -1578,6 +1651,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f"), vec![b'x'; 32768]).unwrap();
         std::fs::write(dir.join("g.html"), vec![b'x'; 200]).unwrap();
+        std::fs::write(dir.join("h.html"), vec![b'x'; 201]).unwrap();
         let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1592,22 +1666,24 @@ mod tests {
             let line = "$server_port $server_addr $server_name $server_protocol $scheme $remote_port $http_host $http_x_forwarded_for $upstream_addr $upstream_status $upstream_response_time $upstream_connect_time $upstream_header_time $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
             let config = |escape: &str, usual: bool| {
                 let (name, also) = if usual { ("usual", "access_log /dev/null p;") } else { ("short", "") };
-                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
+                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /y/ {{ access_log {0}/first l; {also} try_files $uri /h.html; }} location = /h.html {{ access_log {0}/{name} l; {also} }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
                 assert_eq!(taken(&http, &ASKED.replace("/ ", "/f ")), !usual);
                 Arc::new(built(&http))
             };
             for escape in ["default", "json", "none"] {
-                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
+                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /y/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
                     &format!("GET /t HTTP/1.1\r\nReferer: \t\u{e9} \r\nX-Any: 1\r\nHost: a\r\nCookie: {}\r\nUser-Agent: \t\r\n\r\n", "c".repeat(2000))] {
                     for usual in [false, true] {
                         TRIED.set(0);
                         logged(&config(escape, usual), asked, ends(false).await, 100).await;
-                        assert_eq!(TRIED.take(), (!usual && asked.contains("/x/")) as u32, "{asked}");
+                        assert_eq!(TRIED.take(), (!usual && ["/x/", "/y/"].iter().any(|at| asked.contains(at))) as u32, "{asked}");
                     }
                     assert_eq!(log("short"), log("usual"), "{escape} {asked}");
                 }
             }
-            assert_eq!(log("short").lines().count(), 15);
+            assert_eq!(log("short").lines().count(), 18);
+            assert_eq!(log("first"), "");
+            assert!(log("short").contains("192.0.2.7 - GET /h.html /y/none?a=1 GET /y/none?a=1 HTTP/1.1 200 201 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /g.html /x/none?a=1 GET /x/none?a=1 HTTP/1.1 200 200 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /f /f?a=%20b GET /f?a=%20b HTTP/1.1 200 32768 "), "{}", log("short"));
             for usual in [false, true] { logged(&config("none", usual), &ASKED.replace("/ ", "/full "), ends(false).await, 100).await; }

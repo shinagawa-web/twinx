@@ -3061,7 +3061,7 @@ mod tests {
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
         let dir = std::env::temp_dir().join(format!("twinx-h3-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
-        for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385)] {
+        for (name, len) in [("empty", 0), ("a.html", 5), ("b", 16384), ("c", 16385), ("moved.css", 9)] {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
             std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
         }
@@ -3076,12 +3076,12 @@ mod tests {
             of("GET", "/empty", &[]), of("GET", "/a.html?a=1", &[]), of("GET", "/b", &[]), of("HEAD", "/c", &[]), of("HEAD", "/a.html", &[]), of("GET", "/t", &[]), of("GET", "/full/a.html", &[]),
             of("HEAD", "/t", &[]), of("GET", "/c", &[]), of("GET", "/none", &[]), of("GET", "/dir", &[]), of("GET", "/a.html", &[("range", "bytes=1-2")]),
         ];
-        for (outside, lines, shortly) in [("", "", 7), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 7), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 6), ("", "expires max; add_header Cache-Control public;", 7), ("", "expires epoch;", 7), ("", "expires modified 1h;", 7), ("", "try_files $uri /a.html =404;", 9)] {
+        for (outside, lines, shortly) in [("", "", 7), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 7), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 6), ("", "expires max; add_header Cache-Control public;", 7), ("", "expires epoch;", 7), ("", "expires modified 1h;", 7), ("", "try_files $uri /a.html =404;", 9), ("", "try_files $uri /moved.css;", 9)] {
             for window in [None, Some(100u32)] {
                 let mut told = Vec::new();
                 for usual in ["", "allow all;"] {
                     for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
-                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires 1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
                     let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
                     let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
                     let got = seen.clone();
@@ -3098,6 +3098,7 @@ mod tests {
                 }
                 assert_eq!(told[0].1.lines().count(), asked.len() - 1, "{}", told[0].1);
                 assert_eq!(told[0], told[1], "{outside} {lines}");
+                assert_eq!(told[0].1.matches(" HTTP/3.0 /moved.css 200 ").count(), if lines.contains("moved") { 2 } else { 0 }, "{}", told[0].1);
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
