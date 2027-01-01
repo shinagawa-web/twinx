@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::io::{Error, ErrorKind};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::task::{Context, Poll};
 
 use rustix::io::Errno;
@@ -13,6 +13,7 @@ pub const TURN: usize = 1024 * 1024;
 const PIPE_LEAST: usize = 64 * 1024;
 const PAGE: usize = 4096;
 const KEPT: usize = 8;
+const STALLED_BUFFER: usize = 256 * 1024;
 
 thread_local! { static EMPTY: RefCell<Vec<Conduit>> = const { RefCell::new(Vec::new()) } }
 
@@ -21,6 +22,32 @@ thread_local! { pub static SPLICED: std::cell::Cell<u64> = const { std::cell::Ce
 
 #[cfg(test)]
 thread_local! { pub static BARRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+
+#[cfg(test)]
+thread_local! { pub static LIMITED: std::cell::Cell<(usize, std::os::fd::RawFd)> = const { std::cell::Cell::new((0, -1)) } }
+
+#[cfg(test)]
+thread_local! { pub static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+
+pub fn limit(of: &TcpStream) {
+    let _ = socket2::SockRef::from(of).set_recv_buffer_size(STALLED_BUFFER);
+    #[cfg(test)]
+    LIMITED.set((LIMITED.get().0 + 1, of.as_raw_fd()));
+}
+
+pub fn unlimit(of: &TcpStream) -> bool {
+    #[cfg(test)]
+    if STUCK.get() { return false }
+    let none: libc::c_int = 0;
+    unsafe { libc::setsockopt(of.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BUF_LOCK, (&raw const none).cast(), size_of::<libc::c_int>() as libc::socklen_t) == 0 }
+}
+
+#[cfg(test)]
+pub fn locked(fd: std::os::fd::RawFd) -> bool {
+    let (mut lock, mut len) = (0 as libc::c_int, size_of::<libc::c_int>() as libc::socklen_t);
+    assert_eq!(unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_BUF_LOCK, (&raw mut lock).cast(), &raw mut len) }, 0);
+    lock != 0
+}
 
 pub struct Conduit {
     pub out: OwnedFd,
@@ -226,6 +253,18 @@ mod tests {
             assert!(matches!(passed, Passed { read: 1_000_000, written: 1_000_000, stop: Stop::Done }), "{passed:?}");
             assert!(got == whole);
             assert_eq!(conduit.held, 0);
+        });
+    }
+
+    #[test]
+    fn a_limited_socket_is_locked_until_it_is_given_back_to_the_kernel() {
+        crate::stream::block_on(async {
+            let (_far, up) = tcp_pair().await;
+            assert!(!locked(up.as_raw_fd()));
+            limit(&up);
+            assert!(locked(up.as_raw_fd()));
+            assert!(unlimit(&up));
+            assert!(!locked(up.as_raw_fd()));
         });
     }
 

@@ -6111,6 +6111,11 @@ impl Incoming<'_> {
         self.splices && !self.ended && self.spool.left() == 0 && self.buffers.due() >= SPLICED
     }
 
+    fn stall(&mut self) {
+        if !self.splices { return }
+        if let Some(conn) = self.rest.as_mut().and_then(|from| from.conn.as_mut()) { conn.limit(); }
+    }
+
     async fn splice(&mut self, stream: &Stream, pace: &mut Pace, passed: &mut usize) -> Result<(), Option<bool>> {
         let (mut kept, mut patient): (Option<Lease>, bool) = (None, true);
         let Some(from) = self.rest.as_ref() else { return Ok(()) };
@@ -6150,7 +6155,8 @@ impl Incoming<'_> {
                     patient = false;
                     tokio::task::yield_now().await;
                 }
-                Halt::ClientWaits | Halt::UpstreamWaits | Halt::PartHeld => {
+                stop @ (Halt::ClientWaits | Halt::UpstreamWaits | Halt::PartHeld) => {
+                    if matches!(stop, Halt::ClientWaits) { self.stall(); }
                     self.came = true;
                     self.take_back(&mut kept)?;
                     break None;
@@ -6448,6 +6454,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                     let written = match sent {
                         Some(sent) => if sent { Ok(()) } else { Err(Some(false)) },
                         None => {
+                            incoming.stall();
                             let (mut done, mut first) = (pace.sent - before, [head, size.as_slice()]);
                             let part = if through.is_some() { given.as_deref().unwrap_or_default() } else if let Some(c) = &coder { c.ready() } else {
                                 if !owned {
@@ -12920,6 +12927,85 @@ pub(crate) mod tests {
                 within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             });
         }
+    }
+
+    async fn answers(server: &mut tokio::net::TcpStream, client: &mut tokio::net::TcpStream, body: &[u8], limits: bool) -> Vec<u8> {
+        let (before, mut got) = (crate::conduit::LIMITED.get().0, Vec::new());
+        let head = LENGTH.replace("30000", &body.len().to_string());
+        tokio::join!(async { server.write_all(head.as_bytes()).await.unwrap(); server.write_all(body).await.unwrap() }, async {
+            while limits && crate::conduit::LIMITED.get().0 == before { tokio::time::sleep(Duration::from_millis(5)).await; }
+            if limits { assert!(crate::conduit::locked(crate::conduit::LIMITED.get().1)); }
+            while head_end(&got).is_none_or(|end| got.len() < end + body.len()) { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+        });
+        assert!(got[head_end(&got).unwrap()..] == *body);
+        got
+    }
+
+    async fn asks_again(client: &mut tokio::net::TcpStream) {
+        client.write_all(b"GET /again HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+    }
+
+    fn more_than_a_client_holds() -> Vec<u8> {
+        let (block, size) = (numbered(1_000_003), held_by_sockets() + (1 << 20));
+        let mut data = block.repeat(size / block.len() + 1);
+        data.truncate(size);
+        data
+    }
+
+    #[test]
+    fn a_client_that_stalls_limits_its_upstream_for_that_answer_only() {
+        let _busy = serving_on();
+        let (data, next) = (&more_than_a_client_holds(), &numbered(1 << 20));
+        for off in ["proxy_buffering off;", "proxy_max_temp_file_size 0;"] {
+            let edge = same(edges(off, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n", |mut client, task, mut server| async move {
+                let (before, splices) = (crate::conduit::LIMITED.get().0, !crate::conduit::BARRED.get());
+                let mut all = within(Some(Duration::from_secs(60)), answers(&mut server, &mut client, data, splices)).await.unwrap();
+                assert_eq!(crate::conduit::LIMITED.get().0 - before, usize::from(splices));
+                asks_again(&mut client).await;
+                let mut asked = Vec::new();
+                while head_end(&asked).is_none() { assert!(within(Some(Duration::from_secs(5)), server.read_buf(&mut asked)).await.unwrap().unwrap() > 0); }
+                if splices { assert!(!crate::conduit::locked(crate::conduit::LIMITED.get().1)); }
+                all.extend(within(Some(Duration::from_secs(20)), answers(&mut server, &mut client, next, false)).await.unwrap());
+                drop(client);
+                within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                (all, String::new())
+            }), off);
+            assert_eq!(edge.line.lines().count(), 2, "{}", edge.line);
+        }
+    }
+
+    #[test]
+    fn an_upstream_that_stays_limited_is_not_kept() {
+        let _busy = serving_on();
+        let data = more_than_a_client_holds();
+        block_on(async {
+            let (mut client, _task, mut server) = asked_through(OFF, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n").await;
+            crate::conduit::STUCK.set(true);
+            within(Some(Duration::from_secs(60)), answers(&mut server, &mut client, &data, true)).await.unwrap();
+            let end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await;
+            crate::conduit::STUCK.set(false);
+            assert_eq!(end.unwrap().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn a_client_that_keeps_up_never_limits_its_upstream() {
+        let _busy = serving_on();
+        let data = numbered(400_000);
+        block_on(async {
+            let (mut client, _task, mut server) = asked_through(OFF, HTTP11).await;
+            let (limited, spliced) = (crate::conduit::LIMITED.get().0, crate::conduit::SPLICED.get());
+            server.write_all(LENGTH.replace("30000", &data.len().to_string()).as_bytes()).await.unwrap();
+            let (mut got, mut sent) = (Vec::new(), 0);
+            for piece in data.chunks(4096) {
+                server.write_all(piece).await.unwrap();
+                sent += piece.len();
+                while head_end(&got).is_none_or(|end| got.len() < end + sent) { assert!(within(Some(Duration::from_secs(5)), client.read_buf(&mut got)).await.unwrap().unwrap() > 0); }
+            }
+            assert!(got[head_end(&got).unwrap()..] == data);
+            assert!(crate::conduit::SPLICED.get() - spliced > 250_000);
+            assert_eq!(crate::conduit::LIMITED.get().0, limited);
+        });
     }
 
     #[test]
