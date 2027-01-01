@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -20,6 +23,7 @@ import run_tests
 import nginx_not_passing
 import release_counts
 import vendored_advisories
+import vendored_crates
 DONE = "access_log_variables.t"
 OPEN = "map.t"
 
@@ -1884,6 +1888,80 @@ class KeepTestdir(unittest.TestCase):
         self.assertIn("if: always() && steps.measure.outputs.failed_testdirs == 'true'", workflow)
         self.assertIn("retention-days: 7", workflow)
 
+
+
+class VendoredCrates(unittest.TestCase):
+    MANIFEST = '[package]\nname = "own"\nversion = "1.2.3"\n'
+    UPSTREAM = {"Cargo.toml": MANIFEST, "src/lib.rs": "one\ntwo\n", "src/old.rs": "old\n"}
+    PATCH = ("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+2\n"
+             "diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+new\n")
+    PATCHED = {**UPSTREAM, "src/lib.rs": "one\n2\n", "src/new.rs": "new\n"}
+
+    def check(self, vendored, patch=None, notes="(sha256 `{}`)", status=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            with tarfile.open(tmp / "own.crate", "w:gz") as tar:
+                for path, text in self.UPSTREAM.items():
+                    member = tarfile.TarInfo(f"own-1.2.3/{path}")
+                    member.size = len(text)
+                    tar.addfile(member, io.BytesIO(text.encode()))
+            notes = notes.format(hashlib.sha256((tmp / "own.crate").read_bytes()).hexdigest())
+            for path, text in {**vendored, "PATCH.md": notes, **({"twinx.patch": patch} if patch else {})}.items():
+                path = tmp / "vendor" / "own" / path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            (tmp / "harness").mkdir()
+            script = shutil.copy(vendored_crates.__file__, tmp / "harness")
+            curl = tmp / "bin" / "curl"
+            curl.parent.mkdir()
+            curl.write_text(f'#!/bin/sh\necho "$@" > {tmp}/asked\n[ {status} = 0 ] || {{ echo "no route" >&2; exit {status}; }}\n'
+                            f'while [ "$1" != -o ]; do shift; done\ncp {tmp}/own.crate "$2"\n')
+            curl.chmod(0o755)
+            done = subprocess.run([sys.executable, script], capture_output=True, text=True,
+                                  env={**os.environ, "PATH": f"{curl.parent}:{os.environ['PATH']}"})
+            if (tmp / "asked").exists():
+                self.assertTrue((tmp / "asked").read_text().endswith(" https://static.crates.io/crates/own/own-1.2.3.crate\n"))
+        return done
+
+    def test_the_published_crate_passes_alone_and_with_its_patch(self):
+        for vendored, patch, line in ((self.UPSTREAM, None, "3 files compared with the published crate, 0 changed"),
+                                      (self.PATCHED, self.PATCH, "4 files compared with the published crate, 2 changed")):
+            with self.subTest(line=line):
+                done = self.check(vendored, patch)
+                self.assertEqual((done.returncode, done.stdout), (0, f"own 1.2.3: {line} by twinx.patch\n"), done.stderr)
+
+    def test_a_file_that_differs_outside_the_patch_fails(self):
+        without = {path: text for path, text in self.PATCHED.items() if path != "src/old.rs"}
+        for path, vendored, patch in (("src/old.rs", {**self.PATCHED, "src/old.rs": "older\n"}, self.PATCH),
+                                      ("src/lib.rs", {**self.PATCHED, "src/lib.rs": "one\n2\n3\n"}, self.PATCH),
+                                      ("src/lib.rs", {**self.PATCHED, "src/lib.rs": "one\ntwo\n"}, self.PATCH),
+                                      ("src/more.rs", {**self.PATCHED, "src/more.rs": ""}, self.PATCH),
+                                      ("src/PATCH.md", {**self.PATCHED, "src/PATCH.md": ""}, self.PATCH),
+                                      ("src/old.rs", without, self.PATCH),
+                                      ("src/lib.rs", {**self.UPSTREAM, "src/lib.rs": "one\n2\n"}, None)):
+            with self.subTest(path=path, patch=bool(patch)):
+                done = self.check(vendored, patch)
+                self.assertEqual((done.returncode, done.stdout),
+                                 (1, f"own 1.2.3: {path} is not the published file with twinx.patch applied\n"))
+
+    def test_another_sha256_a_failed_download_and_a_patch_that_does_not_apply_fail(self):
+        for options, message in (({"notes": f"(sha256 `{'0' * 64}`)"}, f"not {'0' * 64} as in PATCH.md"),
+                                 ({"notes": "no sum"}, "PATCH.md gives 0 sha256 sums, not 1"), ({"status": 6}, "no route"),
+                                 ({"patch": self.PATCH.replace("-two", "-three")}, "patch")):
+            with self.subTest(message=message):
+                done = self.check(self.UPSTREAM, **options)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn("the comparison with the published crate failed: ", done.stderr)
+                self.assertIn(message, done.stderr)
+
+    def test_the_release_runs_it_before_the_builds(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "release.yml").read_text()
+        job = workflow.split("\n  release-tag:\n", 1)[1].split("\n  build:\n", 1)[0]
+        self.assertLess(job.index("actions/checkout@"), job.index("python3 harness/vendored_crates.py"))
+
+    def test_every_vendored_crate_has_its_patch_file(self):
+        for manifest in run_tests.REPO.glob("vendor/*/Cargo.toml"):
+            self.assertTrue((manifest.parent / "twinx.patch").is_file(), manifest.parent.name)
 
 
 class VendoredPatchTests(unittest.TestCase):

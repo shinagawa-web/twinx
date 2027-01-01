@@ -2,7 +2,7 @@
 
 Upstream: quinn-proto 0.11.19 from crates.io
 (sha256 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`).
-Every file here but this one is the published crate, byte for byte, except the
+Every file here but this one and `twinx.patch` is the published crate, byte for byte, except the
 changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 When a published advisory is fixed in this copy, its RUSTSEC, GHSA or CVE id is
 written in this file, because `harness/vendored_advisories.py` stops a release on any other one.
@@ -341,5 +341,5 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    (`git show` the patch commit of #2707) and the data before a reset
    (`git show` the patch commit of #2802) and the ring of sent packets
    (`git show` the patch commit of #3630), each in its own commit,
-   then update this file's version and checksum. `diff -r` against the
-   unpacked crate must show only these changes and this file.
+   then update this file's version and checksum, and write `twinx.patch` anew
+   (docs/loop.md). It must hold only these changes.

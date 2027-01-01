@@ -2,7 +2,7 @@
 
 Upstream: rustls 0.23.49 from crates.io
 (sha256 `4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f`).
-Every file here but this one is the published crate, byte for byte, except the
+Every file here but this one and `twinx.patch` is the published crate, byte for byte, except the
 three changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 When a published advisory is fixed in this copy, its RUSTSEC, GHSA or CVE id is
 written in this file, because `harness/vendored_advisories.py` stops a release on any other one.
