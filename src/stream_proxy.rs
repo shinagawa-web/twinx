@@ -1165,6 +1165,7 @@ async fn session_with(on: &Named, config: Option<&crate::conf::Config>, server: 
     let t = traffic;
     let ended = |upstream| format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     match piped {
+        Some(Piped::TimedOut) => session.error(&server.error_log, INFO, "connection timed out (110: Connection timed out) while proxying connection", true),
         Some(piped) => session.error(&server.error_log, INFO, &ended(matches!(piped, Piped::Ended(true) | Piped::Broken(true))), false),
         None => session.error(&server.error_log, INFO, "shutdown timeout", true),
     }
