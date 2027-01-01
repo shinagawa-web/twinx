@@ -4787,13 +4787,19 @@ mod tests {
                     ([window(3), get(1, "GET", "/a.html")].concat(), 1),
                     ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
                 ] {
-                    crate::http::short::TRIED.set(0);
-                    let short = served(false, lines, sent.clone()).await;
-                    let tried = crate::http::short::TRIED.take();
-                    assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
-                    if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
-                    let usual = served(true, lines, sent).await;
-                    assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
+                    let mut tries = 0;
+                    let (short, usual) = loop {
+                        let second = crate::clock::seconds();
+                        crate::http::short::TRIED.set(0);
+                        let short = served(false, lines, sent.clone()).await;
+                        let tried = crate::http::short::TRIED.take();
+                        assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
+                        if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
+                        let usual = served(true, lines, sent.clone()).await;
+                        assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
+                        tries += 1;
+                        if short == usual || crate::clock::seconds() == second || tries == 9 { break (short, usual) }
+                    };
                     assert_eq!(short, usual, "{lines}");
                     assert_eq!(short.1.contains(" HTTP/2.0 /moved.css 200 "), lines.contains("moved") && logged == 7, "{lines}");
                     assert_eq!(short.1.contains("GET /dir/?a=1 HTTP/2.0 /dir/index.html 200 "), !lines.contains("moved") && logged == 7, "{lines}");
