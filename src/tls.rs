@@ -2104,8 +2104,12 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
             Err(x509_parser::error::X509Error::SignatureUnsupportedAlgorithm) => weak_digest(cur),
             verified => verified.is_ok(),
         };
-        let issuer = if self_signed || chain.len() > depth + 1 { None } else { anchors.iter().find(issued).or_else(|| sent.iter().find(issued)) };
-        let Some(issuer) = issuer.cloned() else {
+        let best = |all: &[X509Certificate<'a>]| {
+            let all: Vec<_> = all.iter().filter(issued).collect();
+            all.iter().find(|c| c.validity().is_valid()).or_else(|| all.iter().rev().max_by_key(|c| c.validity().not_after.timestamp())).map(|&c| c.clone())
+        };
+        let issuer = if self_signed || chain.len() > depth + 1 { None } else { best(&anchors).or_else(|| best(&sent)) };
+        let Some(issuer) = issuer else {
             if chain[..chain.len() - 1].iter().any(weak_digest) { return Err(WEAK_DIGEST) }
             let alone = if chain.len() == 1 { "self-signed certificate" } else { "self-signed certificate in certificate chain" };
             if !self_signed && last && chain.len() == 1 { return Err("unable to verify the first certificate") }
