@@ -1,0 +1,46 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - requests
+      - connections
+      - passed
+      - headers
+      service: backend
+  middlewares:
+    requests:
+      rateLimit:
+        average: 100000
+        burst: 1000
+    connections:
+      inFlightReq:
+        amount: 200
+        sourceCriterion:
+          ipStrategy:
+            depth: 0
+    passed:
+      headers:
+        customResponseHeaders:
+          X-Limit-Req: PASSED
+          X-Limit-Conn: PASSED
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: http://127.0.0.1:8090
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64

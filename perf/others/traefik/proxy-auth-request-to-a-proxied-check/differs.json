@@ -1,0 +1,3 @@
+{
+  "x-checked": "forwardAuth can put a header of the check's answer on the request to the upstream, not on the answer to the client"
+}

@@ -1,0 +1,32 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - auth
+      - headers
+      service: backend
+  middlewares:
+    auth:
+      forwardAuth:
+        address: http://127.0.0.1:8090/vary
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: http://127.0.0.1:8090
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64
