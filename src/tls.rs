@@ -1880,7 +1880,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let hello = accepted.client_hello();
     let sent = sni(&came);
     let chosen = sent.as_deref().and_then(twinx_engine::request::valid_host);
-    let name = hello.server_name().map(str::to_string).or_else(|| sent.clone()).unwrap_or_default();
+    let name = sent.or_else(|| hello.server_name().map(str::to_string)).unwrap_or_default();
     let (server, _, failed) = crate::http::server(config, listen, false, chosen.as_deref().or(hello.server_name()), &Default::default());
     named.set(Some(server));
     if let Some(failed) = failed {
@@ -1937,7 +1937,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
     let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < 16384).map(|b| b as usize);
-    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
+    Some((stream, tls, Session { protocol, server_name: name, resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
 }
 
 #[derive(Debug)]
@@ -2104,8 +2104,12 @@ fn verify_chain<'a>(end: &'a [u8], sent: &'a [CertificateDer], trusted: &'a [Cer
             Err(x509_parser::error::X509Error::SignatureUnsupportedAlgorithm) => weak_digest(cur),
             verified => verified.is_ok(),
         };
-        let issuer = if self_signed || chain.len() > depth + 1 { None } else { anchors.iter().find(issued).or_else(|| sent.iter().find(issued)) };
-        let Some(issuer) = issuer.cloned() else {
+        let best = |all: &[X509Certificate<'a>]| {
+            let all: Vec<_> = all.iter().filter(issued).collect();
+            all.iter().find(|c| c.validity().is_valid()).or_else(|| all.iter().rev().max_by_key(|c| c.validity().not_after.timestamp())).map(|&c| c.clone())
+        };
+        let issuer = if self_signed || chain.len() > depth + 1 { None } else { best(&anchors).or_else(|| best(&sent)) };
+        let Some(issuer) = issuer else {
             if chain[..chain.len() - 1].iter().any(weak_digest) { return Err(WEAK_DIGEST) }
             let alone = if chain.len() == 1 { "self-signed certificate" } else { "self-signed certificate in certificate chain" };
             if !self_signed && last && chain.len() == 1 { return Err("unable to verify the first certificate") }

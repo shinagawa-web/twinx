@@ -315,7 +315,7 @@ impl Builder<'_> {
             }
             "ssl_stapling" => level.ssl_stapling = flag(d).map_err(at)?,
             "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
-            "ssl_stapling_file" => level.ssl_stapling_file = Some(self.conf_path(&d.args[0])),
+            "ssl_stapling_file" => level.ssl_stapling_file = self.optional_path(&d.args[0]),
             "ssl_ocsp_cache" => {
                 let zone = ocsp_zone(&d.args[0], self.host.page_size()).map_err(at)?;
                 if let Some((name, size)) = zone.clone() {
