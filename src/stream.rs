@@ -627,6 +627,8 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        #[cfg(test)]
+        WRITES.set(WRITES.get() + 1);
         if self.most() < usize::MAX || matches!(*self, Stream::Http2(_)) { return self.poll_write(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b)) }
         each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
     }
@@ -728,6 +730,17 @@ pub async fn read_more<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: 
     let n = spare.filled().len();
     unsafe { buf.set_len(buf.len() + n) };
     Ok(n)
+}
+
+pub async fn read_arrived<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    std::future::poll_fn(|cx| {
+        *buf = body_buffer();
+        buf.reserve(max);
+        let mut spare = ReadBuf::uninit(&mut buf.spare_capacity_mut()[..max]);
+        let read = Pin::new(&mut *s).poll_read(cx, &mut spare).map_ok(|()| spare.filled().len());
+        match read { Poll::Ready(Ok(n)) => unsafe { buf.set_len(n) }, _ => recycle_body(std::mem::take(buf)) }
+        read
+    }).await
 }
 
 pub async fn read_more_within<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, time: Duration) -> usize {
@@ -894,6 +907,9 @@ pub async fn gone(client: &Stream) {
 pub async fn unless_closed<F: Future>(client: &Stream, f: F) -> Option<F::Output> {
     tokio::select! { biased; out = f => Some(out), () = gone(client) => None }
 }
+
+#[cfg(test)]
+thread_local! { pub static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } }
 
 #[cfg(test)]
 pub fn block_on<F: Future>(f: F) -> F::Output {
@@ -1090,6 +1106,26 @@ mod tests {
             assert_eq!((buf.as_slice(), buffer().capacity()), (&b"x"[..], 0));
             recycle(Vec::with_capacity(1 << 20));
             assert_eq!(buffer().capacity(), 0);
+        });
+    }
+
+    #[test]
+    fn a_read_that_waits_holds_no_buffer() {
+        block_on(async {
+            let (mut s, mut other) = tokio::io::duplex(1 << 20);
+            let mut buf = Vec::new();
+            recycle_body(Vec::with_capacity(BODY));
+            {
+                let mut read = std::pin::pin!(read_arrived(&mut s, &mut buf, 65536));
+                assert!(at_once(read.as_mut()).await.is_none());
+                assert_eq!(BODIES.with_borrow(Vec::len), 1);
+                other.write_all(&[b'x'; 70000]).await.unwrap();
+                assert_eq!(read.await.unwrap(), 65536);
+            }
+            assert_eq!(buf, [b'x'; 65536]);
+            assert_eq!(read_arrived(&mut s, &mut buf, 65536).await.unwrap(), 70000 - 65536);
+            drop(other);
+            assert_eq!(read_arrived(&mut s, &mut buf, 65536).await.unwrap(), 0);
         });
     }
 

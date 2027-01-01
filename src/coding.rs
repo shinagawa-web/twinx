@@ -199,6 +199,14 @@ impl Coder {
         &self.out[..self.ready]
     }
 
+    pub fn let_go(&mut self) {
+        if self.out.is_empty() { self.out = Vec::new(); }
+        if let Coding::Chain(chain) = &mut self.coding {
+            chain.first.let_go();
+            chain.second.let_go();
+        }
+    }
+
     pub fn written(&mut self) {
         self.out.drain(..self.ready);
         self.ready = 0;
