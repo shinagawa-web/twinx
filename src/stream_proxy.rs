@@ -1720,6 +1720,8 @@ impl Conduit {
     fn fill(&mut self, from: &TcpStream) -> Result<usize, Errno> {
         let n = rustix::pipe::splice(from, None, &self.into, None, PIPE_SIZE, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?;
         self.held += n;
+        #[cfg(test)]
+        tests::SPLICED.set(tests::SPLICED.get() + n as u64);
         Ok(n)
     }
 
@@ -2928,31 +2930,60 @@ mod tests {
         (near, listener.accept().await.unwrap().0)
     }
 
+    thread_local! { pub(super) static SPLICED: Cell<u64> = const { Cell::new(0) } }
+
     fn byte(at: usize, seed: usize) -> u8 { ((at + seed) * 31 + (at >> 8) * 7 + (at >> 16)) as u8 }
+
+    const SIZE: usize = 8_000_000;
+
+    async fn send(mut to: tokio::net::tcp::OwnedWriteHalf, seed: usize) {
+        let mut at = 0;
+        while at < SIZE {
+            let part: Vec<u8> = (at..SIZE.min(at + 100_003)).map(|i| byte(i, seed)).collect();
+            to.write_all(&part).await.unwrap();
+            at += part.len();
+        }
+        to.shutdown().await.unwrap();
+    }
+
+    async fn take(mut from: tokio::net::tcp::OwnedReadHalf, seed: usize) -> usize {
+        let (mut at, mut reads, mut part) = (0, 0, vec![0; 70_001]);
+        loop {
+            let n = from.read(&mut part).await.unwrap();
+            if n == 0 { return at }
+            assert!(part[..n].iter().enumerate().all(|(i, b)| *b == byte(at + i, seed)));
+            at += n;
+            reads += 1;
+            if reads % 16 == 0 { tokio::time::sleep(Duration::from_millis(1)).await }
+        }
+    }
+
+    #[test]
+    fn a_session_passes_both_ways_by_splice_unless_a_rate_is_set() {
+        crate::stream::block_on(async {
+            for (rate, splices) in [("0", true), ("999m", false)] {
+                let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let local = front.local_addr().unwrap();
+                let server = Arc::new(Server { listen: vec![local], pass: Some(backend.local_addr().unwrap()), half_close: true, upload_rate: vec![Piece::Text(rate.into())], ..Server::default() });
+                let client = TcpStream::connect(local).await.unwrap();
+                let (accepted, peer) = front.accept().await.unwrap();
+                SPLICED.set(0);
+                let serving = serve(server, accepted, (local, peer, local));
+                let ends = async {
+                    let ((client_read, client_write), (up_read, up_write)) = (client.into_split(), backend.accept().await.unwrap().0.into_split());
+                    tokio::join!(send(client_write, 1), send(up_write, 2), take(client_read, 2), take(up_read, 1))
+                };
+                let ((), ((), (), down, upward)) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(serving, ends) }).await.unwrap();
+                assert_eq!((down, upward), (SIZE, SIZE));
+                let spliced = SPLICED.take();
+                assert!(if splices { spliced > SIZE as u64 } else { spliced == 0 }, "{rate} {spliced}");
+            }
+        });
+    }
 
     #[test]
     fn eight_megabytes_each_way_pass_a_slow_reader_whole_and_end_by_fin() {
-        const SIZE: usize = 8_000_000;
-        async fn send(mut to: tokio::net::tcp::OwnedWriteHalf, seed: usize) {
-            let mut at = 0;
-            while at < SIZE {
-                let part: Vec<u8> = (at..SIZE.min(at + 100_003)).map(|i| byte(i, seed)).collect();
-                to.write_all(&part).await.unwrap();
-                at += part.len();
-            }
-            to.shutdown().await.unwrap();
-        }
-        async fn take(mut from: tokio::net::tcp::OwnedReadHalf, seed: usize) -> usize {
-            let (mut at, mut reads, mut part) = (0, 0, vec![0; 70_001]);
-            loop {
-                let n = from.read(&mut part).await.unwrap();
-                if n == 0 { return at }
-                assert!(part[..n].iter().enumerate().all(|(i, b)| *b == byte(at + i, seed)));
-                at += n;
-                reads += 1;
-                if reads % 16 == 0 { tokio::time::sleep(Duration::from_millis(1)).await }
-            }
-        }
         crate::stream::block_on(async {
             let ((client_end, client), (mut up, up_end)) = (tcp_pair().await, tcp_pair().await);
             let mut client = crate::stream::Stream::Tcp(client);

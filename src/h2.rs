@@ -1450,6 +1450,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             if s.bad && !bad { continue }
             if let Some((fields, header_buffers)) = s.short.take().zip(c.shorts) {
                 if let Some((chunk, (block, data))) = crate::http::short::answer_h2(&config, &addrs, header_buffers, &fields, (s.number, s.block)) {
+                    #[cfg(test)]
+                    tests::QUICK.set(tests::QUICK.get() + 1);
                     (s.reading, s.chunk) = (Some(Reading::Discarded), chunk);
                     crate::shm::count(crate::shm::Stat::Requests);
                     let _ = tx.send((sid, s.exchange, Told::Answer(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() })));
@@ -4331,6 +4333,8 @@ mod tests {
         });
     }
 
+    thread_local! { pub(super) static QUICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } }
+
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
         let (_busy, _stopped) = (serving_on(), crate::clock::stop());
@@ -4374,12 +4378,15 @@ mod tests {
                     ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
                 ] {
                     crate::http::short::TRIED.set(0);
+                    QUICK.set(0);
                     let short = served(false, lines, sent.clone()).await;
+                    let quick = if logged < 7 { logged.min(1) } else if lines.contains("moved") { 7 } else if lines.contains("$uri/ ") { 6 } else { 5 };
+                    assert_eq!(QUICK.take(), quick, "{lines} {logged}");
                     let tried = crate::http::short::TRIED.take();
                     assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
                     if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
                     let usual = served(true, lines, sent).await;
-                    assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
+                    assert_eq!((crate::http::short::TRIED.take(), QUICK.take()), (0, 0), "{lines}");
                     assert_eq!(short, usual, "{lines}");
                     assert_eq!(short.1.contains(" HTTP/2.0 /moved.css 200 "), lines.contains("moved") && logged == 7, "{lines}");
                     assert_eq!(short.1.contains("GET /dir/?a=1 HTTP/2.0 /dir/index.html 200 "), !lines.contains("moved") && logged == 7, "{lines}");
