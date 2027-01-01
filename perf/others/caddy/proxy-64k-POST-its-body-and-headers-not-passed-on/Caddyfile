@@ -1,0 +1,26 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		request_body {
+			max_size 1MiB
+		}
+		reverse_proxy 127.0.0.1:8090 {
+			method GET
+			request_buffers 1MiB
+			header_up -*
+			header_up Host backend
+			header_up User-Agent ""
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}

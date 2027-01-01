@@ -1,0 +1,25 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy 127.0.0.1:1 127.0.0.1:8090 {
+			lb_policy weighted_round_robin 1 2
+			lb_retries 20
+			header_up Host flaky
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}

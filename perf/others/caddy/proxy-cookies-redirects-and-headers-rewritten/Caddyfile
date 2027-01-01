@@ -1,0 +1,29 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy 127.0.0.1:8090 {
+			header_up Host backend
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			header_down -X-Hidden
+			header_down Location ^http://inner/ http://outer/
+			header_down Refresh (?i)(url=)http://inner/ ${1}http://outer/
+			header_down Set-Cookie "(?i)(; *domain=\.?)inner\.test(;|$)" "${1}outer.test${2}"
+			header_down Set-Cookie "(?i)(; *path=)/in/" "${1}/out/"
+			header_down Set-Cookie "^(a=.*)$" "${1}; Secure; HttpOnly"
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}

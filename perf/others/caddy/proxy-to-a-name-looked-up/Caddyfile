@@ -1,0 +1,29 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy  {
+			dynamic a {
+				name backend.test
+				port 8090
+				resolvers 127.0.0.1:8053
+				versions ipv4
+			}
+			header_up Host backend.test:8090
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive off
+			}
+		}
+	}
+}
