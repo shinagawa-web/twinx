@@ -43,7 +43,7 @@ use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Hashed, Held, Peer, Upstream};
 use crate::vars::{Field, ProxyHost, Request, Sent, Text};
 use crate::spool::{Spool, open_new};
-use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
+use crate::stream::{Flush, Pipe, Stream, Writing, at_once, body_buffer, buffer, read_arrived, read_into, read_more, read_until, recycle, recycle_body, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
 const SERVER_LINE: &str = concat!("Server: twinx/", env!("CARGO_PKG_VERSION"), "\r\n");
@@ -6050,7 +6050,9 @@ impl Drop for Late {
     }
 }
 
-struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, waited: bool, why: String, late: Late }
+struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, wide: bool, waited: bool, why: String, late: Late }
+
+const WIDE: usize = 65536;
 
 impl Incoming<'_> {
     async fn next(&mut self, waits: bool) -> bool {
@@ -6058,8 +6060,12 @@ impl Incoming<'_> {
         let size = from.sizes.map_or_else(|n| n, |s| 65536.min(s.first.saturating_add(s.count.saturating_mul(s.size)))).max(1);
         let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
         self.buf.clear();
-        if self.buf.capacity() == 0 { self.buf = body_buffer(); }
-        let got = if waits || self.intake.rate > 0 {
+        if self.buf.capacity() == 0 && !self.wide { self.buf = body_buffer(); }
+        let got = if self.wide {
+            let (mut read, waited) = (std::pin::pin!(read_arrived(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, size.max(WIDE))), &mut self.waited);
+            let read = std::future::poll_fn(|cx| { let got = read.as_mut().poll(cx); *waited |= got.is_pending(); got });
+            within(from.wait, std::pin::pin!(read)).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
+        } else if waits || self.intake.rate > 0 {
             let piece = read_piece(&mut from.conn.as_mut().unwrap().stream, &mut self.buf, part, (&mut self.intake, *self.read), from.wait, from.slot.as_ref());
             if waits {
                 let (mut piece, waited) = (std::pin::pin!(piece), &mut self.waited);
@@ -6078,7 +6084,12 @@ impl Incoming<'_> {
         let n = got.unwrap_or(0);
         *self.read += n;
         if from.store.is_some() { from.keep(&part[..n]); }
+        if self.wide && self.buffers.data.capacity() == 0 {
+            self.buffers.data = if n > 16384 { body_buffer() } else { buffer() };
+            self.buffers.data.reserve(n);
+        }
         self.buffers.take(&part[..n]);
+        if self.wide { recycle_body(std::mem::take(&mut self.buf)); }
         self.came = true;
         if let Some(slot) = from.slot.as_ref().filter(|_| self.ended && !self.failed) { (self.failed, self.malformed) = ended_over_h2(slot); }
         if self.ended && all { self.buffers.let_go(); }
@@ -6196,7 +6207,8 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let (mut size, mut tail, mut lent, mut ending) = (Vec::new(), Vec::new(), Vec::new(), Some(ending));
     let body = Body::new(from.framed().map(|n| n as u64), from.chunked).keep_trailers(kept_trailers(level));
     let whole_at = from.whole().filter(|_| from.slot.is_some());
-    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, body_buffer());
+    let wide = from.sizes.is_err() && resp.proxied && from.slot.is_none() && !level.scgi && !level.uwsgi && through.is_none();
+    let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, if wide { buffer() } else { body_buffer() });
     if let Some(((start, _), length)) = from.part.zip(from.length) { buffers.only(start, length); }
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
     let came = from.answer.len() > from.end;
@@ -6211,7 +6223,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
         _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
-    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, waited: !came, why: String::new(), late: Late(None) };
+    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, wide, waited: !came, why: String::new(), late: Late(None) };
     incoming.stand();
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
@@ -6233,6 +6245,11 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 if let Some(c) = &mut coder { c.written(); }
                 if level.tcp_nodelay { set_nodelay(stream, of.1); }
                 head = &[];
+            }
+            if wide {
+                recycle_body(std::mem::take(&mut lent));
+                if let Some(c) = &mut coder { c.let_go(); }
+                if incoming.buffers.data.is_empty() { recycle_body(std::mem::take(&mut incoming.buffers.data)); }
             }
             unless_aborted(level, stream, std::pin::pin!(incoming.next(true))).await?;
         }
@@ -6307,7 +6324,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                                         incoming.buffers.written(whole);
                                         (done, first) = (done - lead - whole, [&[][..]; 2]);
                                     }
-                                    if lent.capacity() == 0 { lent = body_buffer(); }
+                                    if lent.capacity() == 0 && !wide { lent = body_buffer(); }
                                     incoming.buffers.lend(length - whole, &mut lent);
                                     owned = true;
                                 }
@@ -12665,6 +12682,47 @@ pub(crate) mod tests {
                 let body = if chunked { dechunk(&got[start..], u64::MAX).unwrap().map(|(body, used)| { assert_eq!(used, got.len() - start); body }).unwrap() } else { got[start..].to_vec() };
                 assert!(body == data);
             });
+        }
+    }
+
+    #[test]
+    fn an_unbuffered_answer_that_is_there_goes_on_in_few_writes() {
+        let _busy = serving_on();
+        let data: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        let chunks = [data.chunks(50_000).flat_map(chunk).collect::<Vec<u8>>(), b"0\r\n\r\n".to_vec()].concat();
+        let length = LENGTH.replace("30000", &data.len().to_string());
+        for answer in [[length.as_bytes(), &data].concat(), [CHUNKED.as_bytes(), &chunks].concat()] {
+            block_on(async {
+                let (mut client, task, mut server) = asked_through(OFF, HTTP11).await;
+                let before = crate::stream::WRITES.get();
+                let sending = crate::clock::spawn_local(async move { server.write_all(&answer).await.unwrap(); server });
+                let mut got = Vec::new();
+                within(Some(Duration::from_secs(10)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                let writes = crate::stream::WRITES.get() - before;
+                let start = head_end(&got).unwrap();
+                let body = if answer_has_length(&got[..start]) { got[start..].to_vec() } else { dechunk(&got[start..], u64::MAX).unwrap().unwrap().0 };
+                assert!(body == data);
+                assert!(writes < 80, "{writes}");
+                drop(sending.await.unwrap());
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn unbuffered_pieces_with_a_pause_between_them_come_one_at_a_time() {
+        let _busy = serving_on();
+        let (one, two) = ("a".repeat(10000), "b".repeat(9000));
+        let length = LENGTH.replace("30000", "19000");
+        for (head, pieces) in [(length.as_str(), [one.clone(), two.clone()]), (CHUNKED, [chunk_of(&one), chunk_of(&two) + "0\r\n\r\n"])] {
+            let (addr, _count) = plays(&after_head(head, &pieces.each_ref().map(String::as_str), 300), false);
+            let got = block_on(arrivals(&passing(addr, OFF), HTTP11));
+            for (late, want) in [false, true].into_iter().zip([&one, &two]) {
+                let text: String = got.iter().filter(|g| (g.0 >= 250) == late).map(|g| g.1.as_str()).collect();
+                let letter = &want[..1];
+                let long = text.split(|c: char| !letter.contains(c)).map(str::len).filter(|n| *n > 1000).sum::<usize>();
+                assert_eq!(long, want.len(), "{head} {late}");
+            }
         }
     }
 
