@@ -90,6 +90,8 @@ pub struct Files {
 
 const CLOSE: &str = "Connection: close\r\n";
 
+const OK_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
+
 pub struct Asked<'a> { head: bool, pub path: Cow<'a, str>, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
@@ -278,6 +280,10 @@ fn among(names: &[impl AsRef<[u8]>], name: &[u8]) -> bool {
     names.iter().any(|n| n.as_ref().eq_ignore_ascii_case(name))
 }
 
+fn passed_once(name: &[u8]) -> Option<usize> {
+    PASSED_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name))
+}
+
 fn forwarded(name: &[u8]) -> bool {
     const NAME: &[u8] = b"x-forwarded-for";
     name.len() == NAME.len() && name.iter().zip(NAME).all(|(a, b)| a.eq_ignore_ascii_case(b) || *a == b'_' && *b == b'-')
@@ -400,15 +406,17 @@ impl Direct {
         Some(())
     }
 
-    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> {
-        let head = answer.strip_prefix(b"HTTP/1.1 200 OK\r\n")?;
-        let (mut rest, mut seen, mut ctype, mut length) = (head, 0u32, None, None);
+    fn checked<'a>(answer: &'a [u8], mut each: impl FnMut(Option<usize>, &'a [u8], &'a [u8])) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
+        let mut rest = answer.strip_prefix(OK_LINE)?;
+        let (mut seen, mut ctype, mut length) = (0u32, None, None);
         while !rest.starts_with(b"\r\n") {
             let end = stop(rest).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
             let line = &rest[..end];
             rest = &rest[end + 2..];
             let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|&c| c > b' ' && c != 0x7f && c != b'/'))?;
-            let Some(known) = PASSED_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else {
+            let known = passed_once(name);
+            each(known, name, value);
+            let Some(known) = known else {
                 let leaves = among(&["transfer-encoding", "location", "refresh"], name) || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-");
                 if leaves { return None }
                 continue
@@ -422,30 +430,41 @@ impl Direct {
                 _ => {}
             }
         }
-        let (ctype, length, body) = (ctype?, length?, rest.len() - 2);
-        if body == 0 || length != digits(&mut [0; 20], body as u64) { return None }
-        join(to, &[b"HTTP/1.1 200 OK\r\n", self.server]);
+        let (ctype, length, body) = (ctype?, length?, &rest[2..]);
+        if body.is_empty() || length != digits(&mut [0; 20], body.len() as u64) { return None }
+        Some((ctype, length, body))
+    }
+
+    fn passes(&self, known: Option<usize>, name: &[u8]) -> bool {
+        known.is_none_or(|k| (2..5).contains(&k)) && !among(&self.hide, name)
+    }
+
+    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> {
+        let (ctype, length, body) = Self::checked(answer, |_, _, _| {})?;
+        join(to, &[OK_LINE, self.server]);
         crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
         join(to, &[b"Content-Type: ", ctype, b"\r\nContent-Length: ", length, b"\r\n", &self.after]);
-        for (name, value) in lines(head).filter_map(named_line) {
-            let known = PASSED_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name));
-            if known.is_none_or(|k| (2..5).contains(&k)) && !among(&self.hide, name) { join(to, &[name, b": ", value, b"\r\n"]); }
+        for (name, value) in lines(&answer[OK_LINE.len()..]).filter_map(named_line) {
+            if self.passes(passed_once(name), name) { join(to, &[name, b": ", value, b"\r\n"]); }
         }
         join(to, &[b"\r\n"]);
-        Some(answer.len() - body)
+        Some(answer.len() - body.len())
     }
 
     fn answered_h2<'a>(&self, answer: &'a [u8], to: &mut Vec<u8>) -> Option<(&'a [u8], Size)> {
-        let mut text = crate::stream::buffer();
-        let made = self.answered(answer, &mut text).and_then(|rest| {
-            let body = &answer[rest..];
-            let size = Size { status: 200, head: text.len() - self.after.len() + CLOSE.len(), body: body.len() };
-            Some((crate::h2::fixed_block(&text[..text.len() - 4])?, body, size))
+        let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(16);
+        fields.resize(4, (b"", b""));
+        let (ctype, length, body) = Self::checked(answer, |known, name, value| if self.passes(known, name) { fields.push((name, value)) })?;
+        let mut head = 0;
+        crate::clock::date_line(|date| {
+            let mut fields = fields;
+            let [server, date] = [self.server, date.as_bytes()].map(|line| named_line(&line[..line.len() - 2]).unwrap_or_default());
+            fields[..4].copy_from_slice(&[server, date, (b"Content-Type", ctype), (b"Content-Length", length)]);
+            head = OK_LINE.len() + fields.iter().map(|(name, value)| name.len() + value.len() + 4).sum::<usize>() + CLOSE.len() + 2;
+            fields.iter_mut().for_each(|(_, value)| *value = value.trim_ascii());
+            join(to, &[&crate::h2::header_block(200, &fields)]);
         });
-        recycle(text);
-        let (block, body, size) = made?;
-        join(to, &[&block]);
-        Some((body, size))
+        Some((body, Size { status: 200, head, body: body.len() }))
     }
 
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], &str, &SocketAddr), stream: &'f mut Stream, stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
@@ -1547,6 +1566,13 @@ mod tests {
         });
     }
 
+    fn over_the_text(direct: &Direct, answer: &[u8]) -> Option<(Vec<u8>, Vec<u8>, [usize; 3])> {
+        let mut text = Vec::new();
+        let body = &answer[direct.answered(answer, &mut text)?..];
+        let block = crate::h2::fixed_block(&text[..text.len() - 4])?;
+        Some((block, body.to_vec(), [200, text.len() - direct.after.len() + CLOSE.len(), body.len()]))
+    }
+
     #[test]
     fn a_client_gets_the_block_of_an_answer_as_on_the_usual_path_over_h2() {
         let _busy = super::super::tests::serving_on();
@@ -1575,7 +1601,10 @@ mod tests {
                 for more in answers {
                     let (answer, told) = (answer(more), format!("{lines} {}", more.escape_ascii()));
                     let mut ours = Vec::new();
+                    let before = over_the_text(direct(&short), &answer);
                     let (body, size) = direct(&short).answered_h2(&answer, &mut ours).expect(&told);
+                    let made = Some((ours.clone(), body.to_vec(), [size.status.into(), size.head, size.body]));
+                    if made != before { assert_eq!(made, over_the_text(direct(&short), &answer), "{told}"); }
                     let _ = std::fs::remove_file(&log);
                     let usual = Arc::new(http(&format!("allow all; access_log {} s;", log.display())));
                     assert!(usual.servers[0].locations[0].level.short.is_none());

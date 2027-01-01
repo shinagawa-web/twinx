@@ -684,7 +684,7 @@ pub(crate) fn answer_head(head: &[u8]) -> Option<(u16, Vec<(&[u8], &[u8])>)> {
     Some((status, headers))
 }
 
-fn header_block(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
+pub(crate) fn header_block(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     match [200, 204, 206, 304, 400, 404, 500].iter().position(|&s| s == status) {
         Some(i) => out.push(0x88 + i as u8),
