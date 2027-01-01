@@ -1,0 +1,3 @@
+{
+  "length": "HAProxy's image is built with libslz, not zlib, and libslz compresses less"
+}

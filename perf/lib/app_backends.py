@@ -5,7 +5,8 @@
 Prints a line once all of them listen. FastCGI and uwsgi are answered by three processes
 each, with answers made beforehand, so that they are not the limit. FastCGI answers as
 PHP-FPM does: no Content-Length, records of 8 KB, and X-Requests, how many requests came on
-the connection. uwsgi closes the connection after each answer, as uWSGI does. A path with
+the connection; the answer has the request's id, and for id 1, nginx's and twinx's, it is the
+one made beforehand. uwsgi closes the connection after each answer, as uWSGI does. A path with
 /64k in it is answered with 64 KB, any other with 100 bytes. gRPC is an nginx that answers
 100 bytes and the trailer grpc-status over HTTP/2.
 """
@@ -47,13 +48,16 @@ http {{
 """
 
 
-def records(kind, data):
-    return b"".join(struct.pack(">BBHHBB", 1, kind, 1, len(piece), 0, 0) + piece
+def records(kind, data, request=1):
+    return b"".join(struct.pack(">BBHHBB", 1, kind, request, len(piece), 0, 0) + piece
                     for piece in (data[i:i + PIECE] for i in range(0, len(data), PIECE)))
 
 
-END = struct.pack(">BBHHBBIB3x", 1, 3, 1, 8, 0, 0, 0, 0)
-REST = {body: records(6, body) + END for body in (SMALL, LARGE)}
+def rest(body, request=1):
+    return records(6, body, request) + struct.pack(">BBHHBBIB3x", 1, 3, request, 8, 0, 0, 0, 0)
+
+
+REST = {body: rest(body) for body in (SMALL, LARGE)}
 UWSGI_ANSWER = {body: b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\n"
                       b"X-Answered-By: uwsgi\r\n\r\n%s" % (len(body), body) for body in (SMALL, LARGE)}
 
@@ -68,9 +72,10 @@ def fastcgi(data, count):
     while len(data) >= at + 8:
         length = data[at + 4] << 8 | data[at + 5]
         if data[at + 1] == 5 and not length:
+            request, body = data[2] << 8 | data[3], body_for(data)
             head = records(6, b"X-Powered-By: PHP/8.4.1\r\nX-Requests: %d\r\n"
-                              b"Content-type: text/html; charset=UTF-8\r\n\r\n" % count)
-            return head + REST[body_for(data)], not data[10] & 1
+                              b"Content-type: text/html; charset=UTF-8\r\n\r\n" % count, request)
+            return head + (REST[body] if request == 1 else rest(body, request)), not data[10] & 1
         at += 8 + length + data[at + 6]
     return None
 

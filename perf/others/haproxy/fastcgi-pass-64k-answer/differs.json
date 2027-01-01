@@ -1,0 +1,3 @@
+{
+  "x-requests": "bench.py asks nginx once more than HAProxy before it compares, so nginx's connection has had one request more"
+}
