@@ -83,6 +83,8 @@ like(tested('server 127.0.0.1:0 resolve;'),
 like(tested('server example.net resolve;'),
 	qr/resolving names at run time requires upstream "u"/, 'name, no zone');
 
+undef $t;
+
 sub tested {
 	my ($servers) = @_;
 	my $d = $t->testdir();
