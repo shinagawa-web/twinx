@@ -7833,7 +7833,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         (key, md5) = (name, looked.md5);
     }
     let keys = (key.into_owned(), main, md5);
-    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, scarce, far, no_cache))).await
+    Box::pin(kept_answer(resp, (level, r, prefix), cache.zip(kept), keys, (locked, refresh.flatten(), scarce, far, no_cache))).await
 }
 
 fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), headers: &crate::vars::Lines, (ignored, valid): (&[String], &[(Option<u16>, Duration)]), r: &Request) -> crate::cache::Found {
@@ -7852,7 +7852,7 @@ fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), head
 
 type Unmasked = (Option<String>, Vec<Field>);
 
-async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, scarce, far, no_cache): (Option<Option<crate::cache::Held>>, bool, bool, bool)) -> Response {
+async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, &str), cache: Option<(&Arc<crate::cache::Zone>, Unmasked)>, (key, main, md5): (String, String, [u8; 16]), (locked, refresh, scarce, far, no_cache): (Option<Option<crate::cache::Held>>, Option<crate::cache::Refresh<'_>>, bool, bool, bool)) -> Response {
     let (cache, masked) = cache.unzip();
     let cacheable = !matches!(locked, Some(None)) && !scarce && !far && !no_cache && !resp.unbuffered;
     let kept = cache.filter(|_| cacheable).and_then(|_| kept_for(&resp.upstream, (&level.proxy_ignore_headers, &level.proxy_cache_valid), resp.status));
@@ -7870,7 +7870,7 @@ async fn kept_answer(mut resp: Response, (level, r, prefix): (&Level, &Request, 
                 log_at(level, r, "crit", &msg, "");
                 return Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), logged: Some(resp.status), ..special(444) };
             }
-            Ok(store) => Store { raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, ..store },
+            Ok(store) => Store { raw: Kept { trailers: kept_trailers(level), ..Kept::default() }, lock, refreshed: refresh.map(crate::cache::Refresh::keep), ..store },
         };
         if !unsatisfiable { store_body(&mut resp, store); }
     } else if cache.is_none() {
