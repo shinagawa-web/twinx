@@ -802,6 +802,10 @@ fn status_line(answer: &[u8]) -> &[u8] {
     &after[after.iter().take_while(|&&b| b == b' ').count()..]
 }
 
+fn cgi_line(headers: &crate::vars::Lines, status: u16) -> Option<Box<Box<[u8]>>> {
+    headers.named("status").next().map(crate::vars::raw).filter(|l| l.len() > 3 && !usual(l, status)).map(|l| Box::new((&*l).into()))
+}
+
 fn usual(line: &[u8], status: u16) -> bool {
     line.strip_prefix(digits(&mut [0; 20], status.into())).and_then(|l| l.strip_prefix(b" ")) == Some(reason(status).as_bytes())
 }
@@ -4477,7 +4481,8 @@ fn fastcgi_hit(mut e: crate::cache::Found) -> Response {
     if e.intercepted() { return special(e.status) }
     let told = [204, 304].contains(&e.status).then(|| fastcgi_length(&e.upstream));
     let (cached, file) = if told.is_some() { (None, None) } else { from_cache(&mut e) };
-    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
+    let status_line = e.line.as_ref().map(|l| Box::new(crate::vars::bytes(l).into_boxed_slice()));
+    Response { status: e.status, ctype: e.ctype.clone().map(Into::into), headers: e.headers.iter().cloned().map(field).collect(), cached, file, told, status_line, from_cache: true, upstream: e.upstream.clone(), fastcgi: true, ..Response::default() }
 }
 
 struct Seen { addrs: String, statuses: String, last: usize, times: Vec<[Option<u128>; 3]>, bytes: Vec<[u64; 3]>, start: Instant }
@@ -4924,7 +4929,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let raw = Raw { came: Arc::new(std::sync::atomic::AtomicU64::new(after)), before, start: seen.start };
         if let Some(why) = invalid.filter(|_| r.method != "HEAD" && (level.fastcgi_keep_conn || !buffered)) {
             log_at(level, r, "error", &format!("{why} while {}", if buffered { "reading upstream" } else { READING_HEAD }), &url());
-            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
+            return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, cut: Some(Box::new(Cut { length, malformed: true, failed: None })), fastcgi: true, ..Response::default() });
         }
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn && whole);
         let stdout = crate::fastcgi::Stdout::new(conn, held, level.fastcgi_read_timeout, (home, stderr_log(level, r, &url())), buffered.then_some((level.fastcgi_buffer_size, level.fastcgi_buffers.1)), (raw.came.clone(), before as usize));
@@ -4937,7 +4942,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => store.map(Box::new),
         };
         let rest = Rest { conn: Some(Conn::new(Stream::Fastcgi(stdout), Instant::now())), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: None, keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, part: None, to: Some(("fastcgi".into(), addr, String::new())), store, raw: Some(raw) };
-        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
+        return seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, rest: Some(Box::new(rest)), told, unbuffered: !buffered, fastcgi: true, ..Response::default() });
     }
     let mut body = out.split_off(at);
     recycle(out);
@@ -4960,7 +4965,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(store) => if let Some(store) = store { store.put_body(&body); },
         }
     }
-    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), upstream: headers, body, cut, told, fastcgi: true, ..Response::default() });
+    let mut resp = seen.on(Response { status, ctype: ctype.map(Into::into), headers: fastcgi_fields(&headers), status_line: cgi_line(&headers, status), upstream: headers, body, cut, told, fastcgi: true, ..Response::default() });
     if resp.cut.is_none() && resp.body.len() > level.fastcgi_buffers.0 * level.fastcgi_buffers.1 { hold(&mut resp, (level, r), (&url(), length)); }
     resp
 }
@@ -4971,7 +4976,7 @@ fn fastcgi_entry((zone, (main, key)): (&Arc<crate::cache::Zone>, (&str, Option<&
     let md5 = crate::cache::digest(&key);
     let to = Some((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()));
     let fields = fastcgi_fields(headers);
-    let line = error_page_for(&level.error_page, status, level.fastcgi_intercept_errors).map(|_| String::new());
+    let line = error_page_for(&level.error_page, status, level.fastcgi_intercept_errors).map(|_| String::new()).or_else(|| cgi_line(headers, status).map(|l| crate::vars::text(&l)));
     cache_entry(zone, (main.to_string(), key, md5), (level, r), (status, ctype.map(str::to_string), &fields), (length, line, headers), kept, to).map(Some)
 }
 
@@ -8349,7 +8354,8 @@ fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<Whole<'_>>)
         lend_timer(&mut conn.timer);
         time[1] = Some(crate::clock::since(start).as_millis());
         let version = &head[..head.bytes().position(|b| matches!(b, b'\r' | b'\n' | b' ')).unwrap_or(head.len())];
-        let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && code.is_some()).then(|| status_line(&answer)).filter(|l| !usual(l, status)).map(|l| Box::new(l.into())), ..Response::default() };
+        let line = if code.is_none() { crate::fastcgi::head(&answer[..end]).ok().flatten().and_then(|h| cgi_line(&h.0, status)) } else { Some(status_line(&answer)).filter(|l| !level.proxy_h2 && !usual(l, status)).map(|l| Box::new(l.into())) };
+        let mut resp = Response { status, proxied: true, status_line: line, ..Response::default() };
         const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
         resp.upstream = if let Some(given) = given { given.into() } else {
             let mut lines = crate::vars::Head::with_room(head.len());
