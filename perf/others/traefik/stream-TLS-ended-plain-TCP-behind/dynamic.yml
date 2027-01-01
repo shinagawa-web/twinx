@@ -1,0 +1,19 @@
+tcp:
+  routers:
+    main:
+      entryPoints:
+      - main
+      rule: HostSNI(`*`)
+      service: backend
+      tls: {}
+  services:
+    backend:
+      loadBalancer:
+        servers:
+        - address: 127.0.0.1:8090
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /work/c.pem
+        keyFile: /work/k.pem

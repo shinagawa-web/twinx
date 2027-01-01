@@ -1,0 +1,30 @@
+tcp:
+  routers:
+    tls:
+      entryPoints:
+      - main
+      rule: HostSNI(`localhost`)
+      service: tls
+      tls:
+        passthrough: true
+    other:
+      entryPoints:
+      - main
+      rule: HostSNI(`*`)
+      service: plain
+      tls:
+        passthrough: true
+    plain:
+      entryPoints:
+      - main
+      rule: HostSNI(`*`)
+      service: plain
+  services:
+    tls:
+      loadBalancer:
+        servers:
+        - address: 127.0.0.1:8490
+    plain:
+      loadBalancer:
+        servers:
+        - address: 127.0.0.1:8090

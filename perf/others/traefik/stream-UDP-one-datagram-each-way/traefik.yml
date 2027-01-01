@@ -1,0 +1,13 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  main:
+    address: 127.0.0.1:@port@/udp
+    udp:
+      timeout: 5s
+
+providers:
+  file:
+    filename: @prefix@/conf/dynamic.yml

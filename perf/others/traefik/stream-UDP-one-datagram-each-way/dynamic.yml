@@ -1,0 +1,11 @@
+udp:
+  routers:
+    main:
+      entryPoints:
+      - main
+      service: backend
+  services:
+    backend:
+      loadBalancer:
+        servers:
+        - address: 127.0.0.1:8096
