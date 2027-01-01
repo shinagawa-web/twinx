@@ -1,0 +1,24 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		reverse_proxy 127.0.0.1:8101 127.0.0.1:8102 127.0.0.1:8103 127.0.0.1:8104 127.0.0.1:8105 127.0.0.1:8106 127.0.0.1:8107 127.0.0.1:8108 {
+			lb_policy uri_hash
+			header_up Host backend
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 256
+			}
+		}
+	}
+}
