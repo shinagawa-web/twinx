@@ -27,9 +27,15 @@ def published(name, version, sha256, directory):
     got = hashlib.sha256(archive.read_bytes()).hexdigest()
     if got != sha256:
         raise ValueError(f"the sha256 of {url} is {got}, not {sha256} as in PATCH.md")
+    tree = directory / f"{name}-{version}"
     with tarfile.open(archive) as tar:
-        tar.extractall(directory, filter="data")
-    return directory / f"{name}-{version}"
+        for member in tar:
+            path = directory / member.name
+            if not member.isfile() or ".." in path.parts or not path.is_relative_to(tree):
+                raise ValueError(f"{url} holds {member.name}, which is not a file of the crate")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(tar.extractfile(member).read())
+    return tree
 
 
 def files(root):
