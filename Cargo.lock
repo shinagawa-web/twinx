@@ -1150,9 +1150,11 @@ name = "quic-drive"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "quinn",
  "quinn-proto",
  "quinn-udp",
  "rustls",
+ "tokio",
 ]
 
 [[package]]
