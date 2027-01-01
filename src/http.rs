@@ -6291,6 +6291,15 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                     return Some(false)
                 }
             }
+            let mut partly = 0;
+            if chunked && pace.rate == 0 && !incoming.ended && lent.is_empty() && coder.is_none() && through.is_none() && matches!(stream, Stream::Tcp(_) | Stream::Fresh(_)) {
+                let headed = !head.is_empty();
+                let wrote = std::future::poll_fn(|cx| Poll::Ready(write_chunks(stream, cx, (&mut head, &mut size), &mut incoming.buffers, (pace, passed)))).await;
+                let Some((chunks, more)) = wrote else { return Some(false) };
+                if level.tcp_nodelay && headed && chunks > 0 { set_nodelay(stream, of.1); }
+                if chunks > 0 && more == 0 { continue }
+                partly = more;
+            }
             let mut owned = !lent.is_empty();
             let end = if owned { 0 } else { incoming.buffers.part(incoming.ended || !chunked && pace.rate == 0 && !included(stream)) };
             let mut part: &[u8] = if owned { &lent } else { &incoming.buffers.data[..end] };
@@ -6326,9 +6335,9 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                 in_chunk(chunked, part.len(), &mut size, &mut tail);
                 if let Some(ending) = ending.take_if(|_| last && given.is_none()) { if chunked && incoming.resp.cut.is_none() { ending(incoming.resp, &mut tail); } }
                 if given.as_ref().map_or(goes && (!begun || !head.is_empty() || !tail.is_empty()), |given| !given.is_empty()) {
-                    let (before, lead, mut length) = (pace.sent, head.len() + size.len(), part.len());
+                    let (before, lead, mut length) = (pace.sent - partly, head.len() + size.len(), part.len());
                     if last && ends_after_the_store(!tail.is_empty(), lead + length, level.postpone_output) { incoming.late.put(); }
-                    let sent = {
+                    let sent = if partly > 0 { None } else {
                         let (parts, late) = ([head, &size, part, &tail], &mut incoming.late);
                         let mut sending = std::pin::pin!(send_now(stream, &parts, pace));
                         std::future::poll_fn(|cx| { let sent = sending.as_mut().poll(cx); late.put(); sent }).await
@@ -6358,7 +6367,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                     *passed += (pace.sent - before).saturating_sub(lead).min(length);
                     if let Err(written) = written { return written }
                     if level.tcp_nodelay && !head.is_empty() && !last { set_nodelay(stream, of.1); }
-                    (head, begun) = (&[], true);
+                    (head, begun, partly) = (&[], true, 0);
                 }
                 if given.is_none() { break }
             }
@@ -6369,6 +6378,43 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     recycle_body(std::mem::take(&mut incoming.buffers.data));
     recycle_body(lent);
     Some(true)
+}
+
+const CHUNKS: usize = 16;
+
+fn write_chunks(stream: &mut Stream, cx: &mut std::task::Context, (head, lines): (&mut &[u8], &mut Vec<u8>), buffers: &mut Buffers, (pace, passed): (&mut Pace, &mut usize)) -> Option<(usize, usize)> {
+    let (mut ends, mut lined, mut bufs) = ([0; CHUNKS], [0; CHUNKS], [std::io::IoSlice::new(&[]); 2 * CHUNKS + 2]);
+    let chunks = buffers.parts(&mut ends);
+    if chunks < 2 { return Some((0, 0)) }
+    lines.clear();
+    for i in 0..chunks {
+        let (before, from) = if i == 0 { ("", 0) } else { ("\r\n", ends[i - 1]) };
+        let _ = write!(lines, "{before}{:x}\r\n", ends[i] - from);
+        lined[i] = lines.len();
+    }
+    bufs[0] = std::io::IoSlice::new(head);
+    let (mut line, mut from) = (0, 0);
+    for i in 0..chunks {
+        bufs[2 * i + 1] = std::io::IoSlice::new(&lines[line..lined[i]]);
+        bufs[2 * i + 2] = std::io::IoSlice::new(&buffers.data[from..ends[i]]);
+        (line, from) = (lined[i], ends[i]);
+    }
+    bufs[2 * chunks + 1] = std::io::IoSlice::new(b"\r\n");
+    let n = match std::pin::Pin::new(stream).poll_write_vectored(cx, &bufs[usize::from(head.is_empty())..2 * chunks + 2]) {
+        Poll::Ready(Ok(0)) => return None,
+        Poll::Ready(Ok(n)) => n,
+        Poll::Ready(Err(e)) if e.kind() != std::io::ErrorKind::Interrupted => return None,
+        _ => return Some((0, 0)),
+    };
+    pace.sent += n;
+    let over = |i: usize| head.len() + lined[i] + ends[i] + 2;
+    let whole = (0..chunks).take_while(|&i| over(i) <= n).count();
+    if whole == 0 { return Some((0, n)) }
+    let more = n - over(whole - 1);
+    *passed += ends[whole - 1];
+    buffers.written_parts(&ends[..whole]);
+    *head = &[];
+    Some((whole, more))
 }
 
 fn head_alone<'a>(stream: &'a mut Stream, head: &'a [u8], pace: &'a mut Pace, time: Option<Duration>) -> std::pin::Pin<Box<dyn Future<Output = bool> + 'a>> {
@@ -11641,6 +11687,55 @@ pub(crate) mod tests {
         assert!(start.elapsed() >= Duration::from_millis(900), "{:?}", start.elapsed());
         assert!(exchanged(s, "/held").ends_with(&"x".repeat(10000)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunks_sent_together_keep_their_sizes_and_reach_a_slow_client_whole() {
+        let _busy = serving_on();
+        let body = |n: usize| (0..n).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let unchunked = |mut got: &[u8]| {
+            let (mut sizes, mut data) = (Vec::new(), Vec::new());
+            loop {
+                let at = got.windows(2).position(|w| w == b"\r\n").unwrap();
+                let size = usize::from_str_radix(std::str::from_utf8(&got[..at]).unwrap(), 16).unwrap();
+                assert_eq!(&got[at + 2 + size..at + 4 + size], b"\r\n");
+                if size == 0 { assert_eq!(got.len(), at + 4); return (sizes, data) }
+                data.extend_from_slice(&got[at + 2..at + 2 + size]);
+                sizes.push(size);
+                got = &got[at + 4 + size..];
+            }
+        };
+        let cases = [(4000, "", false, 0), (36768, "", false, 0), (36769, "", false, 0), (65536, "", false, 0), (65536, "limit_rate 50k;", false, 0), (65536, "", false, 9000), (3 << 20, "", true, 0), (3 << 20, "proxy_max_temp_file_size 0;", true, 0), (3 << 20, "proxy_buffers 40 1k; proxy_buffer_size 1k; proxy_busy_buffers_size 2k;", true, 0)];
+        at_once(cases, |(n, directives, slow, piece)| {
+            let (addr, _told) = listening(move |_, mut s, _: &Arc<Mutex<()>>| {
+                let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+                while !req.ends_with(b"\r\n\r\n") {
+                    let k = s.read(&mut chunk).unwrap();
+                    if k == 0 { return }
+                    req.extend_from_slice(&chunk[..k]);
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                for part in body(n).chunks(if piece == 0 { n } else { piece }) {
+                    let _ = s.write_all(part);
+                    if piece > 0 { thread::sleep(Duration::from_millis(10)); }
+                }
+            });
+            block_on(async {
+                let (mut client, _task) = served(&format!("location / {{ proxy_pass http://{addr}; {directives} }}")).await;
+                client.write_all(b"GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").await.unwrap();
+                let (mut got, mut part) = (Vec::new(), vec![0; if slow { 7001 } else { 65536 }]);
+                loop {
+                    let k = client.read(&mut part).await.unwrap();
+                    if k == 0 { break }
+                    got.extend_from_slice(&part[..k]);
+                    if slow { tokio::time::sleep(Duration::from_micros(300)).await; }
+                }
+                let head = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let (sizes, data) = unchunked(&got[head..]);
+                assert!(data == body(n), "{n} {directives} {}", data.len());
+                assert!(sizes.len() == 1 || n <= 8192 || sizes[0] <= 8192, "{n} {directives} {sizes:?}");
+            });
+        });
     }
 
     #[test]
