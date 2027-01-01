@@ -618,12 +618,12 @@ impl Records {
     }
 
     fn written(&self, head: &[u8], over: bool, to: &mut Vec<u8>) -> Option<Written> {
-        let (mut rest, mut seen, mut ctype, mut length, mut status, mut moved) = (head, 0u32, None, None, None, false);
+        let (mut rest, mut seen, mut ctype, mut length, mut status, mut line, mut moved) = (head, 0u32, None, None, None, None, false);
         while !rest.starts_with(b"\r\n") {
             let end = rest.iter().position(|c| !(b' '..=b'~').contains(c)).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
-            let line = &rest[..end];
+            let field = &rest[..end];
             rest = &rest[end + 2..];
-            let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))?;
+            let (name, value) = named_line(field).filter(|(n, _)| !n.is_empty() && n.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-'))?;
             let Some(known) = GIVEN_ONCE.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else {
                 if among(GIVEN_AWAY, name) || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-") { return None }
                 continue
@@ -633,7 +633,7 @@ impl Records {
             match known {
                 0 => ctype = Some(value).filter(|v| !v.is_empty()).map(Some)?,
                 1 => length = Some(number(value)?),
-                2 => status = Some(number(value.get(..3)?)? as u16),
+                2 => (status, line) = (Some(number(value.get(..3)?)? as u16), Some(value).filter(|v| v.len() > 3)),
                 3 if self.absolute && value.starts_with(b"/") => return None,
                 3 => moved = true,
                 _ => {}
@@ -646,7 +646,7 @@ impl Records {
         if bare && !(over && body.is_empty() && length.is_none()) || over && (length.is_some_and(|l| l != body.len()) || body.len() > self.most) { return None }
         let told = length.or(over.then_some(body.len()));
         if told.is_none() && !self.chunked { return None }
-        if status == 200 { join(to, &[b"HTTP/1.1 200 OK\r\n"]) } else { join(to, &[b"HTTP/1.1 ", digits(&mut [0; 20], status as u64), b" ", reason(status).as_bytes(), b"\r\n"]) }
+        if let Some(line) = line { join(to, &[b"HTTP/1.1 ", line, b"\r\n"]) } else if status == 200 { join(to, &[b"HTTP/1.1 200 OK\r\n"]) } else { join(to, &[b"HTTP/1.1 ", digits(&mut [0; 20], status as u64), b" ", reason(status).as_bytes(), b"\r\n"]) }
         join(to, &[self.server]);
         crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
         if let Some(ctype) = ctype { join(to, &[b"Content-Type: ", ctype, b"\r\n"]); }
@@ -2526,7 +2526,7 @@ mod tests {
     fn a_fastcgi_answer_with_any_plain_header_or_status_is_short() {
         let config = built(&RECORDS.replace("LINES", "server_tokens off;"));
         for (answer, line, rest) in [
-            ("Status: 404 Gone Away\r\nContent-Type: a/b\r\n\r\nno", "404 Not Found", "Content-Type: a/b\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nno"),
+            ("Status: 404 Gone Away\r\nContent-Type: a/b\r\n\r\nno", "404 Gone Away", "Content-Type: a/b\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nno"),
             ("Set-Cookie: a=1\r\nstatus: 503\r\nSet-Cookie:  b=2 \r\n\r\nno", "503 Service Temporarily Unavailable", "Content-Length: 2\r\nConnection: keep-alive\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\nno"),
             ("Location: http://a/b\r\n\r\n", "302 Moved Temporarily", "Content-Length: 0\r\nConnection: keep-alive\r\nLocation: http://a/b\r\n\r\n"),
             ("Location: a\r\nStatus: 201\r\n\r\n", "201 Created", "Content-Length: 0\r\nConnection: keep-alive\r\nLocation: a\r\n\r\n"),
