@@ -1,4 +1,4 @@
-http	return, 64 connections	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
+http	return, 64 connections	yes	handle /return { respond "ok\n" 200 }, the line break written as itself inside the quotes: a Caddyfile has no \n escape	https://caddyserver.com/docs/caddyfile/directives/respond
 http	return, 1000 connections	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
 http	return, a new connection per request, 64 connections	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
 http	return, 64 connections, beside 1000 slow clients	yes	handle /return { respond "ok\n" 200 }	https://caddyserver.com/docs/caddyfile/directives/respond
