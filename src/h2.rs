@@ -757,7 +757,7 @@ pub(crate) fn request_text(fields: &Block) -> Option<Vec<u8>> {
 struct Open {
     send: i64, recv: i64, head: Option<(Asked, usize, Option<Authority>)>, ended: bool, reading: Option<Reading>,
     body: Option<UnboundedSender<Vec<u8>>>, taker: Option<UnboundedReceiver<Vec<u8>>>,
-    declared: Option<u64>, got: u64, chunked: bool, bad: bool, pending: VecDeque<i64>, queued: i64,
+    declared: Option<u64>, got: u64, chunked: bool, bad: bool, passing: std::rc::Rc<Passing>, queued: i64, gathered: (Vec<u8>, i64),
     answer: Option<Vec<u8>>, sent: usize, end: Option<Ended>, closed: bool, more: bool, taken: Option<Taken>, untold: usize, plain: Option<crate::stream::Plain>, fed: usize,
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
@@ -771,6 +771,36 @@ struct Open {
     expired: Option<Arc<std::sync::atomic::AtomicBool>>,
     heard_body: std::rc::Rc<crate::http::Heard>,
     held: std::rc::Rc<std::cell::RefCell<Vec<crate::limit::Held>>>,
+}
+
+#[derive(Default)]
+struct Passing { pending: std::cell::RefCell<VecDeque<i64>>, taken: std::cell::Cell<i64> }
+
+impl Passing {
+    fn take(&self) -> bool {
+        let size = self.pending.borrow_mut().pop_front().unwrap_or(0);
+        size > 0 && self.taken.replace(self.taken.get() + size) == 0
+    }
+}
+
+impl Open {
+    fn gather(&mut self, part: Vec<u8>, size: i64) -> bool {
+        if self.gathered.0.len() + part.len() > FRAME && !self.pass() { return false }
+        if self.body.is_none() { return false }
+        if self.gathered.0.is_empty() { self.gathered.0 = part; } else { self.gathered.0.extend_from_slice(&part); }
+        (self.gathered.1, self.queued) = (self.gathered.1 + size, self.queued + size);
+        true
+    }
+
+    fn pass(&mut self) -> bool {
+        let (part, size) = std::mem::take(&mut self.gathered);
+        if part.is_empty() { return true }
+        let passed = self.body.as_ref().is_some_and(|body| body.send(part).is_ok());
+        if passed { self.passing.pending.borrow_mut().push_back(size); } else { self.unqueue(); }
+        passed
+    }
+
+    fn unqueue(&mut self) { (self.passing, self.queued, self.gathered) = Default::default(); }
 }
 
 const CLOSED_NODES: usize = 32;
@@ -922,6 +952,8 @@ struct Connection {
     received: u64,
     payload: u64,
     untold: Vec<u32>,
+    owed: BTreeSet<u32>,
+    gathers: Vec<u32>,
     budget: usize,
     goes_on: bool,
     shorts: Option<(usize, usize)>,
@@ -932,7 +964,8 @@ struct Connection {
 
 impl Connection {
     fn close(&mut self, sid: u32) {
-        self.streams.remove(&sid);
+        if let Some(mut s) = self.streams.remove(&sid) { s.pass(); }
+        self.owed.remove(&sid);
         self.tree.close(sid);
     }
 
@@ -980,7 +1013,14 @@ impl Connection {
             self.skipping = len - needed;
         };
         buf.drain(..at);
+        self.pass();
         read
+    }
+
+    fn pass(&mut self) {
+        for sid in std::mem::take(&mut self.gathers) {
+            if self.streams.get_mut(&sid).is_some_and(|s| !s.pass()) { self.owed.insert(sid); }
+        }
     }
 
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
@@ -1124,23 +1164,27 @@ impl Connection {
         s.heard_body.bytes.set(s.got as usize);
         if s.ended && s.reading.is_none() { s.early = Some(false); }
         if !s.bad && s.reading != Some(Reading::Discarded) && s.declared.is_some_and(|n| s.got > n || s.ended && s.got < n) {
-            if let Some(body) = s.body.as_ref().filter(|_| s.declared == Some(s.got - data.len() as u64)) { let _ = body.send(data.to_vec()); s.pending.push_back(size); s.queued += size; }
+            if s.declared == Some(s.got - data.len() as u64) { s.gather(data.to_vec(), size); }
+            s.pass();
             (s.bad, s.body, s.exchange) = (true, None, s.exchange + 1);
             self.bad.push(sid);
         }
         let mut part = if s.chunked && !data.is_empty() { [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat() } else { data.to_vec() };
         if s.chunked && s.ended { part.extend_from_slice(b"0\r\n\r\n"); }
-        let queued = s.body.as_ref().is_some_and(|body| body.send(part).is_ok());
-        if queued { s.pending.push_back(size); s.queued += size; } else { (s.pending, s.queued) = (VecDeque::new(), 0); }
-        if s.ended { s.body = None; return Ok(()) }
+        let empty = part.is_empty();
+        let begins = s.gathered.0.is_empty();
+        let queued = !empty && s.gather(part, size);
+        if !queued && !empty { s.unqueue(); }
+        if s.ended { s.pass(); s.body = None; return Ok(()) }
+        if queued && begins { self.gathers.push(sid); }
         if matches!(s.reading, Some(Reading::Buffered | Reading::Unbuffered)) { s.recv -= size; }
-        if !queued { self.credit(sid); }
+        if !queued { self.owed.insert(sid); }
         Ok(())
     }
 
     fn taken(&mut self, sid: u32) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
-        s.queued -= s.pending.pop_front().unwrap_or(0);
+        s.queued -= s.passing.taken.take();
         self.credit(sid);
     }
 
@@ -1242,6 +1286,7 @@ impl Connection {
     }
 
     fn send_data(&mut self) {
+        for sid in std::mem::take(&mut self.owed) { self.credit(sid); }
         let waits = |s: &Open| s.answer.as_ref().is_some_and(|body| s.sent < body.len() || s.end.is_some() || s.more);
         let mut order: Vec<_> = self.streams.iter().filter(|(_, s)| waits(s)).map(|(&sid, _)| (self.tree.rank(sid), sid)).collect();
         order.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1374,7 +1419,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false };
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false };
     if crate::http::short::over_h2(&config, addrs.0) {
         let own = &crate::http::default_server(&config, addrs.0).level;
         c.shorts = Some((own.header_buffer, own.large_header_buffers.1));
@@ -1419,8 +1464,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             let origin = Origin { connected: c.started, number: s.number, made, authority, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: Some(s.heard_body.clone()), fields: None, sending: None };
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
-            let taken = tx.clone();
-            let taken = move || { let _ = taken.send((sid, number, Told::Taken)); };
+            let (taken, passing) = (tx.clone(), s.passing.clone());
+            let taken = move || if passing.take() { let _ = taken.send((sid, number, Told::Taken)); };
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
             crate::clock::begin(Box::pin(exchanging(config, (request, header_block), (taker, taken), addrs, origin, (tell, LARGE_PIPE), sent))).await;
         }
@@ -4698,7 +4743,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
@@ -5015,7 +5060,9 @@ mod tests {
             let mut c = connection();
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             c.streams.insert(1, Open { recv: PREREAD, declared: Some(2), body: Some(tx), ..Open::default() });
-            assert_eq!((c.data(0, 1, first), c.data(0, 1, then)), (Ok(()), Ok(())));
+            assert_eq!(c.data(0, 1, first), Ok(()));
+            c.pass();
+            assert_eq!(c.data(0, 1, then), Ok(()));
             let mut got = Vec::new();
             while let Ok(part) = rx.try_recv() { got.push(part) }
             assert_eq!((got, c.bad.clone()), (passed, vec![1]));
@@ -5031,26 +5078,27 @@ mod tests {
             assert_eq!(c.read(&mut buf), Ok(()));
             c.out.clear();
         };
+        let taken = |c: &mut Connection| { c.pass(); c.streams[&1].passing.take(); c.taken(1); };
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Buffered, true);
         assert_eq!(c.out, [&[0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 1][..], &((MAX_WINDOW - PREREAD) as u32).to_be_bytes()].concat());
         c.out.clear();
-        c.taken(1);
+        taken(&mut c);
         assert!(c.out.is_empty());
         c.streams.get_mut(&1).unwrap().recv = MAX_WINDOW / 4 + 10;
         assert_eq!((c.data(0, 1, &[0; 20]), c.data(0, 1, &[0; 1 << 14])), (Ok(()), Ok(())));
         assert!(c.out.is_empty());
-        c.taken(1);
+        taken(&mut c);
         assert_eq!(&c.out[9..], &((MAX_WINDOW - MAX_WINDOW / 4 + 10) as u32).to_be_bytes());
         c.out.clear();
-        c.taken(1);
+        taken(&mut c);
         assert!(c.out.is_empty());
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Unbuffered, true);
         assert!(c.out.is_empty());
-        c.taken(1);
+        taken(&mut c);
         assert_eq!(&c.out[9..], &1000u32.to_be_bytes());
         c.out.clear();
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
@@ -5062,8 +5110,13 @@ mod tests {
         c.streams.get_mut(&1).unwrap().taker = None;
         c.reading(1, Reading::Unbuffered, true);
         c.out.clear();
-        assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
-        assert_eq!(&c.out[9..], &1007u32.to_be_bytes());
+        for _ in 0..3 { assert_eq!(c.data(0, 1, &[0; 7]), Ok(())); c.pass(); }
+        assert!(c.out.is_empty());
+        c.send_data();
+        assert_eq!(&c.out[9..], &1021u32.to_be_bytes());
+        c.out.clear();
+        c.send_data();
+        assert!(c.out.is_empty());
         let mut c = connection();
         open(&mut c);
         c.reading(1, Reading::Discarded, true);
@@ -5072,6 +5125,31 @@ mod tests {
         c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())), plain: None, more: false });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
+    }
+
+    #[test]
+    fn taken_parts_are_told_once_until_heard() {
+        let mut c = connection();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        c.streams.insert(1, Open { recv: PREREAD, body: Some(tx), reading: Some(Reading::Unbuffered), ..Open::default() });
+        let passing = c.streams[&1].passing.clone();
+        let mut told = 0;
+        for _ in 0..1000 {
+            assert_eq!((c.data(0, 1, b"a"), c.data(0, 1, b""), c.data(PADDED, 1, &[1, 0]), c.data(0, 1, b"b")), (Ok(()), Ok(()), Ok(()), Ok(())));
+            c.pass();
+            assert_eq!((rx.try_recv().unwrap(), rx.try_recv().is_err()), (b"ab".to_vec(), true));
+            told += usize::from(passing.take());
+        }
+        assert!(c.out.is_empty() && passing.pending.borrow().is_empty());
+        assert_eq!((told, c.streams[&1].queued, c.streams[&1].recv), (1, 2000, PREREAD - 4000));
+        c.taken(1);
+        c.send_data();
+        assert_eq!((c.out.len(), &c.out[9..], c.streams[&1].queued), (13, &4000u32.to_be_bytes()[..], 0));
+        assert_eq!(c.data(0, 1, &[b'c'; FRAME - 1]), Ok(()));
+        assert_eq!((c.data(0, 1, b"dd"), c.data(PADDED, 1, &[1, 0])), (Ok(()), Ok(())));
+        assert_eq!((rx.try_recv().unwrap().len(), rx.try_recv().is_err()), (FRAME - 1, true));
+        c.close(1);
+        assert!(c.owed.is_empty() && rx.try_recv().unwrap() == b"dd");
     }
 
     #[test]
