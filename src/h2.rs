@@ -1461,7 +1461,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
             if taker.is_some() { s.expired = Some(Arc::default()); }
-            let origin = Origin { connected: c.started, number: s.number, made, authority, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: Some(s.heard_body.clone()), fields: None, sending: None };
+            let origin = Origin { connected: c.started, number: s.number, made, authority, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); Some(Box::new(move || { let _ = told.send((sid, number, Told::Widen)); }) as Box<dyn FnOnce()>) })), held: s.held.clone(), refuse: None, expired: s.expired.clone(), received: Some(s.heard_body.clone()), fields: None, sending: None, ahead: None };
             let (taken, sent) = sending(0);
             s.taken = Some(taken);
             let (taken, passing) = (tx.clone(), s.passing.clone());
@@ -3583,7 +3583,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead: None };
         let add = |all: &mut Part, part: Part| {
             assert!(part.head.is_none() || all.head.is_none());
             all.head = part.head.or(all.head.take());
@@ -3664,7 +3664,7 @@ mod tests {
             for (path, more, want, line) in cases {
                 let fields = base.iter().copied().chain([(":path", path)]).chain(more.iter().copied());
                 let head = super::request(fields.map(|(n, v)| (n.as_bytes(), v.as_bytes())), true, b"HTTP/2.0").unwrap();
-                let origin = Origin { connected: Instant::now(), number: 1, made: head.made, authority: head.authority, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+                let origin = Origin { connected: Instant::now(), number: 1, made: head.made, authority: head.authority, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead: None };
                 let (_taken, sent) = sending(1 << 20);
                 let got = std::cell::RefCell::new(Vec::new());
                 let answered = exchange(config.clone(), (head.asked, shown), (None, || {}), (at, at, (at, 1), None), origin, |part| got.borrow_mut().extend(part.data), sent);
@@ -4112,7 +4112,7 @@ mod tests {
         let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         for (pipe, most) in [(PIPE, 16384), (LARGE_PIPE, 32768)] {
             let sizes = std::cell::RefCell::new(Vec::new());
-            let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+            let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead: None };
             crate::stream::block_on(async {
                 let (taken, sent) = sending(0);
                 let asked = Asked::Text(b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n".to_vec());
@@ -4233,7 +4233,7 @@ mod tests {
             let text = format!("events {{ }} http {{ access_log off; server {{ listen 127.0.0.1:1; http2 on; root {}; {set} }} }}", dir.display());
             let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
             let handed = std::cell::RefCell::new(Vec::new());
-            let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+            let origin = Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead: None };
             crate::stream::block_on(async {
                 let (taken, sent) = sending(0);
                 let asked = Asked::Text(b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n".to_vec());
