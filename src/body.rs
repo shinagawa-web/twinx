@@ -296,6 +296,43 @@ impl Buffers {
         self.body.passed(n);
         if self.body.state == State::Whole { self.came = Came::Whole { followed: false }; }
         self.look();
+        let whole: usize = self.free.iter().sum();
+        if self.sizes.is_none() || whole == 0 { return }
+        let n = n as usize;
+        if n < self.room {
+            (self.held, self.room) = (self.held + n, self.room - n);
+        } else {
+            let mut left = (n - self.room) % whole;
+            self.free.rotate_left(1);
+            while left >= self.free[0] {
+                left -= self.free[0];
+                self.free.rotate_left(1);
+            }
+            (self.held, self.room) = (left, self.free[0] - left);
+        }
+        self.need = self.need.map(|need| need + self.held as u64);
+    }
+
+    pub fn lay_out(&mut self) {
+        let Some(s) = self.sizes else { return };
+        self.free.extend(std::iter::repeat_n(s.size, std::mem::take(&mut self.more)));
+        if self.room == 0 { self.fill(); }
+    }
+
+    pub fn edge(&self, n: u64) -> u64 {
+        let whole = self.free.iter().sum::<usize>() as u64;
+        if self.sizes.is_none() || whole == 0 || n >= self.due() { return n }
+        let Some(after) = n.checked_sub(self.room as u64) else { return 0 };
+        let mut left = after % whole;
+        for &size in self.free.iter().skip(1).chain(self.free.front()) {
+            if left < size as u64 { break }
+            left -= size as u64;
+        }
+        n - left
+    }
+
+    pub fn part_filled(&self) -> Option<usize> {
+        (self.sizes.is_some() && self.held > 0).then_some(self.room)
     }
 
     pub fn hand_on(&mut self) {
@@ -633,6 +670,34 @@ mod tests {
         assert_eq!((b.came(), b.part(false), b.cut(false), b.cut(true)), (Came::More, 30000, false, true));
         let mut b = buffers(Body::new(Some(10), false), Some(SIZES), 96);
         assert_eq!((parts(&mut b, &x[..5]), parts(&mut b, &x[..6]), b.came()), (vec![], vec![10], Came::Whole { followed: true }));
+    }
+
+    #[test]
+    fn spliced_bytes_end_where_the_buffers_do() {
+        let x = [b'x'; 60000];
+        for sizes in [SIZES, Sizes { first: 4096, count: 3, size: 1000, busy: 8192 }] {
+            for head in [96, 4000] {
+                let mut taken = buffers(Body::new(Some(200_000), false), Some(sizes), head);
+                taken.take(&x[..taken.room()]);
+                let all = taken.ready;
+                for n in [1, 95, 96, 3999, 4000, 4001, 5000, 6900, all - 1].into_iter().filter(|n| *n < all) {
+                    let mut b = buffers(Body::new(Some(200_000), false), Some(sizes), head);
+                    b.lay_out();
+                    assert_eq!(b.edge(n as u64), taken.whole(n) as u64, "{head} {n}");
+                    b.passed(n as u64);
+                    assert_eq!((b.due(), b.edge((all - n) as u64)), (200_000 - n as u64, (all - n) as u64), "{head} {n}");
+                    b.take(&x[..all - n]);
+                    assert_eq!((b.ready, b.part_filled()), (all - n, None), "{head} {n}");
+                }
+            }
+        }
+        let mut b = buffers(Body::new(Some(5000), false), Some(SIZES), 96);
+        b.lay_out();
+        assert_eq!([3999, 4000, 4999, 5000].map(|n| b.edge(n)), [0, 4000, 4000, 5000]);
+        b.passed(4500);
+        b.take(&x[..400]);
+        b.pause();
+        assert_eq!((b.ready, b.came(), b.part_filled()), (0, Came::More, Some(4096 - 900)));
     }
 
     #[test]

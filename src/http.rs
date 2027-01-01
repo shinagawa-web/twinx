@@ -6051,10 +6051,11 @@ impl Drop for Late {
     }
 }
 
-struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, wide: bool, splices: bool, waited: bool, why: String, late: Late }
+struct Incoming<'a> { rest: &'a mut Option<Box<Rest>>, read: &'a mut usize, resp: &'a mut Response, buffers: Buffers, spool: Spool<'a>, of: (&'a Level, &'a Request), buf: Vec<u8>, intake: Intake, came: bool, ended: bool, failed: bool, malformed: bool, unbuffered: bool, wide: bool, splices: bool, filling: bool, waited: bool, why: String, late: Late }
 
 const WIDE: usize = 65536;
 const SPLICED: u64 = 65536;
+const SPLICED_BUFFER: usize = 65536;
 
 fn over_ip(stream: &Stream) -> bool {
     stream.is_plain() && stream.socket(|s| s.local_addr().is_ok_and(|a| a.is_ipv4() || a.is_ipv6())) == Some(true)
@@ -6064,7 +6065,7 @@ impl Incoming<'_> {
     async fn next(&mut self, waits: bool) -> bool {
         let Some(from) = self.rest.as_mut() else { return false };
         let size = from.sizes.map_or_else(|n| n, |s| 65536.min(s.first.saturating_add(s.count.saturating_mul(s.size)))).max(1);
-        let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.room() }.min(size);
+        let part = if self.intake.rate > 0 { self.buffers.at_once() } else { self.buffers.part_filled().filter(|_| self.filling).unwrap_or_else(|| self.buffers.room()) }.min(size);
         self.buf.clear();
         if self.buf.capacity() == 0 && !self.wide { self.buf = body_buffer(); }
         let got = if self.wide {
@@ -6117,6 +6118,7 @@ impl Incoming<'_> {
             self.splices = false;
             return Ok(())
         };
+        self.buffers.lay_out();
         let failed = loop {
             let step = std::future::poll_fn(|cx| {
                 if kept.is_none() {
@@ -6128,13 +6130,13 @@ impl Incoming<'_> {
                 }
                 let Some(conduit) = kept.as_mut().and_then(Lease::conduit) else { return Poll::Ready(Halt::Impossible) };
                 let due = self.buffers.due() - conduit.held as u64;
-                let one = conduit.poll_pass(cx, up, client, due);
+                let one = conduit.poll_pass(cx, up, client, due, |n| self.buffers.edge(n));
                 *self.read += one.read as usize;
                 *passed += one.written as usize;
                 pace.wrote(one.written as usize);
                 self.buffers.passed(one.written);
                 patient |= one.written > 0;
-                if matches!(one.stop, Halt::UpstreamWaits) {
+                if matches!(one.stop, Halt::UpstreamWaits) && kept.as_mut().and_then(Lease::conduit).is_none_or(|c| c.held == 0) {
                     (kept, self.waited) = (None, true);
                     if one.read == 0 && one.written == 0 { return Poll::Pending }
                 }
@@ -6142,16 +6144,15 @@ impl Incoming<'_> {
             });
             let stop = unless_aborted(self.of.0, stream, within(from.wait, std::pin::pin!(step))).await.ok_or(None)?;
             match stop.unwrap_or_else(|| Halt::UpstreamFailed(std::io::ErrorKind::TimedOut.into())) {
-                Halt::UpstreamWaits => {}
+                Halt::UpstreamWaits if kept.is_none() => {}
                 Halt::Turn => tokio::task::yield_now().await,
                 Halt::ClientWaits if patient => {
                     patient = false;
                     tokio::task::yield_now().await;
                 }
-                Halt::ClientWaits => {
-                    let bytes = kept.as_mut().and_then(Lease::conduit).map_or_else(|| Ok(Vec::new()), |c| c.take_out()).map_err(|_| Some(false))?;
+                Halt::ClientWaits | Halt::UpstreamWaits | Halt::PartHeld => {
                     self.came = true;
-                    self.hold(&bytes)?;
+                    self.take_back(&mut kept)?;
                     break None;
                 }
                 Halt::Done => break None,
@@ -6161,6 +6162,7 @@ impl Incoming<'_> {
                 }
                 Halt::UpstreamFailed(e) => {
                     self.ended = true;
+                    self.take_back(&mut kept)?;
                     break Some(e);
                 }
                 Halt::ClientFailed(_) => return Err(Some(false)),
@@ -6174,6 +6176,12 @@ impl Incoming<'_> {
         if self.ended { self.buffers.let_go(); }
         if self.buffers.came() != Came::More { self.surplus(); }
         Ok(())
+    }
+
+    fn take_back(&mut self, kept: &mut Option<Lease>) -> Result<(), Option<bool>> {
+        let Some(conduit) = kept.as_mut().and_then(Lease::conduit).filter(|c| c.held > 0) else { return Ok(()) };
+        let bytes = conduit.take_out().map_err(|_| Some(false))?;
+        self.hold(&bytes)
     }
 
     fn hold(&mut self, mut bytes: &[u8]) -> Result<(), Option<bool>> {
@@ -6313,6 +6321,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let long = !chunked && !from.chunked && from.framed().is_some_and(|n| n as u64 >= SPLICED);
     let plain = resp.proxied && !resp.fastcgi && !level.scgi && !level.uwsgi && from.slot.is_none() && from.raw.is_none();
     let splices = long && plain && !looked_at && !paced && over_ip(stream) && from.conn.as_ref().is_some_and(|c| over_ip(&c.stream));
+    let splices = splices && from.sizes.as_ref().map_or(true, |s| s.first.max(s.size) <= SPLICED_BUFFER);
     #[cfg(test)]
     let splices = splices && !crate::conduit::BARRED.get();
     let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, if wide { buffer() } else { body_buffer() });
@@ -6330,14 +6339,17 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
         _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
-    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, wide, splices, waited: !came, why: String::new(), late: Late(None) };
+    let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, wide, splices, filling: false, waited: !came, why: String::new(), late: Late(None) };
     incoming.stand();
     let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
         let mut handed = false;
         if head.is_empty() && incoming.to_splice() {
-            handed = !incoming.buffers.data.is_empty();
-            if handed {
+            handed = unbuffered && !incoming.buffers.data.is_empty();
+            incoming.filling = !unbuffered && !incoming.buffers.data.is_empty();
+            if incoming.filling {
+                incoming.came = false;
+            } else if handed {
                 incoming.buffers.hand_on();
             } else {
                 if wide {
@@ -6348,6 +6360,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             }
         }
         while !handed && incoming.buffers.came() == Came::More && !incoming.ended {
+            if incoming.filling && incoming.buffers.part_filled().is_none() { break }
             if incoming.buffers.room() == 0 || incoming.came && (unbuffered || incoming.intake.until.is_some() || whole_at.is_some_and(|n| *incoming.read >= n)) { break }
             if incoming.came {
                 if !incoming.next(false).await { break }
@@ -6373,6 +6386,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
             }
             unless_aborted(level, stream, std::pin::pin!(incoming.next(true))).await?;
         }
+        let filled = std::mem::take(&mut incoming.filling);
         if incoming.pause() { unless_aborted(level, stream, std::pin::pin!(incoming.finish())).await?; }
         if incoming.malformed {
             let headed = incoming.buffers.bad_trailer() && of.1.line.ends_with(" HTTP/2.0") && !head.is_empty();
@@ -6454,7 +6468,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
                         }
                     };
                     *passed += (pace.sent - before).saturating_sub(lead).min(length);
-                    if let Err(written) = written { return written }
+                    if let Err(written) = written {
+                        if filled && written == Some(false) && !incoming.ended { incoming.next(false).await; }
+                        return written
+                    }
                     if level.tcp_nodelay && !head.is_empty() && !last { set_nodelay(stream, of.1); }
                     (head, begun) = (&[], true);
                 }
@@ -12962,7 +12979,8 @@ pub(crate) mod tests {
                 run(client, task, server).await
             });
             crate::conduit::BARRED.set(false);
-            assert_eq!(crate::conduit::SPLICED.get() > before, !barred, "{directives}");
+            let spliced = crate::conduit::SPLICED.get() - before;
+            assert!(if barred { spliced == 0 } else { spliced > 250_000 }, "{directives} {spliced}");
             Edge { got: without_dates(got), line: logged(&access), told: told(&errors), up }
         })
     }
@@ -12979,10 +12997,17 @@ pub(crate) mod tests {
         answer
     }
 
+    const SIXTEEN: &str = "proxy_buffer_size 16k; proxy_buffers 4 16k;";
+
+    fn half_inside_a_buffer() -> Vec<u8> {
+        [LENGTH.replace("30000", "1000000").as_bytes(), &numbered(500_000)].concat()
+    }
+
     fn a_stop_while_splicing(reset: bool, want: &str) {
         let _busy = serving_on();
-        let answer = &half_in_whole_buffers();
-        for directives in ["proxy_read_timeout 1s;", "proxy_read_timeout 1s; proxy_buffering off;"] {
+        let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
+        for (answer, more, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
+            let directives = &format!("proxy_read_timeout 1s; {more}");
             let edge = same(edges(directives, HTTP11, |mut client, task, mut server| async move {
                 let mut got = Vec::new();
                 tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
@@ -12999,6 +13024,8 @@ pub(crate) mod tests {
                 (got, String::new())
             }), directives);
             assert!(edge.told.iter().any(|l| l.contains(want)), "{:?}", edge.told);
+            let body = edge.got.len() - head_end(&edge.got).unwrap();
+            assert_eq!(body, answer.len() / size * size - head_end(answer).unwrap(), "{directives}");
         }
     }
 
@@ -13015,9 +13042,9 @@ pub(crate) mod tests {
     #[test]
     fn a_client_that_goes_while_splicing_is_noticed_as_on_the_usual_path() {
         let _busy = serving_on();
-        let answer = &half_in_whole_buffers();
+        let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
         for ignores in ["", "proxy_ignore_client_abort on;"] {
-            for off in ["", OFF] {
+            for (answer, off) in [(whole, ""), (whole, OFF), (inside, ""), (inside, SIXTEEN), (inside, OFF)] {
                 for reset in [false, true] {
                     let directives = format!("{ignores} {off}");
                     let edge = same(edges(&directives, HTTP11, |mut client, task, mut server| async move {

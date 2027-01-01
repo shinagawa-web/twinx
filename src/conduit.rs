@@ -57,6 +57,7 @@ pub enum Stop {
     UpstreamWaits,
     ClientWaits,
     UpstreamEnded,
+    PartHeld,
     UpstreamFailed(Error),
     ClientFailed(#[allow(dead_code)] Error),
     Impossible,
@@ -91,28 +92,33 @@ impl Conduit {
     }
 
     pub fn drain(&mut self, to: &TcpStream) -> std::io::Result<usize> {
-        let n = to.try_io(Interest::WRITABLE, || Ok(rustix::pipe::splice(&self.out, None, to, None, self.held, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
+        self.drain_part(to, self.held)
+    }
+
+    fn drain_part(&mut self, to: &TcpStream, most: usize) -> std::io::Result<usize> {
+        let n = to.try_io(Interest::WRITABLE, || Ok(rustix::pipe::splice(&self.out, None, to, None, most, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
         self.held -= n;
         Ok(n)
     }
 
-    pub fn poll_pass(&mut self, cx: &mut Context<'_>, from: &TcpStream, to: &TcpStream, due: u64) -> Passed {
+    pub fn poll_pass(&mut self, cx: &mut Context<'_>, from: &TcpStream, to: &TcpStream, due: u64, edge: impl Fn(u64) -> u64) -> Passed {
         let (mut read, mut written) = (0, 0);
-        let stop = self.pass(cx, (from, to), due, (&mut read, &mut written));
+        let stop = self.pass(cx, (from, to), due, (&mut read, &mut written), edge);
         #[cfg(test)]
         SPLICED.set(SPLICED.get() + written);
         Passed { read, written, stop }
     }
 
-    fn pass(&mut self, cx: &mut Context<'_>, (from, to): (&TcpStream, &TcpStream), due: u64, (read, written): (&mut u64, &mut u64)) -> Stop {
+    fn pass(&mut self, cx: &mut Context<'_>, (from, to): (&TcpStream, &TcpStream), due: u64, (read, written): (&mut u64, &mut u64), edge: impl Fn(u64) -> u64) -> Stop {
         loop {
-            while self.held > 0 {
+            let end = edge(*written + self.held as u64);
+            while *written < end {
                 match to.poll_write_ready(cx) {
                     Poll::Pending => return Stop::ClientWaits,
                     Poll::Ready(Err(e)) => return Stop::ClientFailed(e),
                     Poll::Ready(Ok(())) => {}
                 }
-                match self.drain(to) {
+                match self.drain_part(to, (end - *written) as usize) {
                     Ok(0) => return Stop::ClientFailed(ErrorKind::WriteZero.into()),
                     Ok(n) => *written += n as u64,
                     Err(e) if again(&e) => {}
@@ -131,6 +137,7 @@ impl Conduit {
                 Poll::Ready(Ok(())) => {}
             }
             match self.fill(from, most) {
+                Ok(0) | Err(Errno::AGAIN | Errno::INTR) if self.held > 0 => return Stop::PartHeld,
                 Ok(0) | Err(Errno::AGAIN | Errno::INTR) => match self.copy(from, most) {
                     Ok(0) => return Stop::UpstreamEnded,
                     Ok(n) => *read += n as u64,
@@ -195,7 +202,7 @@ mod tests {
     async fn pass_all(conduit: &mut Conduit, from: &TcpStream, to: &TcpStream, due: u64) -> Passed {
         let (mut read, mut written) = (0, 0);
         let passing = std::future::poll_fn(|cx| {
-            let passed = conduit.poll_pass(cx, from, to, due - read);
+            let passed = conduit.poll_pass(cx, from, to, due - read, |n| n);
             read += passed.read;
             written += passed.written;
             match passed.stop {
@@ -223,6 +230,29 @@ mod tests {
     }
 
     #[test]
+    fn what_is_beyond_the_edge_stays_in_the_pipe() {
+        crate::stream::block_on(async {
+            let ((mut up_end, up), (client, mut client_end)) = (tcp_pair().await, tcp_pair().await);
+            let whole = bytes(10_000);
+            up_end.write_all(&whole).await.unwrap();
+            let mut conduit = Conduit::new().unwrap();
+            let (mut read, mut written) = (0, 0);
+            let passing = std::future::poll_fn(|cx| {
+                let passed = conduit.poll_pass(cx, &up, &client, 1_000_000, |n| n / 4096 * 4096);
+                (read, written) = (read + passed.read, written + passed.written);
+                if read == 10_000 { Poll::Ready(passed.stop) } else { Poll::Pending }
+            });
+            let stop = tokio::time::timeout(Duration::from_secs(5), passing).await.unwrap();
+            assert!(matches!(stop, Stop::PartHeld | Stop::UpstreamWaits), "{stop:?}");
+            assert_eq!((written, conduit.held), (8192, 10_000 - 8192));
+            assert!(conduit.take_out().unwrap() == whole[8192..]);
+            let mut got = vec![0; 8192];
+            client_end.read_exact(&mut got).await.unwrap();
+            assert!(got == whole[..8192]);
+        });
+    }
+
+    #[test]
     fn a_turn_ends_at_its_limit_and_asks_to_be_woken() {
         struct Woken(std::sync::atomic::AtomicBool);
         impl std::task::Wake for Woken {
@@ -239,7 +269,7 @@ mod tests {
                 let passed = std::future::poll_fn(|cx| {
                     let woken = std::sync::Arc::new(Woken(false.into()));
                     let waker = std::task::Waker::from(woken.clone());
-                    let passed = conduit.poll_pass(&mut Context::from_waker(&waker), &up, &client, due);
+                    let passed = conduit.poll_pass(&mut Context::from_waker(&waker), &up, &client, due, |n| n);
                     if matches!(passed.stop, Stop::Turn) {
                         assert_eq!(passed.read, TURN as u64);
                         assert!(woken.0.load(std::sync::atomic::Ordering::Relaxed));
@@ -289,7 +319,7 @@ mod tests {
             });
             let (mut conduit, mut read, mut written) = (Conduit::new().unwrap(), 0, 0);
             let stalled = std::future::poll_fn(|cx| {
-                let passed = conduit.poll_pass(cx, &up, &client, SIZE as u64 - read);
+                let passed = conduit.poll_pass(cx, &up, &client, SIZE as u64 - read, |n| n);
                 read += passed.read;
                 written += passed.written;
                 match passed.stop {
@@ -319,7 +349,7 @@ mod tests {
             let ((mut up_end, up), (client, mut client_end)) = (tcp_pair().await, tcp_pair().await);
             let mut conduit = Conduit::new().unwrap();
             let mut cx = Context::from_waker(std::task::Waker::noop());
-            let passed = conduit.poll_pass(&mut cx, &up, &client, 10);
+            let passed = conduit.poll_pass(&mut cx, &up, &client, 10, |n| n);
             assert!(matches!(passed, Passed { read: 0, written: 0, stop: Stop::UpstreamWaits }), "{passed:?}");
             up_end.write_all(b"early").await.unwrap();
             drop(up_end);
