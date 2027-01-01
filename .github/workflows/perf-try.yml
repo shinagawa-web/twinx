@@ -21,7 +21,7 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 120
     outputs:
       measured: ${{ steps.cpu.outputs.measured }}
     env:
