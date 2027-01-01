@@ -2,11 +2,11 @@
 
 Upstream: quinn 0.11.12 from crates.io
 (sha256 `4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11`).
-Every file here but this one is the published crate, byte for byte, except the
+Every file here but this one and `twinx.patch` is the published crate, byte for byte, except the
 changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`,
 with the patched quinn-proto in `vendor/quinn-proto`.
-When a published advisory is fixed in this copy, its GHSA id is written in this
-file, because `harness/vendored_advisories.py` stops a release on any other one.
+When a published advisory is fixed in this copy, its RUSTSEC, GHSA or CVE id is
+written in this file, because `harness/vendored_advisories.py` stops a release on any other one.
 
 ## Change 1: a stream read to its end leaves the waiting readers (#3557)
 
@@ -61,5 +61,5 @@ the change is missing.
 3. Check whether `MAX_TRANSMIT_SEGMENTS` is still below 44 and the send buffer
    still kept; re-apply change 2 where it is.
 4. Re-apply each change in its own commit, then update this file's version and
-   checksum. `diff -r` against the unpacked crate must show only these changes and
-   this file.
+   checksum, and write `twinx.patch` anew (docs/loop.md). It must hold only these
+   changes.

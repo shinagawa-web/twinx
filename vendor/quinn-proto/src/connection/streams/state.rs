@@ -730,7 +730,7 @@ impl StreamsState {
         if stream.window_blocked
             && stream.is_writable()
             && stream.max_data > stream.offset()
-            && stream.pending.unacked() < self.stream_send_window
+            && stream.pending.unacked() <= self.stream_send_window / 2 // twinx patch (#3630)
         {
             stream.window_blocked = false;
             self.events.push_back(StreamEvent::Writable { id });

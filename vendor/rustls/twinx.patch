@@ -1,0 +1,62 @@
+diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
+index e26f50b..86aae78 100644
+--- a/src/crypto/mod.rs
++++ b/src/crypto/mod.rs
+@@ -327,6 +327,14 @@ See the documentation of the CryptoProvider type for more information.
+             }
+         }
+ 
++        #[cfg(feature = "ring")]
++        if let Some(quic_suite) = ring::cipher_suite::TLS13_AES_128_GCM_SHA256
++            .tls13()
++            .and_then(|cs| cs.quic_suite())
++        {
++            return Ok(quic_suite);
++        }
++
+         Err(Error::General(
+             "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into(),
+         ))
+diff --git a/src/msgs/enums.rs b/src/msgs/enums.rs
+index 450c495..b70d3ac 100644
+--- a/src/msgs/enums.rs
++++ b/src/msgs/enums.rs
+@@ -263,6 +263,7 @@ impl NamedGroup {
+     /// Which named groups servers prefer for key exchange.
+     ///
+     /// Returns a rank as a `u8`, with lower values indicating higher preference.
++    #[allow(dead_code)] // twinx patch
+     pub(crate) fn rank(self) -> u8 {
+         use NamedGroup::*;
+         match self {
+diff --git a/src/server/hs.rs b/src/server/hs.rs
+index 9991e5e..daf3d9d 100644
+--- a/src/server/hs.rs
++++ b/src/server/hs.rs
+@@ -652,10 +652,7 @@ impl ExpectClientHello {
+             }
+ 
+             match preferred_group {
+-                // Higher `rank()` means worse, so overwrite if `preferred` > current `skxg`
+-                Some(preferred) if preferred.name().rank() > skxg.name().rank() => {
+-                    preferred_group = Some(skxg)
+-                }
++                // twinx patch
+                 None => preferred_group = Some(skxg),
+                 Some(_) => {}
+             }
+@@ -758,12 +755,8 @@ pub(super) fn process_client_hello<'m>(
+     let sni = match &client_hello.server_name {
+         Some(ServerNamePayload::SingleDnsName(dns_name)) => Some(dns_name.to_lowercase_owned()),
+         Some(ServerNamePayload::IpAddress) => None,
+-        Some(ServerNamePayload::Invalid) => {
+-            return Err(cx.common.send_fatal_alert(
+-                AlertDescription::IllegalParameter,
+-                PeerMisbehaved::ServerNameMustContainOneHostName,
+-            ));
+-        }
++        // twinx patch
++        Some(ServerNamePayload::Invalid) => None,
+         None => None,
+     };
+ 

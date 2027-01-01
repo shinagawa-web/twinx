@@ -12,6 +12,7 @@ mod bpf;
 mod cache;
 mod clock;
 mod coding;
+mod conduit;
 mod config;
 mod conf;
 mod dav;
@@ -558,6 +559,7 @@ fn run(a: &Args) -> Result<(), String> {
     let addrs = open_addresses(&listeners);
     if sig == SIGQUIT { listeners.clear() }
     children.append(&mut old);
+    if sig == SIGQUIT { drop(stream_udp::swap(Vec::new())) }
     stop(&config, &children, sig, daemonized);
     if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {

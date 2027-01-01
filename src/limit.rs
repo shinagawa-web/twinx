@@ -142,12 +142,6 @@ pub fn built(plain: &[ReqPlain], zones: &[Arc<Zone>]) -> Vec<Limit> {
     plain.iter().filter_map(|p| zones.iter().find(|z| z.name == p.zone).map(|zone| Limit { zone: Arc::clone(zone), burst: p.burst, delay: p.delay })).collect()
 }
 
-fn excess(limit: &Limit, stored: Option<[u8; 16]>, now: u64) -> u64 {
-    let Some(v) = stored.map(u128::from_le_bytes) else { return 0 };
-    let (excess, last) = (v as u64, (v >> 64) as u64);
-    (excess + 1000).saturating_sub(limit.zone.rate.saturating_mul(now.saturating_sub(last)) / 1000)
-}
-
 fn stored(excess: u64, now: u64) -> [u8; 16] {
     (u128::from(now) << 64 | u128::from(excess)).to_le_bytes()
 }
@@ -191,9 +185,10 @@ fn look_up<'a>(limits: &'a [Limit], r: &Request, now: u64) -> Result<Vec<Found<'
         if key.is_empty() || key.len() > usize::from(u16::MAX) { continue }
         let (mut over, last) = (0, i + 1 == limits.len());
         let kept = shm(&limit.zone.shm).update(&key, |v| {
-            over = excess(limit, v, now);
+            let (excess, time) = v.map_or((0, now), |v| account(limit, v, now));
+            over = excess;
             if !last { return v.is_none().then(|| stored(0, 0)) }
-            (over <= limit.burst).then(|| stored(over, now))
+            (over <= limit.burst).then(|| stored(over, time))
         }, |v| idle(limit, v, now));
         if !kept { return Err(Verdict::Full(&limit.zone)) }
         if over > limit.burst { return Err(Verdict::Reject(over, &limit.zone.name)) }
@@ -342,7 +337,7 @@ mod tests {
         let (a, b, none) = (limit("req_two_a", "$remote_addr", 5000), limit("req_two_b", "$remote_addr", 1000), limit("req_two_none", "$arg_none", 0));
         let r = crate::vars::tests::request();
         let key = crate::vars::bytes(&a.zone.key.render(&r, &Sent::default()));
-        let kept = |l: &Limit| l.zone.shm.get().unwrap().get(&key, 0).map(|v| excess(l, v.try_into().ok(), 0) - 1000);
+        let kept = |l: &Limit| l.zone.shm.get().unwrap().get(&key, 0).map(|v| account(l, v.try_into().unwrap(), 0).0 - 1000);
         let both = [a.clone(), b.clone()];
         assert!(matches!(verdict(&both, &r), Some(Verdict::Pass(0, 0, _))) && matches!(verdict(&both, &r), Some(Verdict::Pass(..))));
         let before = (kept(&a), kept(&b));
@@ -388,6 +383,17 @@ mod tests {
         assert_eq!(passed(second, now), (1000, 1000, "req_interleaved_a".into()));
         assert_eq!(passed(third, now - 5), (2000, 2000, "req_interleaved_a".into()));
         assert_eq!(limits[0].zone.shm.get().unwrap().get(b"k", 0), Some(stored(2000, now).to_vec()));
+    }
+
+    #[test]
+    fn the_last_zone_keeps_its_time_when_a_clock_is_behind() {
+        let limit = Limit { zone: Arc::new(Zone { name: "req_behind".into(), key: Template::parse("k").unwrap(), rate: 1000000, shm: Shm::from(crate::shm::zone_of("req_behind", 32 << 10, crate::shm::REQ_SLOT).unwrap()), alerts: OnceLock::new() }), burst: 5000, delay: 0 };
+        let r = crate::vars::tests::request();
+        let kept = [1_000_000, 999_995, 1_000_000].map(|now| {
+            assert!(look_up(std::slice::from_ref(&limit), &r, now).is_ok());
+            limit.zone.shm.get().unwrap().get(b"k", 0)
+        });
+        assert_eq!(kept, [0, 1000, 2000].map(|excess| Some(stored(excess, 1_000_000).to_vec())));
     }
 
     #[test]

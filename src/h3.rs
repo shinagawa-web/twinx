@@ -1108,7 +1108,7 @@ async fn request((mut send, mut recv): (SendStream, RecvStream), from: (SocketAd
         let turns = turns.clone();
         Box::new(move |r, timeout, _, _| { if r != crate::http::Reading::Discarded { turns.timing.set(Some(timeout)); turns.reading.ring(); } None }) as Box<dyn FnOnce(crate::http::Reading, std::time::Duration, usize, bool) -> Option<Box<dyn FnOnce()>>>
     };
-    let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None, sending: Some(turns.sending.clone()) };
+    let origin = |made, authority, refuse| Origin { connected, number, made, authority, length, reading: (!ended).then(tell), held: Default::default(), refuse, expired: expired.clone(), received: received.clone(), fields: None, sending: Some(turns.sending.clone()), ahead: None };
     let buffer = usize::try_from(crate::http::default_of(&session.config, session.addrs.0, true).level.http3_stream_buffer_size).unwrap_or(usize::MAX);
     let (taken, sent) = crate::h2::sending(buffer.saturating_add(crate::h2::PIPE + 1).saturating_sub(crate::h2::WAITING));
     let telling = |at: u8| move |part| if turns.current.get() == at && !turns.answered.get() { turns.parts.borrow_mut().push(part); };
@@ -1319,7 +1319,7 @@ async fn unread((mut send, mut recv): (SendStream, RecvStream), from: (SocketAdd
     session.log_request(&format!("{msg} reading client request"), (&fields, false), &addrs);
     let head = fields.fields().any(|f| !f.0.starts_with(b":")).then(|| crate::h2::request(fields.fields(), false, b"HTTP/3.0")).flatten();
     let (request, made, authority) = head.map_or_else(|| (crate::h2::Asked::refused(), 0, None), |h| (h.asked, h.made, h.authority));
-    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(status), expired: None, received: None, fields: None, sending: None };
+    let origin = Origin { connected, number, made, authority, length: wait.heard, reading: None, held: Default::default(), refuse: Some(status), expired: None, received: None, fields: None, sending: None, ahead: None };
     let (_taken, sent) = crate::h2::sending(0);
     crate::h2::exchange(session.config.clone(), (request, encode), (None, || {}), addrs, origin, |_| {}, sent).await;
 }
@@ -2406,7 +2406,7 @@ mod tests {
         let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
-        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None };
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead: None };
         let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
         crate::stream::block_on(async {
             let (_taken, sent) = crate::h2::sending(0);
@@ -2539,6 +2539,11 @@ mod tests {
     }
 
     fn over_quic_with<F: std::future::Future<Output = ()>>(config: Arc<Config>, alpn: &[u8], user: impl FnOnce(Connection) -> F) {
+        let any = || "127.0.0.1:0".parse().unwrap();
+        over_quic_between(config, alpn, |server| (quinn::Endpoint::server(server, any()).unwrap(), quinn::Endpoint::client(any()).unwrap()), user);
+    }
+
+    fn over_quic_between<F: std::future::Future<Output = ()>>(config: Arc<Config>, alpn: &[u8], ends: impl FnOnce(quinn::ServerConfig) -> (quinn::Endpoint, quinn::Endpoint), user: impl FnOnce(Connection) -> F) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let provider = crate::tls::provider();
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
@@ -2550,19 +2555,125 @@ mod tests {
         let _busy = crate::http::tests::serving_on();
         crate::stream::block_on(async {
             let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), by_name: ByName::default(), fallback: None, id_limit: 2 }));
-            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
-            let at = endpoint.local_addr().unwrap();
-            let serving = endpoint.clone();
+            let (serving, mut endpoint) = ends(server);
+            let at = serving.local_addr().unwrap();
             crate::clock::spawn_local(async move {
                 let incoming = serving.accept().await.unwrap();
                 connection(config, incoming, "127.0.0.1:1".parse().unwrap(), (crate::http::seat().unwrap(), Busy::new())).await;
             });
-            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
             endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
             let conn = endpoint.connect(at, "localhost").unwrap().await.unwrap();
             user(conn.clone()).await;
             conn.close(0u32.into(), b"");
         });
+    }
+
+    type Datagrams = (tokio::sync::mpsc::UnboundedReceiver<(tokio::time::Instant, Vec<u8>)>, Option<(std::pin::Pin<Box<tokio::time::Sleep>>, Vec<u8>)>);
+
+    #[derive(Debug)]
+    struct Linked {
+        ports: [u16; 2],
+        bytes_per_ms: u64,
+        cut: Arc<AtomicBool>,
+        free: Mutex<tokio::time::Instant>,
+        out: tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, Vec<u8>)>,
+        inbound: Mutex<Datagrams>,
+    }
+
+    #[derive(Debug)]
+    struct Writable;
+
+    impl quinn::UdpPoller for Writable {
+        fn poll_writable(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for Linked {
+        fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+            Box::pin(Writable)
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+            if self.cut.load(Ordering::Relaxed) { return Ok(()) }
+            let mut free = self.free.lock().unwrap();
+            *free = (*free).max(tokio::time::Instant::now()) + std::time::Duration::from_micros(transmit.contents.len() as u64 * 1000 / self.bytes_per_ms);
+            let _ = self.out.send((*free, transmit.contents.to_vec()));
+            Ok(())
+        }
+
+        fn poll_recv(&self, cx: &mut std::task::Context, bufs: &mut [std::io::IoSliceMut<'_>], meta: &mut [quinn::udp::RecvMeta]) -> std::task::Poll<std::io::Result<usize>> {
+            let (queue, next) = &mut *self.inbound.lock().unwrap();
+            if next.is_none() {
+                let Some((at, data)) = std::task::ready!(queue.poll_recv(cx)) else { return std::task::Poll::Pending };
+                *next = Some((Box::pin(tokio::time::sleep_until(at)), data));
+            }
+            std::task::ready!(next.as_mut().unwrap().0.as_mut().poll(cx));
+            let data = next.take().unwrap().1;
+            bufs[0][..data.len()].copy_from_slice(&data);
+            meta[0] = quinn::udp::RecvMeta { addr: (std::net::Ipv4Addr::LOCALHOST, self.ports[1]).into(), len: data.len(), stride: data.len(), ecn: None, dst_ip: None };
+            std::task::Poll::Ready(Ok(1))
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok((std::net::Ipv4Addr::LOCALHOST, self.ports[0]).into())
+        }
+    }
+
+    fn slow_link(mut server: quinn::ServerConfig, window: u64, bytes_per_ms: u64, silent: Arc<AtomicBool>) -> (quinn::Endpoint, quinn::Endpoint) {
+        server.transport_config(Arc::new(transport(window, std::time::Duration::from_secs(75))));
+        let ((to_client, at_client), (to_server, at_server)) = (tokio::sync::mpsc::unbounded_channel(), tokio::sync::mpsc::unbounded_channel());
+        let end = |ports, bytes_per_ms, cut, out, inbound, server| {
+            let socket = Linked { ports, bytes_per_ms, cut, free: Mutex::new(tokio::time::Instant::now()), out, inbound: Mutex::new((inbound, None)) };
+            quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), server, Arc::new(socket), Arc::new(quinn::TokioRuntime)).unwrap()
+        };
+        (end([1, 2], bytes_per_ms, Arc::default(), to_client, at_server, Some(server)), end([2, 1], 10_000, silent, to_server, at_client, None))
+    }
+
+    fn over_slow_link(name: &str, silent_after: usize) -> (usize, bool, std::time::Duration, String) {
+        const SIZE: usize = 128 << 10;
+        let dir = std::env::temp_dir().join(format!("twinx-h3-{name}-{}", std::process::id()));
+        let errors = dir.join("errors");
+        let config = configured(&dir, &format!("http3_stream_buffer_size 32k; send_timeout 300ms; error_log {} info; location / {{ root {}; }}", errors.display(), dir.display()));
+        std::fs::write(dir.join("large"), vec![b'x'; SIZE]).unwrap();
+        let (silent, seen, log) = (Arc::new(AtomicBool::new(false)), Rc::new(Cell::new((0, false, std::time::Duration::ZERO))), errors.clone());
+        let (cut, told) = (silent.clone(), seen.clone());
+        over_quic_between(config, b"h3", |server| slow_link(server, 32 << 10, 32, silent), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/large", &[])).await.unwrap();
+            send.finish().unwrap();
+            let mut got = 0;
+            let whole = loop {
+                match recv.read_chunk(usize::MAX, true).await {
+                    Ok(Some(chunk)) => got += chunk.bytes.len(),
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+                if got >= silent_after { cut.store(true, Ordering::Relaxed); break false }
+            };
+            let since = Instant::now();
+            while !whole && since.elapsed().as_secs() < 5 && !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("timed out")) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            told.set((got, whole && got > SIZE, since.elapsed()));
+        });
+        let logged = std::fs::read_to_string(&errors).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (got, whole, took) = seen.get();
+        (got, whole, took, logged)
+    }
+
+    #[test]
+    fn a_slow_client_that_goes_on_acknowledging_is_not_ended_by_send_timeout() {
+        let (got, whole, _, logged) = over_slow_link("slow", usize::MAX);
+        assert!(whole && !logged.contains("timed out"), "{got} bytes: {logged}");
+    }
+
+    #[test]
+    fn a_client_that_stops_acknowledging_is_ended_by_send_timeout() {
+        let (_, _, took, logged) = over_slow_link("silent", 20_000);
+        assert!(logged.contains("client timed out (110: Connection timed out) while sending response to client"), "{logged}");
+        assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
     }
 
     #[test]
@@ -3078,24 +3189,30 @@ mod tests {
         ];
         for (outside, lines, shortly) in [("", "", 8), ("", "etag off; server_tokens off; add_header X-A 1; add_header Connection close; keepalive_timeout 5 9;", 8), ("http3_stream_buffer_size 4k;", "open_file_cache max=9; sendfile on;", 7), ("", "expires max; add_header Cache-Control public;", 8), ("", "expires epoch;", 8), ("", "expires modified 1h;", 8), ("", "try_files $uri /a.html =404;", 10), ("", "try_files $uri $uri/ =404;", 8), ("", "try_files $uri /moved.css;", 10)] {
             for window in [None, Some(100u32)] {
-                let mut told = Vec::new();
-                for usual in ["", "allow all;"] {
-                    for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
-                    let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires modified -1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
-                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
-                    let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
-                    let got = seen.clone();
-                    SHORT.set(0);
-                    over_quic(config, |conn| async move {
-                        if let Some(window) = window { conn.set_receive_window(window.into()); }
-                        for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
-                    });
-                    assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
-                    let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
-                    let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
-                    assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
-                    told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
-                }
+                let mut tries = 0;
+                let told = loop {
+                    let second = crate::clock::seconds();
+                    let mut told = Vec::new();
+                    for usual in ["", "allow all;"] {
+                        for name in ["log", "errors"] { let _ = std::fs::remove_file(dir.join(name)); }
+                        let http = format!("events {{ }} http {{ {outside} log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; ssl_reject_handshake on; server {{ listen 127.0.0.1:2; server_name first; }} server {{ listen 127.0.0.1:1 quic; server_name own; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location = /moved.css {{ {usual} expires modified -1h; add_header X-M 1; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                        let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+                        let (seen, asked) = (Rc::new(RefCell::new(Vec::new())), &asked);
+                        let got = seen.clone();
+                        SHORT.set(0);
+                        over_quic(config, |conn| async move {
+                            if let Some(window) = window { conn.set_receive_window(window.into()); }
+                            for asked in asked { got.borrow_mut().extend(answers(&conn, std::slice::from_ref(asked)).await); }
+                        });
+                        assert_eq!(SHORT.take(), if usual.is_empty() { shortly } else { 0 }, "{outside} {lines}");
+                        let errors = std::fs::read_to_string(dir.join("errors")).unwrap();
+                        let alert = errors.split_once("[alert]").unwrap().1.split_once(": *").unwrap().1.split_once(' ').unwrap().1.lines().next().unwrap().to_string();
+                        assert!(alert.contains("server: own, request: \"GET /full/a.html HTTP/3.0\", host: \"h:81\""), "{alert}");
+                        told.push((seen.take(), std::fs::read_to_string(dir.join("log")).unwrap(), alert));
+                    }
+                    tries += 1;
+                    if told[0] == told[1] || crate::clock::seconds() == second || tries == 9 { break told }
+                };
                 assert_eq!(told[0].1.lines().count(), asked.len() - 1, "{}", told[0].1);
                 assert_eq!(told[0], told[1], "{outside} {lines}");
                 assert_eq!(told[0].1.matches(" HTTP/3.0 /moved.css 200 ").count(), if lines.contains("moved") { 3 } else { 0 }, "{}", told[0].1);
@@ -3541,10 +3658,15 @@ mod tests {
     }
 
     fn quic_peers_over(token: Option<Vec<u8>>, others: usize, transport: quinn::TransportConfig) -> (Peer, Peer, std::time::Instant) {
+        quic_peers_between(token, others, transport, quinn::TransportConfig::default())
+    }
+
+    fn quic_peers_between(token: Option<Vec<u8>>, others: usize, transport: quinn::TransportConfig, receiving: quinn::TransportConfig) -> (Peer, Peer, std::time::Instant) {
         let (mut server, mut client) = quic_server();
         client.alpn_protocols.extend(vec![vec![b'x'; 200]; others]);
         server.transport_config(Arc::new(transport));
         let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
+        config.transport_config(Arc::new(receiving));
         if let Some(token) = token {
             let store = quinn_proto::TokenMemoryCache::default();
             quinn_proto::TokenStore::insert(&store, "localhost", token.into());
@@ -3758,6 +3880,190 @@ mod tests {
         assert!(got == answer, "{written} {}", got.len());
         assert_eq!(other, WINDOW);
         assert_eq!(server.conn.as_ref().unwrap().1.stats().frame_tx.stream_data_blocked, 0);
+    }
+
+    struct Link {
+        delay: std::time::Duration,
+        bytes_per_ms: u64,
+        lost_of_1000: u64,
+        seed: u64,
+    }
+
+    struct Answers {
+        sizes: Vec<usize>,
+        last_after: usize,
+        cut: bool,
+    }
+
+    fn quic_answers(sending: quinn::TransportConfig, receiving: quinn::TransportConfig, link: Link, answers: &Answers) -> Vec<std::time::Duration> {
+        use quinn_proto::{Dir, Event, Side, StreamEvent, StreamId};
+        let (mut client, mut server, mut now) = quic_peers_between(None, 0, sending, receiving);
+        quic_drive(&mut client, &mut server, now);
+        let (start, count) = (now, answers.sizes.len());
+        let id = |i: usize| StreamId::new(Side::Client, Dir::Bi, i as u64);
+        let (mut opened, mut done) = (vec![None; count], vec![None; count]);
+        let (mut got, mut written) = (vec![0; count], vec![None; count]);
+        let mut wire: Vec<(std::time::Instant, bool, SocketAddr, Vec<u8>)> = Vec::new();
+        let (mut free, mut seed) = ([now; 2], link.seed);
+        while done.contains(&None) {
+            assert!(now - start < std::time::Duration::from_secs(70), "a stream hangs: {written:?} written, {got:?} got of {:?}", answers.sizes);
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            while conn.poll().is_some() {}
+            for i in 0..count {
+                if opened[i].is_none() && (i + 1 < count || got.iter().sum::<usize>() >= answers.last_after) {
+                    assert_eq!(conn.streams().open(Dir::Bi), Some(id(i)));
+                    conn.send_stream(id(i)).write(b"x").unwrap();
+                    conn.send_stream(id(i)).finish().unwrap();
+                    opened[i] = Some(now);
+                }
+                if opened[i].is_none() || done[i].is_some() { continue }
+                let mut stream = conn.recv_stream(id(i));
+                let mut chunks = stream.read(true).unwrap();
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => got[i] += chunk.bytes.len(),
+                        Ok(None) => {
+                            assert_eq!(got[i], answers.sizes[i]);
+                            done[i] = Some(now);
+                        }
+                        Err(quinn_proto::ReadError::Blocked) => break,
+                        Err(e) => {
+                            assert!(answers.cut && i == 1, "{e}");
+                            done[i] = Some(now);
+                        }
+                    }
+                    if done[i].is_some() { break }
+                }
+                let _ = chunks.finalize();
+                if answers.cut && i == 0 && done[i].is_none() && got[i] > 0 {
+                    stream.stop(0u32.into()).unwrap();
+                    done[i] = Some(now);
+                }
+            }
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            let mut ready = Vec::new();
+            while let Some(event) = conn.poll() {
+                match event {
+                    Event::Stream(StreamEvent::Writable { id }) => ready.push(id.index() as usize),
+                    Event::Stream(StreamEvent::Stopped { id, .. }) => { let _ = conn.send_stream(id).reset(0u32.into()); }
+                    _ => {}
+                }
+            }
+            for i in ready {
+                if answers.cut && i == 1 { let _ = conn.send_stream(id(i)).reset(0u32.into()); }
+                quic_write_answer(conn, id(i), &mut written[i], answers.sizes[i]);
+            }
+            while let Some(id) = conn.streams().accept(Dir::Bi) {
+                let i = id.index() as usize;
+                written[i] = Some(0);
+                quic_write_answer(conn, id, &mut written[i], answers.sizes[i]);
+            }
+            quic_send(&mut client, &mut server, now);
+            quic_send(&mut server, &mut client, now);
+            for (to_client, peer) in [(false, &mut server), (true, &mut client)] {
+                for (from, data) in peer.inbound.drain(..) {
+                    let free = &mut free[to_client as usize];
+                    *free = (*free).max(now) + std::time::Duration::from_nanos(data.len() as u64 * 1_000_000 / link.bytes_per_ms);
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    if (seed >> 33) % 1000 >= link.lost_of_1000 { wire.push((*free + link.delay, to_client, from, data)); }
+                }
+            }
+            let timeouts = [&mut client, &mut server].map(|peer| peer.conn.as_mut().unwrap().1.poll_timeout());
+            now = wire.iter().map(|w| w.0).chain(timeouts.into_iter().flatten()).min().unwrap().max(now);
+            for (_, to_client, from, data) in wire.extract_if(.., |w| w.0 <= now) {
+                if to_client { &mut client } else { &mut server }.inbound.push((from, data));
+            }
+            quic_receive(&mut client, &mut server, now);
+            quic_receive(&mut server, &mut client, now);
+            for peer in [&mut client, &mut server] {
+                let conn = &mut peer.conn.as_mut().unwrap().1;
+                if conn.poll_timeout().is_some_and(|at| at <= now) { conn.handle_timeout(now); }
+            }
+        }
+        done.iter().zip(&opened).map(|(done, opened)| done.unwrap() - opened.unwrap()).collect()
+    }
+
+    fn quic_write_answer(conn: &mut quinn_proto::Connection, id: quinn_proto::StreamId, written: &mut Option<usize>, size: usize) {
+        let Some(at) = written.as_mut() else { return };
+        while *at < size {
+            let Ok(n) = conn.send_stream(id).write(&vec![b'a'; size - *at]) else { return };
+            *at += n;
+        }
+        conn.send_stream(id).finish().unwrap();
+        *written = None;
+    }
+
+    #[test]
+    fn no_answer_hangs_whatever_window_blocks_its_writer() {
+        let ms = std::time::Duration::from_millis;
+        let case = |window: usize, (stream, connection): (u32, u32), lost_of_1000: u64, cut: bool| {
+            let most = (window * 5).min(window + 20_000);
+            let sizes = vec![most, most, window, window + 1, window / 2, most / 3 + 1, 1];
+            let mut receiving = quinn::TransportConfig::default();
+            receiving.stream_receive_window(stream.into()).receive_window(connection.into());
+            let link = Link { delay: ms(2), bytes_per_ms: 12_500, lost_of_1000, seed: window as u64 + lost_of_1000 };
+            quic_answers(transport(window as u64, ms(75_000)), receiving, link, &Answers { sizes, last_after: 0, cut });
+        };
+        std::thread::scope(|threads| {
+            for window in [1, 64, 1500, 10_000, 64 << 10] {
+                threads.spawn(move || {
+                    for limits in [(1 << 20, 1 << 20), (window as u32, 1 << 20), (5000, 7000), (1 << 20, 3000)] {
+                        for (lost_of_1000, cut) in [(0, false), (50, false), (100, true)] {
+                            case(window, limits, lost_of_1000, cut);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn equal_answers_end_together_and_a_small_one_overtakes_them() {
+        let ms = std::time::Duration::from_millis;
+        let link = Link { delay: ms(10), bytes_per_ms: 12_500, lost_of_1000: 10, seed: 7 };
+        let mut sizes = vec![500_000; 8];
+        sizes.push(2000);
+        let took = quic_answers(transport(64 << 10, ms(75_000)), quinn::TransportConfig::default(), link, &Answers { sizes, last_after: 800_000, cut: false });
+        let (first, last) = (took[..8].iter().min().unwrap(), took[..8].iter().max().unwrap());
+        assert!(*first > *last * 3 / 4, "{took:?}");
+        assert!(took[8] < *last / 30, "{took:?}");
+    }
+
+    #[test]
+    fn a_blocked_writer_is_woken_when_half_of_its_window_is_free() {
+        const WINDOW: usize = 64 << 10;
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let conn = &mut client.conn.as_mut().unwrap().1;
+        let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+        conn.send_stream(id).write(b"x").unwrap();
+        quic_drive(&mut client, &mut server, now);
+        let conn = &mut server.conn.as_mut().unwrap().1;
+        while conn.poll().is_some() {}
+        assert_eq!(conn.send_stream(id).write(&[0; 2 * WINDOW]), Ok(WINDOW));
+        assert_eq!(conn.send_stream(id).write(&[0]), Err(quinn_proto::WriteError::Blocked));
+        let mut now = now;
+        for _ in 0..1000 {
+            now += std::time::Duration::from_millis(1);
+            quic_send(&mut server, &mut client, now);
+            let later = client.inbound.split_off(client.inbound.len().min(2));
+            quic_receive(&mut client, &mut server, now);
+            client.inbound = later;
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            if conn.poll_timeout().is_some_and(|at| at <= now) { conn.handle_timeout(now); }
+            quic_send(&mut client, &mut server, now);
+            quic_receive(&mut server, &mut client, now);
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            if conn.poll_timeout().is_some_and(|at| at <= now) { conn.handle_timeout(now); }
+            while let Some(event) = conn.poll() {
+                if matches!(event, quinn_proto::Event::Stream(quinn_proto::StreamEvent::Writable { .. })) {
+                    let room = conn.send_stream(id).write(&[0; 2 * WINDOW]).unwrap();
+                    assert!((WINDOW / 2..WINDOW / 2 + 6000).contains(&room), "{room}");
+                    return;
+                }
+            }
+        }
+        panic!("the writer was not woken");
     }
 
     #[test]

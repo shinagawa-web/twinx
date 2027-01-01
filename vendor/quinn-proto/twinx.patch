@@ -1,0 +1,1381 @@
+diff --git a/src/config/transport.rs b/src/config/transport.rs
+index ba00695..fc3e3a6 100644
+--- a/src/config/transport.rs
++++ b/src/config/transport.rs
+@@ -31,6 +31,7 @@ pub struct TransportConfig {
+     pub(crate) stream_receive_window: VarInt,
+     pub(crate) receive_window: VarInt,
+     pub(crate) send_window: u64,
++    pub(crate) stream_send_window: u64,
+     pub(crate) send_fairness: bool,
+ 
+     pub(crate) packet_threshold: u32,
+@@ -144,6 +145,11 @@ impl TransportConfig {
+         self
+     }
+ 
++    pub fn stream_send_window(&mut self, value: u64) -> &mut Self {
++        self.stream_send_window = value;
++        self
++    }
++
+     /// Whether to implement fair queuing for send streams having the same priority.
+     ///
+     /// When enabled, connections schedule data from outgoing streams having the same priority in a
+@@ -377,6 +383,7 @@ impl Default for TransportConfig {
+             stream_receive_window: STREAM_RWND.into(),
+             receive_window: VarInt::MAX,
+             send_window: (8 * STREAM_RWND).into(),
++            stream_send_window: u64::MAX,
+             send_fairness: true,
+ 
+             packet_threshold: 3,
+@@ -415,6 +422,7 @@ impl fmt::Debug for TransportConfig {
+             stream_receive_window,
+             receive_window,
+             send_window,
++            stream_send_window,
+             send_fairness,
+             packet_threshold,
+             time_threshold,
+@@ -444,6 +452,7 @@ impl fmt::Debug for TransportConfig {
+             .field("stream_receive_window", stream_receive_window)
+             .field("receive_window", receive_window)
+             .field("send_window", send_window)
++            .field("stream_send_window", stream_send_window)
+             .field("send_fairness", send_fairness)
+             .field("packet_threshold", packet_threshold)
+             .field("time_threshold", time_threshold)
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+index 5155740..875c452 100644
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -67,6 +67,7 @@ pub(crate) mod qlog;
+ 
+ mod send_buffer;
+ 
++mod sent_packets;
+ mod spaces;
+ #[cfg(fuzzing)]
+ pub use spaces::Retransmits;
+@@ -150,6 +151,7 @@ pub struct Connection {
+     /// Whether MTU detection is supported in this environment
+     allow_mtud: bool,
+     prev_path: Option<(ConnectionId, PathData)>,
++    migrated_streams: Option<(SocketAddr, u64, u64)>,
+     state: State,
+     side: ConnectionSide,
+     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
+@@ -233,6 +235,8 @@ pub struct Connection {
+     /// Whether the last `poll_transmit` call yielded no data because there was
+     /// no outgoing application data.
+     app_limited: bool,
++    // twinx patch (#3630)
++    loss_timer_due: bool,
+ 
+     streams: StreamsState,
+     /// Surplus remote CIDs for future use on new paths
+@@ -294,6 +298,7 @@ impl Connection {
+             allow_mtud,
+             local_ip,
+             prev_path: None,
++            migrated_streams: None,
+             state,
+             side: connection_side,
+             zero_rtt_enabled: false,
+@@ -346,6 +351,7 @@ impl Connection {
+             pto_count: 0,
+ 
+             app_limited: false,
++            loss_timer_due: false,
+             receiving_ecn: false,
+             total_authed_packets: 0,
+ 
+@@ -356,7 +362,8 @@ impl Connection {
+                 config.send_window,
+                 config.receive_window,
+                 config.stream_receive_window,
+-            ),
++            )
++            .with_stream_send_window(config.stream_send_window),
+             datagrams: DatagramState::default(),
+             config,
+             rem_cids: CidQueue::new(rem_cid),
+@@ -485,7 +492,11 @@ impl Connection {
+         for space in SpaceId::iter() {
+             let request_immediate_ack =
+                 space == SpaceId::Data && self.peer_supports_ack_frequency();
+-            self.spaces[space].maybe_queue_probe(request_immediate_ack, &self.streams);
++            self.spaces[space].maybe_queue_probe(
++                request_immediate_ack,
++                space != SpaceId::Data, // twinx patch (#890)
++                &self.streams,
++            );
+         }
+ 
+         // Check whether we need to send a close message
+@@ -872,6 +883,7 @@ impl Connection {
+                         }),
+                         buf,
+                     );
++                    self.set_due_loss_timer(now);
+                     self.stats.udp_tx.on_sent(1, buf.len());
+                     return Some(Transmit {
+                         destination: remote,
+@@ -996,6 +1008,7 @@ impl Connection {
+         }
+ 
+         trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
++        self.set_due_loss_timer(now);
+         self.path.total_sent = self.path.total_sent.saturating_add(buf.len() as u64);
+ 
+         self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
+@@ -1264,10 +1277,17 @@ impl Connection {
+     ///
+     /// [`StreamEvent::Finished`]: crate::StreamEvent::Finished
+     pub fn close(&mut self, now: Instant, error_code: VarInt, reason: Bytes) {
+-        self.close_inner(
+-            now,
+-            Close::Application(frame::ApplicationClose { error_code, reason }),
+-        )
++        let unfinished = self.side.is_server() && matches!(self.state, State::Handshake(_));
++        let reason = if unfinished && error_code == VarInt::from_u32(0) && reason.is_empty() {
++            Close::Connection(frame::ConnectionClose {
++                error_code: TransportErrorCode::NO_ERROR,
++                frame_type: None,
++                reason,
++            })
++        } else {
++            Close::Application(frame::ApplicationClose { error_code, reason })
++        };
++        self.close_inner(now, reason)
+     }
+ 
+     fn close_inner(&mut self, now: Instant, reason: Close) {
+@@ -1383,7 +1403,18 @@ impl Connection {
+ 
+     /// The latest socket address for this connection's peer
+     pub fn remote_address(&self) -> SocketAddr {
+-        self.path.remote
++        if let Some((remote, opened, reported)) = self.migrated_streams {
++            let (_, accepted) = self.streams.remote_counts(Dir::Bi);
++            if reported < accepted && accepted <= opened {
++                return remote;
++            }
++        }
++        // twinx patch (#906): while a migration is not validated, report the last validated
++        // address, as nginx does; sending still goes to `self.path.remote`.
++        match &self.prev_path {
++            Some((_, prev)) if !self.path.validated => prev.remote,
++            _ => self.path.remote,
++        }
+     }
+ 
+     /// The local IP address which was used when the peer established
+@@ -1475,7 +1506,7 @@ impl Connection {
+             let space = &mut self.spaces[space];
+             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
+                 space.largest_acked_packet = Some(ack.largest);
+-                if let Some(info) = space.sent_packets.get(&ack.largest) {
++                if let Some(info) = space.sent_packets.get(ack.largest) {
+                     // This should always succeed, but a misbehaving peer might ACK a packet we
+                     // haven't sent. At worst, that will result in us spuriously reducing the
+                     // congestion window.
+@@ -1491,7 +1522,7 @@ impl Connection {
+         let mut newly_acked = ArrayRangeSet::new();
+         for range in ack.iter() {
+             self.packet_number_filter.check_ack(space, range.clone())?;
+-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
++            for (pn, _) in self.spaces[space].sent_packets.range(range) {
+                 newly_acked.insert_one(pn);
+             }
+         }
+@@ -1712,7 +1743,7 @@ impl Connection {
+         let space = &mut self.spaces[pn_space];
+         space.loss_time = None;
+ 
+-        for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
++        for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+             if prev_packet != Some(packet.wrapping_sub(1)) {
+                 // An intervening packet was acknowledged
+                 persistent_congestion_start = None;
+@@ -1765,7 +1796,11 @@ impl Connection {
+         // OnPacketsLost
+         if let Some(largest_lost) = lost_packets.last().cloned() {
+             let old_bytes_in_flight = self.path.in_flight.bytes;
+-            let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
++            let largest_lost_sent = self.spaces[pn_space]
++                .sent_packets
++                .get(largest_lost)
++                .unwrap()
++                .time_sent;
+             self.stats.path.lost_packets += lost_packets.len() as u64;
+             self.stats.path.lost_bytes += size_of_lost_packets;
+             trace!(
+@@ -1880,6 +1915,14 @@ impl Connection {
+                 && self.spaces[SpaceId::Handshake].crypto.is_none())
+     }
+ 
++    // twinx patch (#3630): the timer is set once for all packets of a transmit, before they
++    // count in `total_sent`
++    fn set_due_loss_timer(&mut self, now: Instant) {
++        if mem::take(&mut self.loss_timer_due) {
++            self.set_loss_detection_timer(now);
++        }
++    }
++
+     fn set_loss_detection_timer(&mut self, now: Instant) {
+         if self.state.is_closed() {
+             // No loss detection takes place on closed connections, and `close_common` already
+@@ -2042,6 +2085,10 @@ impl Connection {
+         );
+ 
+         self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
++        if self.state.is_closed() {
++            self.close_common();
++            self.set_close_timer(now);
++        }
+         if let Some(data) = remaining {
+             self.handle_coalesced(now, remote, ecn, data);
+         }
+@@ -2122,6 +2169,7 @@ impl Connection {
+             ));
+         }
+ 
++        let space_id = space; // twinx patch (#3702)
+         let space = &mut self.spaces[space];
+         let max = end.saturating_sub(space.crypto_stream.bytes_read());
+         if max > self.config.crypto_buffer_size as u64 {
+@@ -2135,7 +2183,8 @@ impl Connection {
+ 
+         while let Some(chunk) = space.crypto_stream.read(usize::MAX, true) {
+             trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
+-            if self.crypto.read_handshake(&chunk.bytes)? {
++            // twinx patch (#3702)
++            if self.crypto.read_handshake(&chunk.bytes, space_id)? {
+                 self.events.push_back(Event::HandshakeDataReady);
+             }
+         }
+@@ -2196,6 +2245,14 @@ impl Connection {
+                     .next_1rtt_keys()
+                     .expect("handshake should be complete"),
+             );
++            // twinx patch (#880): no early key update after a random 10..1000 packets.
++            // Update only near the confidentiality limit, as after any later update;
++            // key updates from the peer are still answered.
++            self.key_phase_size = crypto
++                .packet
++                .local
++                .confidentiality_limit()
++                .saturating_sub(KEY_UPDATE_MARGIN);
+         }
+ 
+         self.spaces[space].crypto = Some(crypto);
+@@ -2947,12 +3004,6 @@ impl Connection {
+                             continue;
+                         }
+                     };
+-
+-                    if self.side.is_server() && self.rem_cids.active_seq() == 0 {
+-                        // We're a server still using the initial remote CID for the client, so
+-                        // let's switch immediately to enable clientside stateless resets.
+-                        self.update_rem_cid();
+-                    }
+                 }
+                 Frame::NewToken(NewToken { token }) => {
+                     let ConnectionSide::Client {
+@@ -3026,6 +3077,9 @@ impl Connection {
+                 .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+             self.next_bundled_ack_time = Some(now);
+         }
++        if space.pending_acks.threshold_exceeded() {
++            self.timers.set(Timer::MaxAckDelay, now);
++        }
+ 
+         // Issue stream ID credit due to ACKs of outgoing finish/resets and incoming finish/resets
+         // on stopped streams. Incoming finishes/resets on open streams are not handled here as they
+@@ -3084,6 +3138,8 @@ impl Connection {
+         new_path.challenge = Some(self.rng.random());
+         new_path.challenge_pending = true;
+         let prev_pto = self.pto(SpaceId::Data);
++        let (opened, reported) = self.streams.remote_counts(Dir::Bi);
++        self.migrated_streams = Some((self.path.remote, opened, reported));
+ 
+         let mut prev = mem::replace(&mut self.path, new_path);
+         self.datagrams().drop_oversized();
+diff --git a/src/connection/packet_builder.rs b/src/connection/packet_builder.rs
+index d67c85a..2aed6a2 100644
+--- a/src/connection/packet_builder.rs
++++ b/src/connection/packet_builder.rs
+@@ -245,7 +245,7 @@ impl PacketBuilder {
+                 }
+                 conn.permit_idle_reset = false;
+             }
+-            conn.set_loss_detection_timer(now);
++            conn.loss_timer_due = true;
+             conn.path.pacing.on_transmit(size);
+         }
+     }
+diff --git a/src/connection/send_buffer.rs b/src/connection/send_buffer.rs
+index a80cae5..65c9038 100644
+--- a/src/connection/send_buffer.rs
++++ b/src/connection/send_buffer.rs
+@@ -47,32 +47,40 @@ impl SendBuffer {
+         range.start = base_offset.max(range.start);
+         range.end = base_offset.max(range.end);
+ 
++        // twinx patch (#3630): the usual ack of the oldest data goes past the range set
++        if range.start == base_offset && self.acks.is_empty() {
++            self.advance((range.end - range.start) as usize);
++            return;
++        }
++
+         self.acks.insert(range);
+ 
+         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
+             let prefix = self.acks.pop_min().unwrap();
+-            let mut to_advance = (prefix.end - prefix.start) as usize;
+-
+-            self.unacked_len -= to_advance;
+-            while to_advance > 0 {
+-                let front = self
+-                    .unacked_segments
+-                    .front_mut()
+-                    .expect("Expected buffered data");
+-
+-                if front.len() <= to_advance {
+-                    to_advance -= front.len();
+-                    self.unacked_segments.pop_front();
+-                    self.front_trimmed = 0;
+-
+-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+-                        self.unacked_segments.shrink_to_fit();
+-                    }
+-                } else {
+-                    front.advance(to_advance);
+-                    self.front_trimmed += to_advance;
+-                    to_advance = 0;
++            self.advance((prefix.end - prefix.start) as usize);
++        }
++    }
++
++    fn advance(&mut self, mut to_advance: usize) {
++        self.unacked_len -= to_advance;
++        while to_advance > 0 {
++            let front = self
++                .unacked_segments
++                .front_mut()
++                .expect("Expected buffered data");
++
++            if front.len() <= to_advance {
++                to_advance -= front.len();
++                self.unacked_segments.pop_front();
++                self.front_trimmed = 0;
++
++                if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
++                    self.unacked_segments.shrink_to_fit();
+                 }
++            } else {
++                front.advance(to_advance);
++                self.front_trimmed += to_advance;
++                to_advance = 0;
+             }
+         }
+     }
+@@ -201,6 +209,10 @@ impl SendBuffer {
+     pub(super) fn buffered(&self) -> u64 {
+         (self.unacked_len + self.front_trimmed) as u64
+     }
++
++    pub(super) fn unacked(&self) -> u64 {
++        self.unacked_len as u64 - self.acks.iter().map(|r| r.end - r.start).sum::<u64>()
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -404,4 +416,40 @@ mod tests {
+         }
+         result
+     }
++
++    #[test]
++    fn acked_in_any_order() {
++        use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
++        for seed in 0..300 {
++            let mut rng = StdRng::seed_from_u64(seed);
++            let mut buf = SendBuffer::new();
++            let mut data = Vec::new();
++            for _ in 0..rng.random_range(1..12) {
++                let len = rng.random_range(1..200);
++                let segment: Vec<u8> = (0..len).map(|_| rng.random()).collect();
++                data.extend_from_slice(&segment);
++                buf.write(segment.into());
++            }
++            let mut ranges = Vec::new();
++            while buf.has_unsent_data() {
++                ranges.push(buf.poll_transmit(rng.random_range(17..80)).0);
++            }
++            let repeated = ranges[rng.random_range(0..ranges.len())].clone();
++            ranges.push(repeated);
++            if seed % 3 != 0 {
++                ranges.shuffle(&mut rng);
++            }
++            let mut acked = vec![false; data.len()];
++            for range in ranges {
++                buf.ack(range.clone());
++                acked[range.start as usize..range.end as usize].fill(true);
++                let base = acked.iter().position(|a| !a).unwrap_or(data.len());
++                assert_eq!(buf.unacked_len, data.len() - base);
++                let held: Vec<u8> = buf.unacked_segments.iter().flatten().copied().collect();
++                assert_eq!(held, data[base..]);
++                assert_eq!(buf.acks.min().is_some(), acked[base..].contains(&true));
++            }
++            assert!(buf.is_fully_acked());
++        }
++    }
+ }
+diff --git b/src/connection/sent_packets.rs b/src/connection/sent_packets.rs
+new file mode 100644
+index 0000000..17896da
+--- /dev/null
++++ b/src/connection/sent_packets.rs
+@@ -0,0 +1,269 @@
++use std::{
++    collections::{BTreeMap, VecDeque},
++    ops::{Bound, RangeBounds},
++};
++
++use super::spaces::SentPacket;
++
++// twinx patch (#3630): packets in flight by number, in a ring, those far behind in `old`
++#[derive(Default)]
++pub(super) struct SentPackets {
++    old: BTreeMap<u64, SentPacket>,
++    first: u64,
++    slots: VecDeque<Option<SentPacket>>,
++    live: usize,
++}
++
++impl SentPackets {
++    const KEPT: usize = 64;
++    const SLOTS_PER_PACKET: usize = 4;
++
++    fn index(&self, number: u64) -> Option<usize> {
++        usize::try_from(number.checked_sub(self.first)?).ok()
++    }
++
++    pub(super) fn get(&self, number: u64) -> Option<&SentPacket> {
++        match self.index(number) {
++            Some(index) => self.slots.get(index)?.as_ref(),
++            None => self.old.get(&number),
++        }
++    }
++
++    pub(super) fn insert(&mut self, number: u64, packet: SentPacket) {
++        while !self.slots.is_empty() && self.is_sparse(number) {
++            if let Some(Some(packet)) = self.slots.pop_front() {
++                self.old.insert(self.first, packet);
++                self.live -= 1;
++            }
++            self.first += 1;
++        }
++        if self.slots.is_empty() {
++            self.first = number;
++        }
++        let index = self
++            .index(number)
++            .filter(|i| *i >= self.slots.len())
++            .expect("packet numbers only grow");
++        self.slots.resize_with(index, || None);
++        self.slots.push_back(Some(packet));
++        self.live += 1;
++    }
++
++    fn is_sparse(&self, number: u64) -> bool {
++        let limit = Self::KEPT.max((self.live + 1) * Self::SLOTS_PER_PACKET);
++        number.saturating_sub(self.first) >= limit as u64
++    }
++
++    pub(super) fn remove(&mut self, number: u64) -> Option<SentPacket> {
++        let Some(index) = self.index(number) else {
++            return self.old.remove(&number);
++        };
++        let packet = self.slots.get_mut(index)?.take()?;
++        self.live -= 1;
++        while let Some(None) = self.slots.front() {
++            self.slots.pop_front();
++            self.first += 1;
++        }
++        while let Some(None) = self.slots.back() {
++            self.slots.pop_back();
++        }
++        if self.slots.is_empty() && self.slots.capacity() > Self::KEPT {
++            self.slots.shrink_to(Self::KEPT);
++        }
++        Some(packet)
++    }
++
++    pub(super) fn range(
++        &self,
++        range: impl RangeBounds<u64>,
++    ) -> impl Iterator<Item = (u64, &SentPacket)> {
++        let start = match range.start_bound() {
++            Bound::Included(n) => *n,
++            Bound::Excluded(n) => n.saturating_add(1),
++            Bound::Unbounded => 0,
++        };
++        let end = match range.end_bound() {
++            Bound::Included(n) => n.saturating_add(1),
++            Bound::Excluded(n) => *n,
++            Bound::Unbounded => u64::MAX,
++        }
++        .max(start);
++        let place = |number: u64| {
++            usize::try_from(number.saturating_sub(self.first))
++                .unwrap_or(usize::MAX)
++                .min(self.slots.len())
++        };
++        let (from, to) = (place(start), place(end));
++        self.old.range(start..end).map(|(n, p)| (*n, p)).chain(
++            self.slots
++                .range(from..to)
++                .zip(self.first + from as u64..)
++                .filter_map(|(slot, number)| Some((number, slot.as_ref()?))),
++        )
++    }
++
++    pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
++        self.old.values().chain(self.slots.iter().flatten())
++    }
++
++    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> {
++        self.old.values_mut().chain(self.slots.iter_mut().flatten())
++    }
++
++    pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
++        self.old
++            .into_values()
++            .chain(self.slots.into_iter().flatten())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
++
++    use super::*;
++    use crate::{Instant, connection::spaces::ThinRetransmits, frame::StreamMetaVec};
++
++    fn packet(now: Instant, size: u16) -> SentPacket {
++        SentPacket {
++            path_generation: 0,
++            time_sent: now,
++            size,
++            ack_eliciting: true,
++            largest_acked: None,
++            retransmits: ThinRetransmits::default(),
++            stream_frames: StreamMetaVec::default(),
++        }
++    }
++
++    fn numbers(sent: &SentPackets) -> Vec<u64> {
++        sent.range(..).map(|(n, _)| n).collect()
++    }
++
++    fn assert_bounded(sent: &SentPackets) {
++        let limit = SentPackets::KEPT.max(sent.live * SentPackets::SLOTS_PER_PACKET);
++        assert!(sent.slots.len() <= limit, "{} > {limit}", sent.slots.len());
++    }
++
++    #[test]
++    fn acked_out_of_order_with_gaps_and_the_oldest_last() {
++        let now = Instant::now();
++        let mut sent = SentPackets::default();
++        for n in [3, 4, 6, 7, 10] {
++            sent.insert(n, packet(now, n as u16));
++        }
++        assert_eq!(numbers(&sent), [3, 4, 6, 7, 10]);
++        assert!(sent.get(5).is_none() && sent.remove(5).is_none());
++        for n in [7, 10, 4, 6, 3] {
++            assert_eq!(sent.remove(n).unwrap().size, n as u16);
++            assert!(sent.remove(n).is_none());
++        }
++        assert!(numbers(&sent).is_empty());
++        sent.insert(12, packet(now, 12));
++        assert_eq!(numbers(&sent), [12]);
++    }
++
++    #[test]
++    fn one_old_packet_does_not_hold_the_ring() {
++        let now = Instant::now();
++        let mut sent = SentPackets::default();
++        sent.insert(0, packet(now, 1));
++        for n in 1..100_000 {
++            sent.insert(n, packet(now, 2));
++            if n > 10 {
++                assert!(sent.remove(n - 10).is_some());
++            }
++            assert!(sent.slots.len() <= SentPackets::KEPT);
++        }
++        assert_eq!(sent.range(..).next().unwrap().0, 0);
++        assert_eq!(sent.remove(0).unwrap().size, 1);
++        assert!(sent.old.is_empty());
++    }
++
++    #[test]
++    fn a_large_gap_takes_no_slots() {
++        let now = Instant::now();
++        let mut sent = SentPackets::default();
++        sent.insert(1, packet(now, 1));
++        sent.insert(1 << 40, packet(now, 2));
++        assert_eq!(sent.slots.len(), 1);
++        assert_eq!(numbers(&sent), [1, 1 << 40]);
++    }
++
++    #[test]
++    fn very_many_in_flight() {
++        let now = Instant::now();
++        let mut sent = SentPackets::default();
++        for n in 0..50_000 {
++            sent.insert(n, packet(now, 1));
++        }
++        assert!(sent.old.is_empty());
++        for n in (0..50_000).rev() {
++            assert!(sent.remove(n).is_some());
++        }
++        assert!(sent.slots.capacity() <= 2 * SentPackets::KEPT);
++        assert_eq!(sent.values().count(), 0);
++    }
++
++    #[test]
++    fn same_as_a_map() {
++        let now = Instant::now();
++        for seed in 0..300 {
++            let mut rng = StdRng::seed_from_u64(seed);
++            let mut sent = SentPackets::default();
++            let mut map = BTreeMap::new();
++            let mut next = 0u64;
++            let sends = rng.random_range(2..9);
++            for _ in 0..1500 {
++                if rng.random_range(0..10) < sends {
++                    next += match rng.random_range(0..200) {
++                        0 => rng.random_range(1..500),
++                        1..10 => 1,
++                        _ => 0,
++                    };
++                    let size = rng.next_u32() as u16;
++                    sent.insert(next, packet(now, size));
++                    map.insert(next, size);
++                    next += 1;
++                } else {
++                    let a = rng.random_range(0..=next);
++                    let b = (a + rng.random_range(0..12)).min(next);
++                    let found: Vec<_> = sent.range(a..=b).map(|(n, p)| (n, p.size)).collect();
++                    let expected: Vec<_> = map.range(a..=b).map(|(n, s)| (*n, *s)).collect();
++                    assert_eq!(found, expected);
++                    if map.len() < 40 || rng.random_bool(0.9) {
++                        for (n, _) in found {
++                            assert_eq!(sent.remove(n).map(|p| p.size), map.remove(&n));
++                        }
++                    }
++                }
++                let n = rng.random_range(0..=next);
++                assert_eq!(sent.get(n).map(|p| p.size), map.get(&n).copied());
++                let after = (Bound::Excluded(n), Bound::Unbounded);
++                assert_eq!(
++                    sent.range(after).next().map(|(n, _)| n),
++                    map.range(after).next().map(|(n, _)| *n)
++                );
++                assert_eq!(sent.live, sent.slots.iter().flatten().count());
++            }
++            let all: Vec<_> = map.values().copied().collect();
++            assert!(sent.values().map(|p| p.size).eq(all.iter().copied()));
++            assert!(sent.values_mut().map(|p| p.size).eq(all.iter().copied()));
++            assert!(sent.into_values().map(|p| p.size).eq(all));
++        }
++    }
++
++    #[test]
++    fn slots_stay_in_proportion_when_most_are_acked_in_order() {
++        let now = Instant::now();
++        let mut rng = StdRng::seed_from_u64(1);
++        let mut sent = SentPackets::default();
++        for n in 0..50_000 {
++            sent.insert(n, packet(now, 1));
++            assert_bounded(&sent);
++            if n >= 20 && rng.random_range(0..100) != 0 {
++                sent.remove(n - 20);
++            }
++        }
++    }
++}
+diff --git a/src/connection/spaces.rs b/src/connection/spaces.rs
+index f66d5ac..c361a54 100644
+--- a/src/connection/spaces.rs
++++ b/src/connection/spaces.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     cmp,
+-    collections::{BTreeMap, VecDeque},
++    collections::VecDeque,
+     mem,
+     ops::{Bound, Index, IndexMut, Range},
+ };
+@@ -9,7 +9,7 @@ use rand::{Rng, RngExt};
+ use rustc_hash::FxHashSet;
+ use tracing::trace;
+ 
+-use super::assembler::Assembler;
++use super::{assembler::Assembler, sent_packets::SentPackets};
+ use crate::{
+     Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue,
+     connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet,
+@@ -38,8 +38,7 @@ pub(super) struct PacketSpace {
+     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
+     pub(super) unacked_non_ack_eliciting_tail: u64,
+     /// Transmitted but not acked
+-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
+-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
++    pub(super) sent_packets: SentPackets,
+     /// Number of explicit congestion notification codepoints seen on incoming packets
+     pub(super) ecn_counters: frame::EcnCounts,
+     /// Recent ECN counters sent by the peer in ACK frames
+@@ -84,7 +83,7 @@ impl PacketSpace {
+             largest_acked_packet_sent: now,
+             largest_ack_eliciting_sent: 0,
+             unacked_non_ack_eliciting_tail: 0,
+-            sent_packets: BTreeMap::new(),
++            sent_packets: SentPackets::default(),
+             ecn_counters: frame::EcnCounts::ZERO,
+             ecn_feedback: frame::EcnCounts::ZERO,
+ 
+@@ -115,6 +114,7 @@ impl PacketSpace {
+     pub(super) fn maybe_queue_probe(
+         &mut self,
+         request_immediate_ack: bool,
++        retransmit_in_flight: bool,
+         streams: &StreamsState,
+     ) {
+         if self.loss_probes == 0 {
+@@ -133,7 +133,8 @@ impl PacketSpace {
+         }
+ 
+         // Retransmit the data of the oldest in-flight packet
+-        for packet in self.sent_packets.values_mut() {
++        // twinx patch (#890): not in the Data space, which probes with a PING as nginx does.
++        for packet in self.sent_packets.values_mut().filter(|_| retransmit_in_flight) {
+             if !packet.retransmits.is_empty(streams) {
+                 // Remove retransmitted data from the old packet so we don't end up retransmitting
+                 // it *again* even if the copy we're sending now gets acknowledged.
+@@ -206,7 +207,7 @@ impl PacketSpace {
+ 
+     /// Stop tracking sent packet `number`, and return what we knew about it
+     pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
+-        let packet = self.sent_packets.remove(&number)?;
++        let packet = self.sent_packets.remove(number)?;
+         if !packet.ack_eliciting && number > self.largest_ack_eliciting_sent {
+             self.unacked_non_ack_eliciting_tail =
+                 self.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
+@@ -229,7 +230,7 @@ impl PacketSpace {
+             self.unacked_non_ack_eliciting_tail = 0;
+             self.largest_ack_eliciting_sent = number;
+         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
+-            let oldest_after_ack_eliciting = *self
++            let oldest_after_ack_eliciting = self
+                 .sent_packets
+                 .range((
+                     Bound::Excluded(self.largest_ack_eliciting_sent),
+@@ -244,7 +245,7 @@ impl PacketSpace {
+             // in-flight counters if padded.
+             let packet = self
+                 .sent_packets
+-                .remove(&oldest_after_ack_eliciting)
++                .remove(oldest_after_ack_eliciting)
+                 .unwrap();
+             debug_assert!(!packet.ack_eliciting);
+             forgotten = Some(packet);
+@@ -671,6 +672,11 @@ impl PendingAcks {
+         self.immediate_ack_required = self.ack_eliciting_since_last_ack_sent > 0;
+     }
+ 
++    pub(super) fn threshold_exceeded(&self) -> bool {
++        !self.immediate_ack_required
++            && self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold
++    }
++
+     pub(super) fn max_ack_delay_timeout(&self, max_ack_delay: Duration) -> Option<Instant> {
+         self.earliest_ack_eliciting_since_last_ack_sent
+             .map(|earliest_unacked| earliest_unacked + max_ack_delay)
+@@ -717,8 +723,6 @@ impl PendingAcks {
+ 
+         // Handle ack_eliciting_threshold
+         self.ack_eliciting_since_last_ack_sent += 1;
+-        self.immediate_ack_required |=
+-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
+ 
+         // Handle out-of-order packets
+         self.immediate_ack_required |=
+diff --git a/src/connection/streams/mod.rs b/src/connection/streams/mod.rs
+index fe41e73..fe2d661 100644
+--- a/src/connection/streams/mod.rs
++++ b/src/connection/streams/mod.rs
+@@ -241,6 +241,7 @@ impl<'a> SendStream<'a> {
+         }
+ 
+         let limit = self.state.write_limit();
++        let window = self.state.stream_send_window;
+ 
+         let max_send_data = self.state.max_send_data(self.id);
+ 
+@@ -271,10 +272,12 @@ impl<'a> SendStream<'a> {
+         }
+ 
+         let was_pending = stream.is_pending();
+-        let written = match stream.write(source, limit) {
++        let written = match stream.write(source, limit, window) {
+             Ok(written) => written,
+             Err(WriteError::Blocked) => {
+-                if stream.data_blocked_limit != Some(stream.max_data) {
++                if stream.offset() == stream.max_data
++                    && stream.data_blocked_limit != Some(stream.max_data)
++                {
+                     stream.data_blocked_limit = Some(stream.max_data);
+                     self.pending.stream_data_blocked.insert(self.id);
+                 }
+diff --git a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+index 5361a22..045d1b0 100644
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -93,8 +93,11 @@ impl Recv {
+ 
+         self.stopped = true;
+         self.assembler.clear();
+-        // Issue flow control credit for unread data
+-        let read_credits = self.end - self.assembler.bytes_read();
++        // Issue flow control credit for unread data, unless a reset already did
++        let read_credits = match self.state {
++            RecvState::Recv { .. } => self.end - self.assembler.bytes_read(),
++            RecvState::ResetRecvd { .. } => 0,
++        };
+         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
+         // fiddly to distinguish that from the case where we've received a FIN but are missing some
+         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
+@@ -192,11 +195,11 @@ impl Recv {
+             size: final_offset.into(),
+             error_code,
+         };
+-        // Nuke buffers so that future reads fail immediately, which ensures future reads don't
+-        // issue flow control credit redundant to that already issued. We could instead special-case
+-        // reset streams during read, but it's unclear if there's any benefit to retaining data for
+-        // reset streams.
+-        self.assembler.clear();
++        // Data of a stream not read yet is kept for the application. The reset issues the flow
++        // control credit for it, so reading it later must not.
++        if self.stopped || self.assembler.bytes_read() > 0 {
++            self.assembler.clear();
++        }
+         Ok(true)
+     }
+ 
+@@ -298,13 +301,15 @@ impl<'a> Chunks<'a> {
+         };
+ 
+         if let Some(chunk) = rs.assembler.read(max_length, self.ordered) {
+-            self.read += chunk.bytes.len() as u64;
++            if rs.is_receiving() {
++                self.read += chunk.bytes.len() as u64;
++            }
+             return Ok(Some(chunk));
+         }
+ 
+         match rs.state {
+             RecvState::ResetRecvd { error_code, .. } => {
+-                debug_assert_eq!(self.read, 0, "reset streams have empty buffers");
++                debug_assert_eq!(self.read, 0, "reset streams issue no credit when read");
+                 let state = mem::replace(&mut self.state, ChunksState::Reset(error_code));
+                 // At this point if we have `rs` self.state must be `ChunksState::Readable`
+                 let recv = match state {
+diff --git a/src/connection/streams/send.rs b/src/connection/streams/send.rs
+index b577760..90bf10b 100644
+--- a/src/connection/streams/send.rs
++++ b/src/connection/streams/send.rs
+@@ -13,6 +13,7 @@ pub(super) struct Send {
+     pub(super) fin_pending: bool,
+     /// Whether this stream is in the `connection_blocked` list of `Streams`
+     pub(super) connection_blocked: bool,
++    pub(super) window_blocked: bool,
+     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
+     ///
+     /// A new frame is only queued once the peer has raised the limit.
+@@ -30,6 +31,7 @@ impl Send {
+             priority: 0,
+             fin_pending: false,
+             connection_blocked: false,
++            window_blocked: false,
+             data_blocked_limit: None,
+             stop_reason: None,
+         })
+@@ -58,6 +60,7 @@ impl Send {
+         &mut self,
+         source: &mut S,
+         limit: u64,
++        window: u64,
+     ) -> Result<Written, WriteError> {
+         if !self.is_writable() {
+             return Err(WriteError::ClosedStream);
+@@ -69,7 +72,12 @@ impl Send {
+         if budget == 0 {
+             return Err(WriteError::Blocked);
+         }
+-        let mut limit = limit.min(budget) as usize;
++        let room = window.saturating_sub(self.pending.unacked());
++        self.window_blocked = room == 0;
++        if self.window_blocked {
++            return Err(WriteError::Blocked);
++        }
++        let mut limit = limit.min(budget).min(room) as usize;
+ 
+         let mut result = Written::default();
+         loop {
+diff --git a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+index 7a5908d..2eaca39 100644
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -127,6 +127,7 @@ pub struct StreamsState {
+     ///
+     /// Note this may be less than `buffered_data` if the user has set a new value.
+     pub(super) send_window: u64,
++    pub(super) stream_send_window: u64,
+     /// Configured upper bound for how much unacked data the peer can send us per stream
+     pub(super) stream_receive_window: u64,
+ 
+@@ -180,6 +181,7 @@ impl StreamsState {
+             data_recvd: 0,
+             buffered_data: 0,
+             send_window,
++            stream_send_window: u64::MAX,
+             stream_receive_window: stream_receive_window.into(),
+             initial_max_stream_data_uni: 0u32.into(),
+             initial_max_stream_data_bidi_local: 0u32.into(),
+@@ -197,6 +199,11 @@ impl StreamsState {
+         this
+     }
+ 
++    pub(crate) fn with_stream_send_window(mut self, stream_send_window: u64) -> Self {
++        self.stream_send_window = stream_send_window;
++        self
++    }
++
+     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
+         self.initial_max_stream_data_uni = params.initial_max_stream_data_uni;
+         self.initial_max_stream_data_bidi_local = params.initial_max_stream_data_bidi_local;
+@@ -393,6 +400,7 @@ impl StreamsState {
+                 if let Some(SendState::ResetSent) = e.get().as_ref().map(|s| s.state) {
+                     e.remove_entry();
+                     self.stream_freed(id, StreamHalf::Send);
++                    self.events.push_back(StreamEvent::Finished { id });
+                 }
+             }
+         }
+@@ -719,6 +727,14 @@ impl StreamsState {
+         let buffered = stream.pending.buffered();
+         let finished = stream.ack(frame);
+         self.buffered_data -= buffered - stream.pending.buffered();
++        if stream.window_blocked
++            && stream.is_writable()
++            && stream.max_data > stream.offset()
++            && stream.pending.unacked() < self.stream_send_window
++        {
++            stream.window_blocked = false;
++            self.events.push_back(StreamEvent::Writable { id });
++        }
+         if !finished {
+             // The stream is unfinished or may still need retransmits
+             return;
+@@ -926,6 +942,13 @@ impl StreamsState {
+         self.ensure_remote_streams(dir);
+     }
+ 
++    pub(crate) fn remote_counts(&self, dir: Dir) -> (u64, u64) {
++        (
++            self.next_remote[dir as usize],
++            self.next_reported_remote[dir as usize],
++        )
++    }
++
+     pub(crate) fn max_concurrent(&self, dir: Dir) -> u64 {
+         self.allocated_remote_count[dir as usize]
+     }
+diff --git a/src/crypto/rustls.rs b/src/crypto/rustls.rs
+index b45ad3e..b0887bf 100644
+--- a/src/crypto/rustls.rs
++++ b/src/crypto/rustls.rs
+@@ -12,13 +12,13 @@ use rustls::{
+     self, CipherSuite,
+     client::danger::ServerCertVerifier,
+     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+-    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
++    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version}, // twinx patch (#3702)
+ };
+ #[cfg(feature = "platform-verifier")]
+ use rustls_platform_verifier::BuilderVerifierExt;
+ 
+ use crate::{
+-    ConnectError, ConnectionId, Side, TransportError, TransportErrorCode,
++    ConnectError, ConnectionId, Side, SpaceId, TransportError, TransportErrorCode, // twinx patch (#3702)
+     crypto::{
+         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
+     },
+@@ -103,8 +103,16 @@ impl crypto::Session for TlsSession {
+         self.inner.is_handshaking()
+     }
+ 
+-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+-        self.inner.read_hs(buf).map_err(|e| {
++    // twinx patch (#3702)
++    fn read_handshake(&mut self, buf: &[u8], space: SpaceId) -> Result<bool, TransportError> {
++        // twinx patch (#3702)
++        let space = match space {
++            SpaceId::Initial => Space::Initial,
++            SpaceId::Handshake => Space::Handshake,
++            SpaceId::Data => Space::ApplicationData,
++        };
++        let read = self.inner.read_hs_in_space(buf, space); // twinx patch (#3702)
++        read.map_err(|e| {
+             if let Some(alert) = self.inner.alert() {
+                 TransportError {
+                     code: TransportErrorCode::crypto(alert.into()),
+@@ -583,6 +591,7 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
+     #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
+     let provider = rustls::crypto::aws_lc_rs::default_provider();
+     #[cfg(feature = "rustls-ring")]
++    #[allow(deprecated)] // twinx patch (#3700)
+     let provider = rustls::crypto::ring::default_provider();
+     Arc::new(provider)
+ }
+diff --git a/src/crypto.rs b/src/crypto.rs
+index aebd864..4b17379 100644
+--- a/src/crypto.rs
++++ b/src/crypto.rs
+@@ -13,7 +13,7 @@ use std::{any::Any, str, sync::Arc};
+ use bytes::BytesMut;
+ 
+ use crate::{
+-    ConnectError, Side, TransportError, shared::ConnectionId,
++    ConnectError, Side, SpaceId, TransportError, shared::ConnectionId, // twinx patch (#3702)
+     transport_parameters::TransportParameters,
+ };
+ 
+@@ -60,7 +60,7 @@ pub trait Session: Send + Sync + 'static {
+     /// handshake data is available. Future calls will always return false.
+     ///
+     /// On success, returns `true` iff `self.handshake_data()` has been populated.
+-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
++    fn read_handshake(&mut self, buf: &[u8], space: SpaceId) -> Result<bool, TransportError>; // twinx patch (#3702)
+ 
+     /// The peer's QUIC transport parameters
+     ///
+diff --git a/src/frame.rs b/src/frame.rs
+index 01d9a02..ef0c030 100644
+--- a/src/frame.rs
++++ b/src/frame.rs
+@@ -576,7 +576,11 @@ impl Iter {
+         let ty = self.bytes.get::<FrameType>()?;
+         self.last_ty = Some(ty);
+         Ok(match ty {
+-            FrameType::PADDING => Frame::Padding,
++            FrameType::PADDING => {
++                let run = self.bytes.iter().take_while(|&&byte| byte == 0).count();
++                self.bytes.advance(run);
++                Frame::Padding
++            }
+             FrameType::RESET_STREAM => Frame::ResetStream(ResetStream {
+                 id: self.bytes.get()?,
+                 error_code: self.bytes.get()?,
+@@ -1005,4 +1009,23 @@ mod test {
+         assert_eq!(frames.len(), 1);
+         assert_matches!(&frames[0], Frame::ImmediateAck);
+     }
++
++    #[test]
++    fn a_run_of_padding_is_one_frame() {
++        let mut buf = vec![0; 40];
++        buf.push(1);
++        buf.push(0);
++        buf.push(1);
++        buf.resize(1200, 0);
++        assert_matches!(
++            frames(buf)[..],
++            [
++                Frame::Padding,
++                Frame::Ping,
++                Frame::Padding,
++                Frame::Ping,
++                Frame::Padding
++            ]
++        );
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 5982b69..83fe89c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -78,6 +78,7 @@ mod packet;
+ pub use packet::{
+     ConnectionIdParser, FixedLengthConnectionIdParser, LongType, PacketDecodeError, PartialDecode,
+     ProtectedHeader, ProtectedInitialHeader,
++    SpaceId, // twinx patch (#3702)
+ };
+ 
+ mod shared;
+diff --git a/src/packet.rs b/src/packet.rs
+index b5ef0c4..bca8000 100644
+--- a/src/packet.rs
++++ b/src/packet.rs
+@@ -885,12 +885,16 @@ const KEY_PHASE_BIT: u8 = 0x04;
+ pub enum SpaceId {
+     /// Unprotected packets, used to bootstrap the handshake
+     Initial = 0,
++    /// Handshake packets
++    // twinx patch (#3702)
+     Handshake = 1,
+     /// Application data space, used for 0-RTT and post-handshake/1-RTT packets
+     Data = 2,
+ }
+ 
+ impl SpaceId {
++    /// All packet number spaces, in order
++    // twinx patch (#3702)
+     pub fn iter() -> impl Iterator<Item = Self> {
+         [Self::Initial, Self::Handshake, Self::Data].iter().cloned()
+     }
+diff --git a/src/tests/mod.rs b/src/tests/mod.rs
+index 0d39a96..071749b 100644
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -1695,6 +1695,34 @@ fn migration() {
+     );
+ }
+ 
++#[test]
++fn stream_opened_by_migrating_packet_keeps_old_address() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    let (client_ch, server_ch) = pair.connect();
++    pair.drive();
++    let old_addr = pair.client.addr;
++
++    pair.client.addr = SocketAddr::new(
++        Ipv4Addr::new(127, 0, 0, 1).into(),
++        CLIENT_PORTS.lock().unwrap().next().unwrap(),
++    );
++    let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
++    pair.client_send(client_ch, s).write(b"hello").unwrap();
++    pair.drive();
++    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(id) if id == s);
++    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old_addr);
++
++    let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
++    pair.client_send(client_ch, s).write(b"hello").unwrap();
++    pair.drive();
++    assert_matches!(pair.server_streams(server_ch).accept(Dir::Bi), Some(id) if id == s);
++    assert_eq!(
++        pair.server_conn_mut(server_ch).remote_address(),
++        pair.client.addr
++    );
++}
++
+ fn test_flow_control(config: TransportConfig, window_size: usize) {
+     let _guard = subscribe();
+     let mut pair = Pair::new(
+@@ -2030,6 +2058,18 @@ fn cid_retirement() {
+     );
+ }
+ 
++#[test]
++fn server_keeps_initial_remote_cid() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    let (client_ch, server_ch) = pair.connect();
++    pair.drive();
++    pair.client_conn_mut(client_ch).ping();
++    pair.drive();
++    assert!(!pair.server_conn_mut(server_ch).is_closed());
++    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
++}
++
+ #[test]
+ fn finish_stream_flow_control_reordered() {
+     let _guard = subscribe();
+@@ -4182,6 +4222,7 @@ fn path_changes_unblock_oversized_datagrams() {
+ 
+         pair.mtu = 1200;
+         if migrate {
++            let old_addr = pair.client.addr;
+             pair.client
+                 .addr
+                 .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+@@ -4199,10 +4240,9 @@ fn path_changes_unblock_oversized_datagrams() {
+                 assert_eq!(ch, server_ch);
+                 pair.server_conn_mut(ch).handle_event(event);
+             }
+-            assert_eq!(
+-                pair.server_conn_mut(server_ch).remote_address(),
+-                pair.client.addr
+-            );
++            // twinx patch (#906): the new path is not validated yet, so the old address is
++            // reported.
++            assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old_addr);
+         } else {
+             let now = pair.time;
+             pair.server_conn_mut(server_ch).path_changed(now);
+@@ -4386,3 +4426,104 @@ fn preferred_address() {
+     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+     pair.connect();
+ }
++
++#[test]
++fn generated_loss_and_reordering() {
++    use rand::{RngExt, SeedableRng, rngs::StdRng};
++    let _guard = subscribe();
++    const SIZE: usize = 150_000;
++    let mut lost = 0;
++    for seed in 0..40u8 {
++        let mut rng = StdRng::seed_from_u64(seed.into());
++        let endpoint = |server| Endpoint::new(Default::default(), server, true, Some([seed; 32]));
++        let mut pair =
++            Pair::new_from_endpoint(endpoint(None), endpoint(Some(Arc::new(server_config()))));
++        pair.latency = Duration::from_millis(rng.random_range(1..60));
++        let start = pair.time;
++        let (drops, swaps) = (rng.random_range(0..15), rng.random_range(0..30));
++        let client_ch = pair.begin_connect(client_config());
++        let (mut server_ch, mut stream) = (None, None);
++        let (mut written, mut got) = (0, 0);
++        for _ in 0..20_000 {
++            pair.drive_client();
++            pair.drive_server();
++            for end in [&mut pair.client, &mut pair.server] {
++                let now = pair.time;
++                let fresh = end.inbound.partition_point(|(at, ..)| *at < now + pair.latency);
++                let mut kept = end.inbound.split_off(fresh);
++                kept.retain(|_| rng.random_range(0..100) >= drops);
++                for i in 1..kept.len() {
++                    if rng.random_range(0..100) < swaps {
++                        let j = rng.random_range(0..i);
++                        kept.swap(i, j);
++                    }
++                }
++                end.inbound.extend(kept);
++            }
++            if server_ch.is_none() {
++                server_ch = pair.server.connections.keys().next().copied();
++            }
++            if let Some(ch) = server_ch {
++                let conn = pair.server_conn_mut(ch);
++                if stream.is_none() && !conn.is_handshaking() {
++                    stream = conn.streams().open(Dir::Uni);
++                }
++                if let Some(id) = stream.filter(|_| written < SIZE) {
++                    let data: Vec<u8> = (written..SIZE).map(|i| (i % 251) as u8).collect();
++                    written += conn.send_stream(id).write(&data).unwrap_or(0);
++                    if written == SIZE {
++                        conn.send_stream(id).finish().unwrap();
++                    }
++                }
++            }
++            if let Some(id) = stream {
++                let mut recv = pair.client_recv(client_ch, id);
++                if let Ok(mut chunks) = recv.read(true) {
++                    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
++                        for byte in &chunk.bytes[..] {
++                            assert_eq!(*byte, (got % 251) as u8);
++                            got += 1;
++                        }
++                    }
++                    let _ = chunks.finalize();
++                };
++            }
++            let acked = server_ch.is_some_and(|ch| pair.server_conn_mut(ch).bytes_in_flight() == 0);
++            if got == SIZE && acked {
++                break;
++            }
++            let next = [&pair.client, &pair.server].map(|end| end.next_wakeup());
++            let next = next.into_iter().flatten().min().unwrap();
++            pair.time = pair.time.max(next);
++        }
++        assert_eq!(got, SIZE, "seed {seed}");
++        let conn = pair.server_conn_mut(server_ch.unwrap());
++        assert_eq!(conn.bytes_in_flight(), 0, "seed {seed}");
++        lost += conn.stats().path.lost_packets;
++        assert!(pair.time > start);
++    }
++    assert!(lost > 100, "{lost}");
++}
++
++#[test]
++fn loss_timer_is_set_when_amplification_limit_is_reached() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    pair.begin_connect(client_config());
++    pair.drive_client();
++    let mut sent = 0;
++    loop {
++        pair.drive_server();
++        pair.client.inbound.clear();
++        let conn = pair.server.connections.values_mut().next().unwrap();
++        let bytes = conn.stats().udp_tx.bytes;
++        if bytes == sent {
++            break;
++        }
++        sent = bytes;
++        let timeout = conn.poll_timeout().unwrap();
++        assert!(timeout < pair.time + Duration::from_secs(20), "after {sent} bytes");
++        pair.time = timeout;
++    }
++    assert!(sent >= 3 * 1200);
++}
+diff --git a/src/tests/token.rs b/src/tests/token.rs
+index d64bd6e..5b9ae75 100644
+--- a/src/tests/token.rs
++++ b/src/tests/token.rs
+@@ -185,6 +185,24 @@ fn retry_token_expired() {
+     assert_eq!(pair.server.known_cids(), 0);
+ }
+ 
++// twinx patch (#906): a token the server cannot decrypt closes the connection with
++// INVALID_TOKEN, as nginx does, instead of being taken as no token.
++#[test]
++fn undecryptable_token() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    let config = client_config();
++    config.token_store.insert("localhost", vec![0; 64].into());
++    let client_ch = pair.begin_connect(config);
++    pair.drive();
++    assert_matches!(
++        pair.client_conn_mut(client_ch).poll(),
++        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) })
++        if err.error_code == TransportErrorCode::INVALID_TOKEN
++    );
++    assert_eq!(pair.server.known_connections(), 0);
++}
++
+ #[test]
+ fn use_token() {
+     let _guard = subscribe();
+diff --git a/src/token.rs b/src/token.rs
+index d071321..0011e23 100644
+--- a/src/token.rs
++++ b/src/token.rs
+@@ -138,8 +138,10 @@ impl IncomingToken {
+         //
+         // > If the token is invalid, then the server SHOULD proceed as if the client did not have
+         // > a validated address, including potentially sending a Retry packet.
++        // twinx patch (#906): a token that cannot be decrypted is refused with INVALID_TOKEN, as
++        // nginx does, instead of being taken as no token.
+         let Some(retry) = Token::decode(&*server_config.token_key, &header.token) else {
+-            return Ok(unvalidated);
++            return Err(InvalidRetryTokenError);
+         };
+ 
+         // Validate token, then convert into Self

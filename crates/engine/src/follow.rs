@@ -173,7 +173,11 @@ fn passed_uri<K: Kind>(out: &Followed<K>, prefix: &str, env: &impl Env, going: &
     let (uri, args) = (env.uri(), env.args());
     let escaped = crate::script::escape_uri;
     Some(match &pass.uri {
-        Some(to) if going.valid => format!("{to}{}{args}", escaped(uri.get(prefix.len()..).unwrap_or_default())),
+        Some(to) if going.valid => {
+            let rest = uri.get(prefix.len()..).unwrap_or_default();
+            let as_sent = !env.internal() && !env.rewritten() && !crate::script::has_escape(&env.request_uri());
+            if as_sent { format!("{to}{rest}{args}") } else { format!("{to}{}{args}", escaped(rest)) }
+        }
         _ if env.rewritten() => format!("{}{args}", escaped(&uri)),
         _ => env.request_uri().into_owned(),
     })
@@ -562,6 +566,7 @@ mod tests {
         for (target, uri) in [
             ("/b/x", "/c/x"), ("/a/x", "/c/x"), ("/a/x%20y?q=1", "/c/x%20y?q=1"), ("/k/x", "/b/x"), ("/s/x", "/b/x"),
             ("/t/y", "/c/x"), ("/e/y", "/c/x"), ("/f/x", "/c/x"), ("/g/x", "/f/x"), ("/n/x%20y?", "/n/x%20y?"), ("/m/x%20y?q", "/n/x%20y?q"), ("/v/x", "unevaluated"),
+            ("/b/{x}?{=%7D", "/c/{x}?{=%7D"), ("/b/%20{x}", "/c/%20%7Bx%7D"), ("/a/{x}", "/c/%7Bx%7D"), ("/e/{x}", "/c/x"),
         ] {
             assert_eq!(sent(target, files.clone()).as_deref(), Some(uri), "{target}");
         }
