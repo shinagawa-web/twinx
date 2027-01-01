@@ -1,0 +1,3 @@
+{
+  "x-peer": "p2c takes the server with fewer requests of two chosen at random, nginx the one with the fewest of all"
+}

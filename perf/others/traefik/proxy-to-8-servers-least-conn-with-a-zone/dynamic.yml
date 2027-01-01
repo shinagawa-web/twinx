@@ -1,0 +1,36 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - headers
+      service: backend
+  middlewares:
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        strategy: p2c
+        servers:
+        - url: http://127.0.0.1:8101
+        - url: http://127.0.0.1:8102
+        - url: http://127.0.0.1:8103
+        - url: http://127.0.0.1:8104
+        - url: http://127.0.0.1:8105
+        - url: http://127.0.0.1:8106
+        - url: http://127.0.0.1:8107
+        - url: http://127.0.0.1:8108
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 256
