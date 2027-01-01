@@ -5264,7 +5264,7 @@ fn expire(level: &Level, r: &Request, resp: &mut Response, added: bool) {
 
 fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, subbing: Option<bool>) {
     let uncharset = subbing.map(|streamed| (resp.ctype.clone(), streamed));
-    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, resp, to); }
+    let table = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).and_then(|to| set_charset(level, r, resp, to));
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
     add_headers(level, r, resp, added, true);
     if level.userid.enable >= crate::userid::Enable::V1 {
@@ -5273,6 +5273,7 @@ fn header_filters(level: &Level, r: &Request, resp: &mut Response, added: bool, 
         resp.headers.extend(cookie.into_iter().map(field));
     }
     if let Some((ctype, streamed)) = uncharset { sub_filter(level, r, resp, ctype, streamed); }
+    if let Some(table) = table { recharset(resp, table); }
 }
 
 type Answered<'a> = (Box<Response>, &'a Level, Option<Box<Request>>);
@@ -7138,16 +7139,19 @@ fn charset_from(level: &Level, r: &Request, ctype: &str, to: &str) -> Option<Str
     crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(to))
 }
 
-fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
+fn set_charset<'a>(level: &'a Level, r: &Request, resp: &mut Response, to: String) -> Option<&'a [u8; 256]> {
     let ctype = resp.ctype.as_deref().unwrap_or_default();
     let from = charset_from(level, r, ctype, &to);
     let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
-    if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
+    if let Some(Err(from)) = table { error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")); return None }
     let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
-    if coded && table.is_some() { return }
+    if coded && table.is_some() { return None }
     let mime = crate::charset::mime(ctype).to_ascii_lowercase();
     resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
-    let Some(Ok(table)) = table else { return };
+    table.and_then(Result::ok)
+}
+
+fn recharset(resp: &mut Response, table: &[u8; 256]) {
     if resp.rest.is_some() || resp.file.is_some() || resp.slices.is_some() { return code_with(resp, Coder::recode(table)) }
     (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None);
 }
@@ -16512,7 +16516,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             let level = location(s, &r.uri).1;
             let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers: headers.into_iter().map(field).collect(), ..Response::default() };
-            if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
+            if let Some(table) = destination(level, &r, ctype).and_then(|to| set_charset(level, &r, &mut resp, to)) { recharset(&mut resp, table); }
             (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
         };
         assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));
