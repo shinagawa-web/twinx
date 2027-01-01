@@ -281,7 +281,14 @@ jobs:
 
   publish:
     needs: [release-tag, build, engine-wasm, image-check, nginx-minors]
-    if: ${{ !failure() && !cancelled() && !inputs.dry_run }}
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && needs.release-tag.result == 'success'
+      && needs.build.result == 'success'
+      && needs.engine-wasm.result == 'success'
+      && needs.image-check.result == 'success'
+      && (needs.nginx-minors.result == 'success'
+      || (needs.nginx-minors.result == 'skipped' && needs.release-tag.outputs.new == 'false')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -1954,6 +1954,40 @@ class VendoredAdvisories(unittest.TestCase):
         self.assertLess(job.index("actions/checkout@"), job.index("python3 harness/vendored_advisories.py"))
 
 
+class ReleasePublish(unittest.TestCase):
+    NEEDS = ("release-tag", "build", "engine-wasm", "image-check", "nginx-minors")
+
+    def condition(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "release.yml").read_text()
+        job = workflow.split("\n  publish:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertIn(f"    needs: [{', '.join(self.NEEDS)}]\n", job)
+        return " ".join(re.search(r"^    if: (?:>-\s+)?\$\{\{(.*?)\}\}$", job, re.M | re.S)[1].split())
+
+    def runs(self, new="true", dry_run=False, cancelled=False, **results):
+        results = {name: results.get(name.replace("-", "_"), "success") for name in self.NEEDS}
+        text = re.sub(r"needs\.([\w-]+)\.result", lambda m: repr(results[m[1]]), self.condition())
+        text = text.replace("needs.release-tag.outputs.new", repr(new)).replace("inputs.dry_run", repr(dry_run))
+        text = text.replace("cancelled()", repr(cancelled)).replace("failure()", repr("failure" in results.values()))
+        return eval(re.sub(r"!(?!=)", " not ", text).replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+
+    def test_only_when_every_needed_job_succeeded(self):
+        self.assertTrue(self.runs())
+        for name in self.NEEDS:
+            for result in ("failure", "cancelled", "skipped"):
+                with self.subTest(job=name, result=result):
+                    self.assertFalse(self.runs(**{name.replace("-", "_"): result}))
+
+    def test_an_existing_tag_skips_only_the_minors(self):
+        self.assertTrue(self.runs(new="false", nginx_minors="skipped"))
+        for result in ("failure", "cancelled"):
+            self.assertFalse(self.runs(new="false", nginx_minors=result))
+        self.assertFalse(self.runs(new="false", nginx_minors="skipped", image_check="skipped"))
+
+    def test_not_in_a_dry_run_or_a_cancelled_run(self):
+        self.assertFalse(self.runs(dry_run=True))
+        self.assertFalse(self.runs(cancelled=True))
+
+
 class ReleaseCounts(unittest.TestCase):
     def failing(self, nginx, twinx, planned=None):
         def result(states):
