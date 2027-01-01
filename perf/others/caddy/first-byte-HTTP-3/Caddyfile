@@ -1,0 +1,21 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	default_sni localhost
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+https://:@port@ {
+	bind 127.0.0.1
+	tls /work/c.pem /work/k.pem
+	handle /return {
+		respond "ok
+" 200
+	}
+	handle {
+		respond 404
+	}
+}
