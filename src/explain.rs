@@ -1323,6 +1323,9 @@ mod tests {
     #[test]
     fn says_the_uri_proxy_pass_sends_without_a_uri_part() {
         assert_eq!(proxied("location /a/ { proxy_pass http://127.0.0.1:9000; }", "http://127.0.0.1:8080/a/b%20c?x=1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /a/b%20c?x=1"]);
+        for (path, uri) in [("{x}", "{x}"), ("%7Bx%7D", "%7Bx%7D"), ("%41{x}", "A%7Bx%7D")] {
+            assert_eq!(proxied("location /a/ { proxy_pass http://127.0.0.1:9000/c/; }", &format!("http://127.0.0.1:8080/a/{path}"))[1], format!("uri t:4 /c/{uri}"));
+        }
         let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation /a/ { proxy_pass http://u; }\n}";
         assert_eq!(explained(conf, "GET", "http://127.0.0.1:8080/x/../a/b", &[])[2..4], ["upstream t:5 http://u", "uri t:5 /x/../a/b"]);
     }

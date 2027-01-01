@@ -8088,7 +8088,8 @@ impl<'a> From<&'a PlainPass> for Pass<'a> {
 
 pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
     let Some(url) = p.url else {
-        let rest = || escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
+        let as_sent = || !r.internal() && r.shared.unparsed.get().is_none() && !twinx_engine::script::has_escape(&r.target);
+        let rest = || { let rest = r.uri.get(prefix.len()..).unwrap_or_default(); if as_sent() { rest.to_string() } else { escape_uri(rest) } };
         return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{}{}", rest(), args(r))), p.ssl));
     };
     let url = url.render(r, &Sent::default());
