@@ -1,0 +1,3 @@
+{
+  "x-requests": "the count of requests on the connection: the check asks nginx once more than the others before it compares"
+}
