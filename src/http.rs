@@ -17123,6 +17123,30 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn a_compressed_file_is_kept_and_used_for_the_same_settings() {
+        let _busy = serving_on();
+        let dir = files("kept-gzip");
+        let locations: String = [("postpone", "postpone_gzipping 100"), ("direct", "gzip_no_buffer on"), ("buffers", "gzip_buffers 4 8k"), ("level", "gzip_comp_level 5")]
+            .map(|(path, line)| format!("location /{path} {{ alias {}/f; {line}; }}", dir.display())).concat();
+        let http = serves_files(&dir, &format!("gzip on; gzip_types *; {locations}"));
+        for data in [letters(20_000), letters(30_000)] {
+            std::fs::write(dir.join("f"), &data).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            for path in ["/f", "/postpone", "/buffers", "/direct", "/level"] {
+                for used in [0, 1, 1] {
+                    crate::kept::USED.set(0);
+                    let (head, body, _) = parted(&block_on(received(&http, &format!("GET {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n"))));
+                    let mut plain = Vec::new();
+                    flate2::read::GzDecoder::new(body.as_slice()).read_to_end(&mut plain).unwrap();
+                    assert!(head.contains("\r\nContent-Encoding: gzip\r\n") && plain == data, "{path} {head}");
+                    assert_eq!(crate::kept::USED.get(), used, "{path} {}", data.len());
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn parts_of_files_are_sent() {
         let _busy = serving_on();
         let (dir, data) = (files("parts"), letters(100_000));

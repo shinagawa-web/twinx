@@ -70,8 +70,14 @@ struct Kept { map: HashMap<Key, (Arc<Vec<u8>>, u64)>, order: BTreeMap<u64, Key>,
 thread_local! { static KEPT: RefCell<Kept> = RefCell::default(); }
 
 pub fn find(key: &Key) -> Option<Arc<Vec<u8>>> {
-    KEPT.with_borrow_mut(|kept| kept.find(key))
+    let found = KEPT.with_borrow_mut(|kept| kept.find(key));
+    #[cfg(test)]
+    USED.set(USED.get() + found.is_some() as u32);
+    found
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static USED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
 
 impl Kept {
     fn find(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
@@ -114,5 +120,72 @@ mod tests {
         kept.insert(key(16), one.clone());
         assert_eq!((kept.size, kept.map.len(), kept.order.len()), (ALL, 16, 16));
         assert!(kept.find(&key(0)).is_some() && kept.find(&key(1)).is_none() && kept.find(&key(2)).is_some());
+    }
+
+    fn file(name: &str) -> (std::path::PathBuf, std::fs::File) {
+        let path = std::env::temp_dir().join(format!("twinx-kept-{name}-{}", std::process::id()));
+        std::fs::write(&path, "abc").unwrap();
+        (path.clone(), std::fs::File::open(path).unwrap())
+    }
+
+    fn settled_key(file: &std::fs::File) -> Key {
+        let state = State::of(&file.metadata().unwrap());
+        while !state.settled() { std::thread::sleep(SETTLED); }
+        Key { state, deflate: (1, 15, 8), shape: (0, false, (0, 0)) }
+    }
+
+    fn filled(key: Key, file: &std::fs::File, parts: &[usize]) -> Option<usize> {
+        let mut keep = Keep::default();
+        keep.begin(key);
+        for &len in parts { keep.add(&vec![0; len]); }
+        let out = keep.end(file).map(|out| out.len());
+        assert_eq!(find(&key).map(|out| out.len()), out);
+        out
+    }
+
+    #[test]
+    fn a_file_that_has_only_just_changed_is_not_settled() {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        for (ago, whole, settled) in [(1, false, true), (0, true, false), (4, true, true), (-60, false, false), (-60, true, false)] {
+            let changed = (now.as_secs() as i64 - ago, if whole { 0 } else { now.subsec_nanos().max(1).into() });
+            let state = State { device: 1, inode: 1, size: 1, modified: (0, 0), changed };
+            let mut keep = Keep::default();
+            keep.begin(Key { state, deflate: (1, 15, 8), shape: (0, false, (0, 0)) });
+            assert_eq!((state.settled(), keep.filling.is_some()), (settled, settled), "{ago} {whole}");
+        }
+    }
+
+    #[test]
+    fn a_result_is_not_kept_when_the_file_changes_meanwhile() {
+        let (path, file) = file("still");
+        let key = settled_key(&file);
+        assert!(key.state.still(&file));
+        assert_eq!(filled(key, &file, &[3]), Some(3));
+        let key = Key { deflate: (2, 15, 8), ..key };
+        std::fs::write(&path, "abcd").unwrap();
+        assert!(!key.state.still(&file));
+        assert_eq!(filled(key, &file, &[3]), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_result_past_one_mebibyte_is_not_kept() {
+        let (path, file) = file("limit");
+        let key = settled_key(&file);
+        for (level, parts, kept) in [(1, &[ONE][..], Some(ONE)), (2, &[ONE + 1], None), (3, &[ONE - 1, 1], Some(ONE)), (4, &[ONE, 1], None), (5, &[ONE, 1, 5], None)] {
+            assert_eq!(filled(Key { deflate: (level, 15, 8), ..key }, &file, parts), kept, "{parts:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_result_is_found_only_for_the_same_file_and_the_same_settings() {
+        let (path, file) = file("key");
+        let key = settled_key(&file);
+        filled(key, &file, &[3]).unwrap();
+        for other in [Key { shape: (1, false, (0, 0)), ..key }, Key { shape: (0, true, (0, 0)), ..key }, Key { shape: (0, false, (1, 0)), ..key }, Key { shape: (0, false, (0, 1)), ..key }, Key { deflate: (2, 15, 8), ..key }, Key { state: State { inode: key.state.inode + 1, ..key.state }, ..key }] {
+            assert!(find(&other).is_none(), "{other:?}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
