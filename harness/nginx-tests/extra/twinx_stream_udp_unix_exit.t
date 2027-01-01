@@ -69,6 +69,8 @@ kill 'QUIT', $new;
 ok(wait_for(sub { !-e "$d/nginx.pid" }), 'new binary ends after the old one');
 ok(!-e "$d/udp.sock", 'file is gone with the last binary');
 
+undef $t;
+
 sub conf {
 	my ($main) = @_;
 	$t->write_file_expand('nginx.conf', <<"EOF");
