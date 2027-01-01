@@ -1,0 +1,393 @@
+overload_manager:
+  resource_monitors:
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+      max_active_downstream_connections: 8192
+
+stats_config:
+  stats_matcher:
+    reject_all: true
+
+static_resources:
+  listeners:
+  - name: main
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: @port@
+    per_connection_buffer_limit_bytes: 32768
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: main
+          use_remote_address: true
+          skip_xff_append: true
+          generate_request_id: false
+          normalize_path: true
+          merge_slashes: true
+          common_http_protocol_options:
+            headers_with_underscores_action: DROP_HEADER
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              dynamic_stats: false
+              suppress_envoy_headers: true
+          route_config:
+            virtual_hosts:
+            - name: main
+              domains: ["*"]
+              routes:
+              - match:
+                  safe_regex:
+                    regex: '/r0/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 0\n"
+              - match:
+                  safe_regex:
+                    regex: '/r1/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 1\n"
+              - match:
+                  safe_regex:
+                    regex: '/r2/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 2\n"
+              - match:
+                  safe_regex:
+                    regex: '/r3/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 3\n"
+              - match:
+                  safe_regex:
+                    regex: '/r4/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 4\n"
+              - match:
+                  safe_regex:
+                    regex: '/r5/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 5\n"
+              - match:
+                  safe_regex:
+                    regex: '/r6/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 6\n"
+              - match:
+                  safe_regex:
+                    regex: '/r7/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 7\n"
+              - match:
+                  safe_regex:
+                    regex: '/r8/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 8\n"
+              - match:
+                  safe_regex:
+                    regex: '/r9/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 9\n"
+              - match:
+                  safe_regex:
+                    regex: '/r10/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 10\n"
+              - match:
+                  safe_regex:
+                    regex: '/r11/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 11\n"
+              - match:
+                  safe_regex:
+                    regex: '/r12/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 12\n"
+              - match:
+                  safe_regex:
+                    regex: '/r13/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 13\n"
+              - match:
+                  safe_regex:
+                    regex: '/r14/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 14\n"
+              - match:
+                  safe_regex:
+                    regex: '/r15/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 15\n"
+              - match:
+                  safe_regex:
+                    regex: '/r16/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 16\n"
+              - match:
+                  safe_regex:
+                    regex: '/r17/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 17\n"
+              - match:
+                  safe_regex:
+                    regex: '/r18/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 18\n"
+              - match:
+                  safe_regex:
+                    regex: '/r19/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 19\n"
+              - match:
+                  safe_regex:
+                    regex: '/r20/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 20\n"
+              - match:
+                  safe_regex:
+                    regex: '/r21/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 21\n"
+              - match:
+                  safe_regex:
+                    regex: '/r22/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 22\n"
+              - match:
+                  safe_regex:
+                    regex: '/r23/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 23\n"
+              - match:
+                  safe_regex:
+                    regex: '/r24/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 24\n"
+              - match:
+                  safe_regex:
+                    regex: '/r25/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 25\n"
+              - match:
+                  safe_regex:
+                    regex: '/r26/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 26\n"
+              - match:
+                  safe_regex:
+                    regex: '/r27/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 27\n"
+              - match:
+                  safe_regex:
+                    regex: '/r28/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 28\n"
+              - match:
+                  safe_regex:
+                    regex: '/r29/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 29\n"
+              - match:
+                  safe_regex:
+                    regex: '/r30/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 30\n"
+              - match:
+                  safe_regex:
+                    regex: '/r31/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 31\n"
+              - match:
+                  safe_regex:
+                    regex: '/r32/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 32\n"
+              - match:
+                  safe_regex:
+                    regex: '/r33/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 33\n"
+              - match:
+                  safe_regex:
+                    regex: '/r34/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 34\n"
+              - match:
+                  safe_regex:
+                    regex: '/r35/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 35\n"
+              - match:
+                  safe_regex:
+                    regex: '/r36/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 36\n"
+              - match:
+                  safe_regex:
+                    regex: '/r37/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 37\n"
+              - match:
+                  safe_regex:
+                    regex: '/r38/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 38\n"
+              - match:
+                  safe_regex:
+                    regex: '/r39/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 39\n"
+              - match:
+                  safe_regex:
+                    regex: '/r40/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 40\n"
+              - match:
+                  safe_regex:
+                    regex: '/r41/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 41\n"
+              - match:
+                  safe_regex:
+                    regex: '/r42/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 42\n"
+              - match:
+                  safe_regex:
+                    regex: '/r43/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 43\n"
+              - match:
+                  safe_regex:
+                    regex: '/r44/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 44\n"
+              - match:
+                  safe_regex:
+                    regex: '/r45/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 45\n"
+              - match:
+                  safe_regex:
+                    regex: '/r46/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 46\n"
+              - match:
+                  safe_regex:
+                    regex: '/r47/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 47\n"
+              - match:
+                  safe_regex:
+                    regex: '/r48/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 48\n"
+              - match:
+                  safe_regex:
+                    regex: '/r49/.*'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok 49\n"

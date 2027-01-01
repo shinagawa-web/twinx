@@ -1,0 +1,1050 @@
+overload_manager:
+  resource_monitors:
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+      max_active_downstream_connections: 8192
+
+stats_config:
+  stats_matcher:
+    reject_all: true
+
+static_resources:
+  listeners:
+  - name: main
+    address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: @port@
+    per_connection_buffer_limit_bytes: 32768
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: main
+          use_remote_address: true
+          skip_xff_append: true
+          generate_request_id: false
+          normalize_path: true
+          merge_slashes: true
+          common_http_protocol_options:
+            headers_with_underscores_action: DROP_HEADER
+          strip_any_host_port: true
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              dynamic_stats: false
+              suppress_envoy_headers: true
+          route_config:
+            virtual_hosts:
+            - name: w0
+              domains: ["*.w0.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 0\n"
+            - name: w1
+              domains: ["*.w1.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 1\n"
+            - name: w2
+              domains: ["*.w2.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 2\n"
+            - name: w3
+              domains: ["*.w3.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 3\n"
+            - name: w4
+              domains: ["*.w4.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 4\n"
+            - name: w5
+              domains: ["*.w5.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 5\n"
+            - name: w6
+              domains: ["*.w6.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 6\n"
+            - name: w7
+              domains: ["*.w7.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 7\n"
+            - name: w8
+              domains: ["*.w8.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 8\n"
+            - name: w9
+              domains: ["*.w9.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 9\n"
+            - name: w10
+              domains: ["*.w10.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 10\n"
+            - name: w11
+              domains: ["*.w11.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 11\n"
+            - name: w12
+              domains: ["*.w12.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 12\n"
+            - name: w13
+              domains: ["*.w13.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 13\n"
+            - name: w14
+              domains: ["*.w14.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 14\n"
+            - name: w15
+              domains: ["*.w15.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 15\n"
+            - name: w16
+              domains: ["*.w16.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 16\n"
+            - name: w17
+              domains: ["*.w17.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 17\n"
+            - name: w18
+              domains: ["*.w18.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 18\n"
+            - name: w19
+              domains: ["*.w19.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 19\n"
+            - name: w20
+              domains: ["*.w20.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 20\n"
+            - name: w21
+              domains: ["*.w21.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 21\n"
+            - name: w22
+              domains: ["*.w22.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 22\n"
+            - name: w23
+              domains: ["*.w23.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 23\n"
+            - name: w24
+              domains: ["*.w24.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 24\n"
+            - name: w25
+              domains: ["*.w25.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 25\n"
+            - name: w26
+              domains: ["*.w26.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 26\n"
+            - name: w27
+              domains: ["*.w27.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 27\n"
+            - name: w28
+              domains: ["*.w28.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 28\n"
+            - name: w29
+              domains: ["*.w29.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 29\n"
+            - name: w30
+              domains: ["*.w30.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 30\n"
+            - name: w31
+              domains: ["*.w31.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 31\n"
+            - name: w32
+              domains: ["*.w32.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 32\n"
+            - name: w33
+              domains: ["*.w33.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 33\n"
+            - name: w34
+              domains: ["*.w34.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 34\n"
+            - name: w35
+              domains: ["*.w35.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 35\n"
+            - name: w36
+              domains: ["*.w36.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 36\n"
+            - name: w37
+              domains: ["*.w37.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 37\n"
+            - name: w38
+              domains: ["*.w38.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 38\n"
+            - name: w39
+              domains: ["*.w39.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 39\n"
+            - name: w40
+              domains: ["*.w40.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 40\n"
+            - name: w41
+              domains: ["*.w41.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 41\n"
+            - name: w42
+              domains: ["*.w42.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 42\n"
+            - name: w43
+              domains: ["*.w43.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 43\n"
+            - name: w44
+              domains: ["*.w44.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 44\n"
+            - name: w45
+              domains: ["*.w45.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 45\n"
+            - name: w46
+              domains: ["*.w46.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 46\n"
+            - name: w47
+              domains: ["*.w47.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 47\n"
+            - name: w48
+              domains: ["*.w48.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 48\n"
+            - name: w49
+              domains: ["*.w49.test"]
+              routes:
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "w 49\n"
+            - name: main
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a0\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 0\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a1\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 1\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a2\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 2\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a3\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 3\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a4\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 4\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a5\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 5\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a6\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 6\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a7\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 7\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a8\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 8\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a9\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 9\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a10\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 10\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a11\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 11\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a12\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 12\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a13\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 13\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a14\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 14\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a15\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 15\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a16\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 16\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a17\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 17\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a18\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 18\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a19\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 19\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a20\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 20\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a21\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 21\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a22\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 22\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a23\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 23\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a24\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 24\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a25\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 25\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a26\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 26\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a27\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 27\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a28\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 28\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a29\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 29\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a30\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 30\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a31\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 31\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a32\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 32\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a33\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 33\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a34\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 34\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a35\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 35\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a36\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 36\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a37\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 37\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a38\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 38\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a39\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 39\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a40\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 40\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a41\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 41\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a42\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 42\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a43\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 43\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a44\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 44\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a45\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 45\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a46\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 46\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a47\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 47\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a48\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 48\n"
+              - match:
+                  prefix: /
+                  headers:
+                  - name: ":authority"
+                    string_match:
+                      safe_regex:
+                        regex: '(?i)a49\.r\.test'
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "r 49\n"
+              - match:
+                  prefix: /
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "ok\n"
