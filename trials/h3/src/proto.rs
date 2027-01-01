@@ -20,6 +20,7 @@ use crate::udp::{self, MAX_RUN, Receiver, Sender};
 
 const ID: usize = 8;
 const DATAGRAM: usize = 1452;
+const SEGMENTS: usize = if cfg!(feature = "gso") { MAX_RUN / DATAGRAM } else { 1 };
 const STREAM_WINDOW: u32 = 64 << 10;
 const BIDI_STREAMS: u32 = 128;
 const UNI_STREAMS: u32 = 3;
@@ -229,7 +230,7 @@ impl Server {
         conn.drive(&self.answers, &mut self.scratch);
         loop {
             let mut out = self.sender.buffer(&self.udp);
-            match conn.quic.poll_transmit(now, MAX_RUN / DATAGRAM, &mut out) {
+            match conn.quic.poll_transmit(now, SEGMENTS, &mut out) {
                 Some(t) => {
                     if let SocketAddr::V4(to) = t.destination {
                         self.sender.push(to, out, t.segment_size);

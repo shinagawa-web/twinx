@@ -9,18 +9,21 @@ publish = false
 [dependencies]
 bytes = "1"
 libc = { version = "0.2", optional = true }
+quic-drive = { path = "../../crates/quic-drive", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "time"] }
 
 [features]
+drive = ["dep:quic-drive"]
 gso = []
 proto = ["dep:libc"]
 
 [patch.crates-io]
 quinn = { path = "../../vendor/quinn" }
 quinn-proto = { path = "../../vendor/quinn-proto" }
+rustls = { path = "../../vendor/rustls" }
 
 [profile.release]
 codegen-units = 1

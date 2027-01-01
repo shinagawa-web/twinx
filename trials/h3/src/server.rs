@@ -7,15 +7,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Connection, Endpoint, EndpointConfig, Incoming, RecvStream, SendStream, ServerConfig, TransportConfig, VarInt};
-use quinn_proto::RandomConnectionIdGenerator;
+use quinn_proto::crypto::rustls::QuicServerConfig;
+use quinn_proto::{EndpointConfig, RandomConnectionIdGenerator, ServerConfig, TransportConfig, VarInt};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::answer::{Answers, Source, What};
+use crate::pass::{begin, spawn_local};
 use crate::request::{self, Parsed};
-use crate::runtime::{self, Passes, begin, spawn_local};
+use crate::runtime::{self, Connection, Endpoint, Incoming, RecvStream, SendStream};
 
 const ID: usize = 8;
 const STREAM_WINDOW: u32 = 64 << 10;
@@ -149,7 +149,7 @@ async fn listen(addr: SocketAddrV4, server: ServerConfig, root: String) -> io::R
     let mut ends = EndpointConfig::default();
     ends.cid_generator(|| Box::new(RandomConnectionIdGenerator::new(ID)));
     ends.max_udp_payload_size(65527).map_err(io::Error::other)?;
-    let endpoint = Endpoint::new_with_abstract_socket(ends, Some(server), runtime::wrap(udp)?, Arc::new(Passes))?;
+    let endpoint = runtime::endpoint(ends, server, udp)?;
     let shared = Shared { answers: RefCell::new(Answers::new(second(), &root)?), scratch: RefCell::default() };
     spawn_local(accept(endpoint, Rc::new(shared)));
     loop {

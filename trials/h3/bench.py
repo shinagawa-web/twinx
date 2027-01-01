@@ -1,4 +1,4 @@
-import json, os, re, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time
 
 SERVER_CPU, LOAD_CPUS, LOAD_THREADS = "0", "1-3", "3"
 LOADS = {"1m": ("/static/1m.bin", 8, 1 << 20), "4k": ("/static/4k.bin", 32, 4096), "text": ("/return", 32, 3)}
@@ -26,11 +26,26 @@ http {{
 CALLS = ["sendmsg", "sendmmsg", "recvmsg", "recvmmsg", "epoll_wait", "poll", "pread64", "read"]
 
 
+MODES = {"async": [], "proto": ["proto"], "drive": ["drive"]}
+
+
+def build(name):
+    mode, _, gso = name.partition("-")
+    if mode not in MODES or gso not in ("", "gso"):
+        raise SystemExit(f"{name}: neither NAME=BINARY nor one of {', '.join(MODES)}, with -gso or without")
+    features = ",".join(MODES[mode] + [gso] * bool(gso))
+    here = os.path.dirname(os.path.abspath(__file__))
+    subprocess.run(["cargo", "build", "--release", "--locked", "--features", features], cwd=here, check=True)
+    binary = f"{here}/target/modes/{name}"
+    os.makedirs(os.path.dirname(binary), exist_ok=True)
+    return shutil.copy(os.environ.get("CARGO_TARGET_DIR", f"{here}/target") + "/release/h3-trial", binary)
+
+
 def start(name, binary, port):
     p = f"/work/{name}"
-    os.makedirs(f"{p}/conf")
-    os.makedirs(f"{p}/logs")
-    os.makedirs(f"{p}/html/static")
+    os.makedirs(f"{p}/conf", exist_ok=True)
+    os.makedirs(f"{p}/logs", exist_ok=True)
+    os.makedirs(f"{p}/html/static", exist_ok=True)
     for file, size in (("1m.bin", 1 << 20), ("4k.bin", 4096)):
         with open(f"{p}/html/static/{file}", "wb") as f:
             f.write(os.urandom(size))
@@ -93,12 +108,16 @@ def calls(pid, port, which, seconds):
 
 def main():
     out, seconds, rounds = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    binaries = {}
+    for arg in sys.argv[4:]:
+        name, _, binary = arg.partition("=")
+        binaries[name] = binary or build(name)
+    os.makedirs("/work", exist_ok=True)
     subprocess.run("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost -keyout /work/k.pem -out /work/c.pem -days 2",
                    shell=True, check=True, capture_output=True)
     os.chmod("/work", 0o755)
     servers = {}
-    for i, arg in enumerate(sys.argv[4:]):
-        name, binary = arg.split("=")
+    for i, (name, binary) in enumerate(binaries.items()):
         servers[name] = (start(name, binary, 8500 + i), 8500 + i)
     time.sleep(1)
     results = []
@@ -115,4 +134,5 @@ def main():
         json.dump({"runs": results, "calls": counts}, f)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -119,6 +119,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "libc",
+ "quic-drive",
  "quinn",
  "quinn-proto",
  "rustls",
@@ -178,6 +179,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quic-drive"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "quinn-proto",
+ "quinn-udp",
 ]
 
 [[package]]
@@ -295,9 +305,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+version = "0.23.49"
 dependencies = [
  "once_cell",
  "ring",

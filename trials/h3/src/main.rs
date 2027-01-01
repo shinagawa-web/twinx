@@ -4,6 +4,11 @@ mod request;
 #[cfg(feature = "proto")]
 mod proto;
 #[cfg(not(feature = "proto"))]
+mod pass;
+#[cfg(feature = "drive")]
+#[path = "drive.rs"]
+mod runtime;
+#[cfg(not(any(feature = "proto", feature = "drive")))]
 mod runtime;
 #[cfg(not(feature = "proto"))]
 mod server;
@@ -12,6 +17,9 @@ mod udp;
 
 #[cfg(feature = "proto")]
 use proto as server;
+
+#[cfg(all(feature = "proto", feature = "drive"))]
+compile_error!("choose one of the modes proto and drive");
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
