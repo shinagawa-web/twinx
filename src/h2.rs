@@ -1026,7 +1026,7 @@ impl Connection {
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
         self.header([kind, flags], sid, len)?;
         let skip = Self::skip(flags);
-        if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
+        if kind != HEADERS || self.goaway || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
         let whole = if flags & END_HEADERS != 0 { length } else { usize::MAX };
         let (mut table, mut decoder) = self.partial.take().unwrap_or_else(|| (self.table.clone(), Decoder::new(self.limits, Some(false))));
