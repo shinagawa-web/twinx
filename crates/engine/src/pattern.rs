@@ -355,14 +355,18 @@ pub fn pcre(p: &str) -> String {
     out + rest
 }
 
-fn property(token: &str, caseless: bool) -> Option<String> {
+pub(crate) fn property_bytes(token: &str, caseless: bool) -> Option<Vec<u8>> {
     let cased = caseless && ["{Lu}", "{Ll}", "{Lt}"].contains(&&token[2..]);
     let probe = match cased {
         true => format!("[{}\\p{{Lu}}\\p{{Ll}}\\p{{Lt}}]", if token.starts_with("\\P") { "^" } else { "" }),
         false => token.to_string(),
     };
     let re = regex::Regex::new(&format!("^{probe}$")).ok()?;
-    let found: String = (0..=255u8).filter(|&b| re.is_match(char::from(b).encode_utf8(&mut [0; 4]))).map(|b| format!("\\x{b:02x}")).collect();
+    Some((0..=255u8).filter(|&b| re.is_match(char::from(b).encode_utf8(&mut [0; 4]))).collect())
+}
+
+fn property(token: &str, caseless: bool) -> Option<String> {
+    let found: String = property_bytes(token, caseless)?.iter().map(|b| format!("\\x{b:02x}")).collect();
     Some(if found.is_empty() { "[^\\x00-\\xff]".to_string() } else { format!("[{found}]") })
 }
 
@@ -433,6 +437,15 @@ mod tests {
         for p in ["^(?x)a* +a$", "^a+(?#c)+a$", "^a+\\Q\\E+a$"] {
             assert!(!Regex::new(p, false).unwrap().is_match("aaa", &Steps::default()).unwrap(), "{p}");
         }
+    }
+
+    #[test]
+    fn a_possessive_quantifier_beside_a_property_or_ungreedy_gives_nothing_back() {
+        let group = |p: &str, text: &str| bytes_regex(p, false).unwrap().captures(text.as_bytes(), &Steps::default()).unwrap().map(|c| String::from_utf8_lossy(c.get(1)).into_owned());
+        for (p, text, found) in [("^(\\p{L}++)q", "qqq", None), ("^(\\p{L}++)5", "qq5", Some("qq")), ("^([\\pL]?+)a", "a", None), ("^(\\p{Ll}++)", "abC", Some("ab")), ("(?U)^(a+)a*b++$", "aaab", Some("a")), ("(?U)^(a+?)a*b++$", "aaab", Some("aaa")), ("(?U)(?-U)^(a+)a*b++$", "aaab", Some("aaa")), ("(?:(?U)a+)(a+)b++$", "aaab", Some("aa"))] {
+            assert_eq!(group(p, text).as_deref(), found, "{p}");
+        }
+        assert!(bytes_regex("\\p{Nope}a++", false).is_err());
     }
 
     #[test]
