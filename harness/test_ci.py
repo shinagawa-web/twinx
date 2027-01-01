@@ -298,11 +298,12 @@ class AggregateReason(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             parts, out = Path(tmp) / "parts", Path(tmp) / "out"
             (parts / "shard-1").mkdir(parents=True)
-            (parts / "unit").mkdir()
+            for part in ("unit-1", "unit-2"):
+                (parts / part).mkdir()
+                (parts / part / "unit-status").write_text("test=success\nci_tests=success\n")
             out.mkdir()
             (parts / "shard-1" / "pr-status").write_text("build=success\ntest=skipped\n")
             (parts / "shard-1" / "results.json").write_text("{")
-            (parts / "unit" / "unit-status").write_text("test=success\njudge_tests=success\n")
             run = self.run_aggregate(parts, out)
             self.assertNotEqual(run.returncode, 0)
             comment = (out / "comment.md").read_text()
@@ -1339,21 +1340,22 @@ class BuildCopyTest(unittest.TestCase):
             self.assertEqual(status, ["test=failure", "ci_tests=success"])
             self.assertIn("ci-tests-ran", run.stdout)
 
-    def run_unit_tests(self, compile, failing=""):
+    def run_unit_tests(self, compile, failing="", part="", listed="a: test\nb: test\nc: test\n"):
         with tempfile.TemporaryDirectory() as tmp:
             artifact = {name: json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
                                           "target": {"name": name}, "manifest_path": f"/crates/{name}/Cargo.toml",
                                           "executable": f"/target/{name}"}) for name in ("lib", "main", "twinx")}
             script = "\n".join([
-                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "run_test_binaries", "timed")),
+                "set -euo pipefail", *map(self.function, ("unit_tests", "test_binaries", "start_tests", "part_of_tests", "run_test_binaries", "timed")),
                 f"compile_unit_tests() {{ {compile}; }}",
                 'cargo_in() { echo "ran doc-tests"; }',
-                'rust_in() { touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
+                'rust_in() { [ "${5:-}" != --list ] || { printf "%s" "$LISTED"; return; }; touch "$CI_DIR/${4##*/}-started"; echo "ran $4 in $3${6:+ ${*:6}}"; [ "${4##*/}" != "$FAILING" ]; }',
                 'unit_tests /tree && echo passed || echo failed'])
             run = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
                                  env={**os.environ, "CI_DIR": tmp, "TWINX_UNIT_THREADS": "8", "TWINX_UNIT_PROFILE": "unit",
                                       "FAILING": failing, "LIB": artifact["lib"], "MAIN": artifact["main"],
-                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own"})
+                                      "TWINX": artifact["twinx"], "SERVER_TEST_THREADS": "16", "OWN_PROCESS": "_own",
+                                      "UNIT_PART": part, "LISTED": listed})
             return [line for line in run.stdout.splitlines() if not line.startswith("ci: ")]
 
     def test_every_test_binary_runs_and_a_failure_of_one_fails(self):
@@ -1368,6 +1370,31 @@ class BuildCopyTest(unittest.TestCase):
                          ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --skip _own",
                           "ran doc-tests", "passed"])
         self.assertEqual(self.run_unit_tests('echo "$TWINX"', "twinx")[-1], "failed")
+
+    def test_the_two_parts_run_every_test_once(self):
+        both = 'echo "$LIB"; echo "$TWINX"'
+        self.assertEqual(self.run_unit_tests(both, part="1/2"),
+                         ["ran /target/lib in /crates/lib", "ran /target/twinx in /crates/twinx --exact b",
+                          "ran doc-tests", "passed"])
+        self.assertEqual(self.run_unit_tests(both, part="2/2"),
+                         ["ran /target/twinx in /crates/twinx _own", "ran /target/twinx in /crates/twinx --exact a c", "passed"])
+        for part in ("1/2", "2/2"):
+            self.assertEqual(self.run_unit_tests(both, "twinx", part)[-1], "failed")
+            self.assertEqual(self.run_unit_tests(both, part=part, listed="")[-1], "failed")
+
+    def test_a_failure_in_either_part_of_the_unit_tests_fails(self):
+        for first, second, test in (("success", "success", "success"), ("failure", "success", "failure"),
+                                    ("success", "failure", "failure"), ("success", "", "failure")):
+            with tempfile.TemporaryDirectory() as tmp:
+                parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+                out.mkdir()
+                for name, text in (("shard-1/pr-status", "build=success\ntest=skipped\n"), ("shard-1/results.json", "{"),
+                                   ("unit-1/unit-status", f"test={first}\nci_tests=success\n"),
+                                   ("unit-2/unit-status", f"test={second}\nci_tests=skipped\n")):
+                    (parts / name).parent.mkdir(parents=True, exist_ok=True)
+                    (parts / name).write_text(text)
+                AggregateReason.run_aggregate(self, parts, out)
+                self.assertEqual((out / "pr-status").read_text(), f"build=success\ntest={test}\nci_tests=success\n")
 
     def test_a_test_binary_runs_while_the_next_one_is_compiled(self):
         waits = ('echo "$LIB"; for _ in $(seq 50); do [ ! -f "$CI_DIR/lib-started" ] || { echo "$MAIN"; return 0; }; '
