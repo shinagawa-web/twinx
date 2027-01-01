@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use quic_drive::{
     Clock, Connection, ConnectionError, Driver, Endpoint, EndpointConfig, Incoming, ReadError, RecvMeta, RecvStream, ResetError,
-    ServerConfig, Socket, StreamId, Transmit, VarInt, serve,
+    SendStream, ServerConfig, Socket, StoppedError, StreamId, Transmit, VarInt, WriteError, serve,
 };
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Dir, Event, StreamEvent, TransportConfig, WriteError};
+use quinn_proto::{ClientConfig, ConnectionHandle, DatagramEvent, Dir, Event, StreamEvent, TransportConfig};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
@@ -30,6 +30,9 @@ struct Wire {
     to_clients: Vec<(SocketAddr, Vec<u8>)>,
     room: Option<usize>,
     refused_sends: usize,
+    refused: Option<Vec<u8>>,
+    segments: usize,
+    sends: Vec<(SocketAddr, usize)>,
     receives: usize,
     receive_cost: Duration,
     one_at_a_time: bool,
@@ -74,20 +77,26 @@ impl Socket for TestSocket {
         match &mut wire.room {
             Some(0) => {
                 wire.refused_sends += 1;
+                wire.refused = Some(batch.contents.to_vec());
                 wire.writer = Some(cx.waker().clone());
                 return Poll::Pending;
             }
             Some(room) => *room -= 1,
             None => {}
         }
-        for packet in batch.contents.chunks(batch.segment_size.unwrap_or(batch.contents.len())) {
+        if let Some(refused) = wire.refused.take() {
+            assert!(refused == batch.contents);
+        }
+        let packets = batch.contents.chunks(batch.segment_size.unwrap_or(batch.contents.len()));
+        wire.sends.push((batch.destination, packets.len()));
+        for packet in packets {
             wire.to_clients.push((batch.destination, packet.to_vec()));
         }
         Poll::Ready(Ok(()))
     }
 
     fn segments(&self) -> usize {
-        10
+        self.0.borrow().segments
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -130,7 +139,7 @@ struct Client {
 }
 
 impl Client {
-    fn new(port: u16, now: Instant) -> Self {
+    fn new(port: u16, now: Instant, transport: Arc<TransportConfig>) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert()).unwrap();
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -138,7 +147,8 @@ impl Client {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        config.transport_config(transport);
         let mut endpoint = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
         let (handle, quic) = endpoint.connect(now, config, server_addr(), "localhost").unwrap();
         Client { addr: SocketAddr::new("192.0.2.2".parse().unwrap(), port), endpoint, handle, quic, connected: false, lost: None, stopped: Vec::new() }
@@ -186,9 +196,24 @@ impl Client {
     fn write(&mut self, id: StreamId, data: &[u8]) -> usize {
         match self.quic.send_stream(id).write(data) {
             Ok(n) => n,
-            Err(WriteError::Blocked) => 0,
+            Err(quinn_proto::WriteError::Blocked) => 0,
             Err(error) => panic!("{error}"),
         }
+    }
+
+    fn read(&mut self, id: StreamId, into: &mut Vec<u8>) -> Option<Result<(), u64>> {
+        let mut stream = self.quic.recv_stream(id);
+        let mut chunks = stream.read(true).unwrap();
+        let end = loop {
+            match chunks.next(usize::MAX) {
+                Ok(Some(chunk)) => into.extend_from_slice(&chunk.bytes),
+                Ok(None) => break Some(Ok(())),
+                Err(quinn_proto::ReadError::Blocked) => break None,
+                Err(quinn_proto::ReadError::Reset(code)) => break Some(Err(code.into_inner())),
+            }
+        };
+        let _ = chunks.finalize();
+        end
     }
 
     fn send(&mut self, dir: Dir, data: &[u8]) -> StreamId {
@@ -246,11 +271,18 @@ struct World {
 
 impl World {
     fn new(config: ServerConfig, clients: u16) -> (Endpoint, World) {
-        let wire = Rc::new(RefCell::new(Wire::default()));
+        World::with_clients(config, clients, |_| {})
+    }
+
+    fn with_clients(config: ServerConfig, clients: u16, change: impl FnOnce(&mut TransportConfig)) -> (Endpoint, World) {
+        let mut transport = TransportConfig::default();
+        change(&mut transport);
+        let transport = Arc::new(transport);
+        let wire = Rc::new(RefCell::new(Wire { segments: 10, ..Wire::default() }));
         let time = Rc::new(Time { now: Cell::new(Instant::now()), until: Cell::new(None), waker: RefCell::new(None) });
         let (endpoint, driver) =
             serve(EndpointConfig::default(), config, TestSocket(wire.clone(), time.clone()), TestClock(time.clone()));
-        let clients = (0..clients).map(|i| Client::new(1000 + i, time.now.get())).collect();
+        let clients = (0..clients).map(|i| Client::new(1000 + i, time.now.get(), transport.clone())).collect();
         let mut world = World { wire, time, driver, wakes: Arc::default(), seen: 0, done: false, clients };
         world.poll_driver();
         (endpoint, world)
@@ -652,7 +684,7 @@ fn more_than_the_windows_is_read_to_its_end() {
     assert_eq!(sent, 10_000);
     world.settle();
     assert_eq!(world.clients[0].write(id, &body[sent..]), 0);
-    let (_, mut recv) = ready(connection.accept_bi()).unwrap();
+    let (_send, mut recv) = ready(connection.accept_bi()).unwrap();
     let mut read = Vec::new();
     assert!(!world.woken());
     assert!(!read_ready(&mut recv, &mut read));
@@ -750,4 +782,389 @@ fn a_lost_connection_wakes_what_waits_for_streams_with_the_error() {
         assert_eq!(ready(bi).err(), Some(error.clone()));
         assert_eq!(ready(uni).err(), Some(error));
     }
+}
+
+fn connected_to(clients: u16, change: impl FnOnce(&mut TransportConfig)) -> (Endpoint, Vec<Connection>, World) {
+    let (endpoint, mut world) = World::with_clients(server_config(), clients, change);
+    world.settle();
+    let connecting: Vec<_> = (0..clients).map(|_| next(&endpoint).accept().unwrap()).collect();
+    world.settle();
+    let connections = connecting.into_iter().map(|c| ready(c).unwrap()).collect();
+    (endpoint, connections, world)
+}
+
+fn answer_to(connection: &Connection, world: &mut World, client: usize) -> SendStream {
+    let id = world.clients[client].send(Dir::Bi, b"GET /");
+    world.settle();
+    let (send, mut recv) = ready(connection.accept_bi()).unwrap();
+    assert_eq!(send.id(), id);
+    assert!(read_ready(&mut recv, &mut Vec::new()));
+    send
+}
+
+struct Task {
+    future: Pin<Box<dyn Future<Output = ()>>>,
+    wakes: Arc<Wakes>,
+    seen: Option<usize>,
+    done: bool,
+}
+
+impl Task {
+    fn new(future: impl Future<Output = ()> + 'static) -> Self {
+        Task { future: Box::pin(future), wakes: Arc::default(), seen: None, done: false }
+    }
+
+    fn run(&mut self) {
+        while !self.done && self.seen != Some(count(&self.wakes)) {
+            self.seen = Some(count(&self.wakes));
+            let waker = Waker::from(self.wakes.clone());
+            self.done = self.future.as_mut().poll(&mut Context::from_waker(&waker)).is_ready();
+        }
+    }
+}
+
+fn fetch(world: &mut World, task: &mut Task, client: usize, id: StreamId) -> Vec<u8> {
+    let mut read = Vec::new();
+    for _ in 0..2000 {
+        task.run();
+        world.settle();
+        if let Some(end) = world.clients[client].read(id, &mut read) {
+            assert_eq!(end, Ok(()));
+            assert!(task.done);
+            return read;
+        }
+        world.advance(Duration::from_millis(5));
+    }
+    panic!("the answer does not end after {} bytes", read.len());
+}
+
+#[test]
+fn a_megabyte_arrives_whole_however_it_is_written() {
+    for window in [1_000_000, 10_000] {
+        for way in 0..3 {
+            let (_endpoint, connections, mut world) = connected_to(1, |transport| {
+                transport.stream_receive_window(VarInt::from_u32(window));
+            });
+            let mut send = answer_to(&connections[0], &mut world, 0);
+            let id = send.id();
+            let body = Bytes::from(pattern(1 << 20));
+            let data = body.clone();
+            let mut task = Task::new(async move {
+                match way {
+                    0 => send.write_all(&data).await.unwrap(),
+                    1 => send.write_chunk(data).await.unwrap(),
+                    _ => {
+                        let mut bufs = [data.slice(..5), data.slice(5..300_000), data.slice(300_000..)];
+                        let (mut bytes, mut chunks) = (0, 0);
+                        while chunks < bufs.len() {
+                            let written = send.write_chunks(&mut bufs[chunks..]).await.unwrap();
+                            bytes += written.bytes;
+                            chunks += written.chunks;
+                        }
+                        assert_eq!(bytes, data.len());
+                    }
+                }
+                send.finish().unwrap();
+            });
+            assert!(fetch(&mut world, &mut task, 0, id) == body);
+        }
+    }
+}
+
+#[test]
+fn a_chunk_is_written_without_a_copy() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let mut send = answer_to(&connection, &mut world, 0);
+    let chunk = Bytes::from(pattern(5000));
+    ready(send.write_chunk(chunk.clone())).unwrap();
+    assert!(!chunk.is_unique());
+    world.settle();
+    world.advance(Duration::from_millis(100));
+    assert!(chunk.is_unique());
+}
+
+#[test]
+fn a_socket_full_now_and_then_loses_nothing_of_two_answers() {
+    for segments in [1, 10, 44] {
+        let (_endpoint, connections, mut world) = connected_to(2, |_| {});
+        world.wire.borrow_mut().segments = segments;
+        let body = Bytes::from(pattern(1 << 20));
+        let mut ids = Vec::new();
+        let mut tasks = Vec::new();
+        for (i, connection) in connections.iter().enumerate() {
+            let mut send = answer_to(connection, &mut world, i);
+            ids.push(send.id());
+            let data = body.clone();
+            tasks.push(Task::new(async move { send.write_chunk(data).await.unwrap() }));
+        }
+        let mut read = [Vec::new(), Vec::new()];
+        let mut ended = [false; 2];
+        world.wire.borrow_mut().room = Some(0);
+        for round in 0..10_000 {
+            tasks.iter_mut().for_each(Task::run);
+            world.settle();
+            let writer = {
+                let mut wire = world.wire.borrow_mut();
+                wire.room = Some(1 + round % 4);
+                wire.writer.take()
+            };
+            match writer {
+                Some(writer) => writer.wake(),
+                None => world.advance(Duration::from_millis(5)),
+            }
+            world.settle();
+            for i in 0..2 {
+                ended[i] = ended[i] || world.clients[i].read(ids[i], &mut read[i]).is_some();
+            }
+            if ended == [true; 2] {
+                break;
+            }
+        }
+        assert_eq!(ended, [true; 2]);
+        assert!(read.iter().all(|read| read == &body));
+        assert!(world.wire.borrow().refused_sends > 20);
+    }
+}
+
+fn turn(world: &mut World) -> [usize; 2] {
+    world.wire.borrow_mut().sends.clear();
+    world.poll_driver();
+    let wire = world.wire.borrow();
+    assert!(wire.sends.iter().all(|&(_, n)| n <= 44));
+    [0, 1].map(|i| wire.sends.iter().filter(|(to, _)| world.clients.get(i).is_some_and(|c| c.addr == *to)).map(|(_, n)| n).sum())
+}
+
+fn clients(world: &mut World) {
+    for client in &mut world.clients {
+        client.drive(world.time.now.get(), &world.wire);
+    }
+}
+
+#[test]
+fn a_connection_sends_no_more_than_its_share_in_a_turn() {
+    for (segments, limit) in [(1, 20), (2, 44), (10, 44), (44, 44), (64, 44)] {
+        for full in [false, true] {
+            let (_endpoint, connections, mut world) = connected_to(1, |_| {});
+            world.wire.borrow_mut().segments = segments;
+            let mut send = answer_to(&connections[0], &mut world, 0);
+            let id = send.id();
+            let body = pattern(1 << 20);
+            let data = body.clone();
+            let mut task = Task::new(async move { send.write_all(&data).await.unwrap() });
+            let mut read = Vec::new();
+            let mut most = 0;
+            let mut ended = false;
+            for round in 0..10_000 {
+                task.run();
+                if full {
+                    let writer = {
+                        let mut wire = world.wire.borrow_mut();
+                        wire.room = Some(round * 7 % 50);
+                        wire.writer.take()
+                    };
+                    writer.into_iter().for_each(Waker::wake);
+                }
+                if world.woken() {
+                    let [sent, _] = turn(&mut world);
+                    assert!(sent <= limit, "{sent} datagrams in a turn, {segments} in a send");
+                    most = most.max(sent);
+                    if round % 3 > 0 {
+                        continue;
+                    }
+                }
+                clients(&mut world);
+                if world.clients[0].read(id, &mut read).is_some() {
+                    ended = true;
+                    break;
+                }
+                if !world.woken() && world.wire.borrow().writer.is_none() {
+                    world.advance(Duration::from_millis(5));
+                }
+            }
+            assert!(ended);
+            assert!(read == body);
+            assert_eq!(most, limit);
+        }
+    }
+}
+
+#[test]
+fn a_short_answer_is_not_held_up_by_a_large_one_on_another_connection() {
+    for segments in [1, 10, 44] {
+        let limit = if segments == 1 { 20 } else { 44 };
+        let (_endpoint, connections, mut world) = connected_to(2, |_| {});
+        world.wire.borrow_mut().segments = segments;
+        let mut large = answer_to(&connections[0], &mut world, 0);
+        let mut short = answer_to(&connections[1], &mut world, 1);
+        let id = short.id();
+        let mut task = Task::new(async move { large.write_chunk(Bytes::from(pattern(1 << 20))).await.unwrap() });
+        task.run();
+        let busy = (0..1000).any(|_| {
+            let full_share = turn(&mut world)[0] == limit;
+            let again = world.woken();
+            clients(&mut world);
+            full_share && again
+        });
+        assert!(busy);
+        ready(short.write_all(b"short")).unwrap();
+        short.finish().unwrap();
+        let sent = turn(&mut world);
+        assert!(sent[0] > 0 && sent[1] > 0, "{sent:?}");
+        clients(&mut world);
+        let mut read = Vec::new();
+        assert_eq!(world.clients[1].read(id, &mut read), Some(Ok(())));
+        assert_eq!(read, b"short");
+    }
+}
+
+#[test]
+fn a_socket_with_room_for_one_send_is_shared_by_the_connections() {
+    let (_endpoint, connections, mut world) = connected_to(2, |_| {});
+    let mut tasks = Vec::new();
+    for (i, connection) in connections.iter().enumerate() {
+        let mut send = answer_to(connection, &mut world, i);
+        tasks.push(Task::new(async move { send.write_chunk(Bytes::from(pattern(1 << 20))).await.unwrap() }));
+    }
+    world.wire.borrow_mut().segments = 2;
+    world.wire.borrow_mut().room = Some(0);
+    tasks.iter_mut().for_each(Task::run);
+    let mut sent = [0; 2];
+    for _ in 0..4 {
+        world.wire.borrow_mut().room = Some(1);
+        let now = turn(&mut world);
+        sent = [sent[0] + now[0], sent[1] + now[1]];
+    }
+    assert!(sent[0] >= 2 && sent[1] >= 2, "{sent:?}");
+}
+
+#[test]
+fn finishing_and_dropping_end_the_stream_at_the_client() {
+    for dropped in [false, true] {
+        let (_endpoint, connection, mut world) = connected(server_config());
+        let mut send = answer_to(&connection, &mut world, 0);
+        let id = send.id();
+        ready(send.write_all(b"body")).unwrap();
+        world.settle();
+        let mut read = Vec::new();
+        assert_eq!(world.clients[0].read(id, &mut read), None);
+        let mut stopped = Box::pin(send.stopped());
+        let mut also_stopped = Box::pin(send.stopped());
+        let wakes = [waiting(stopped.as_mut()), waiting(also_stopped.as_mut())];
+        let kept = if dropped {
+            drop(send);
+            None
+        } else {
+            send.finish().unwrap();
+            assert!(send.finish().is_err());
+            assert_eq!(ready(send.write_all(b"more")), Err(WriteError::ClosedStream));
+            Some(send)
+        };
+        assert!(poll(stopped.as_mut()).is_pending());
+        world.settle();
+        assert_eq!(world.clients[0].read(id, &mut read), Some(Ok(())));
+        assert_eq!(read, b"body");
+        world.advance(Duration::from_millis(100));
+        assert!(wakes.iter().all(|w| count(w) == 1));
+        assert_eq!(ready(stopped), Ok(None));
+        assert_eq!(ready(also_stopped), Ok(None));
+        drop(kept);
+        world.settle();
+        assert!(world.clients[0].lost.is_none());
+    }
+}
+
+#[test]
+fn a_reset_reaches_the_client_with_its_code() {
+    let (_endpoint, connection, mut world) = connected(server_config());
+    let mut send = answer_to(&connection, &mut world, 0);
+    let id = send.id();
+    ready(send.write_all(b"part")).unwrap();
+    world.settle();
+    let mut stopped = Box::pin(send.stopped());
+    let wakes = waiting(stopped.as_mut());
+    send.reset(VarInt::from_u32(11)).unwrap();
+    assert!(send.reset(VarInt::from_u32(12)).is_err());
+    assert_eq!(ready(send.write_all(b"more")), Err(WriteError::ClosedStream));
+    drop(send);
+    world.settle();
+    assert_eq!(world.clients[0].read(id, &mut Vec::new()), Some(Err(11)));
+    world.advance(Duration::from_millis(100));
+    assert_eq!(count(&wakes), 1);
+    assert_eq!(ready(stopped), Ok(None));
+}
+
+#[test]
+fn a_stop_by_the_client_wakes_a_blocked_writer_and_stopped_with_its_code() {
+    let (_endpoint, connections, mut world) = connected_to(1, |transport| {
+        transport.stream_receive_window(VarInt::from_u32(1000));
+    });
+    let mut send = answer_to(&connections[0], &mut world, 0);
+    let id = send.id();
+    let mut stopped = Box::pin(send.stopped());
+    let body = pattern(5000);
+    let mut write = Box::pin(send.write_all(&body));
+    let wakes = [waiting(write.as_mut()), waiting(stopped.as_mut())];
+    world.settle();
+    world.advance(Duration::from_secs(5));
+    assert!(wakes.iter().all(|w| count(w) == 0));
+    world.clients[0].quic.recv_stream(id).stop(VarInt::from_u32(13)).unwrap();
+    world.settle();
+    assert!(wakes.iter().all(|w| count(w) == 1));
+    assert_eq!(ready(write), Err(WriteError::Stopped(VarInt::from_u32(13))));
+    assert_eq!(ready(stopped), Ok(Some(VarInt::from_u32(13))));
+    assert!(send.finish().is_ok());
+    drop(send);
+    world.settle();
+    assert!(world.clients[0].lost.is_none());
+}
+
+#[test]
+fn a_lost_connection_wakes_what_waits_to_write_with_the_error() {
+    for by_driver in [false, true] {
+        let (_endpoint, connections, mut world) = connected_to(1, |transport| {
+            transport.stream_receive_window(VarInt::from_u32(1000)).max_concurrent_uni_streams(VarInt::from_u32(0));
+        });
+        let mut send = answer_to(&connections[0], &mut world, 0);
+        let mut stopped = Box::pin(send.stopped());
+        let mut open = Box::pin(connections[0].open_uni());
+        let body = pattern(5000);
+        let mut write = Box::pin(send.write_all(&body));
+        let wakes = [waiting(write.as_mut()), waiting(stopped.as_mut()), waiting(open.as_mut())];
+        if by_driver {
+            drop(world);
+        } else {
+            let now = world.time.now.get();
+            world.clients[0].quic.close(now, VarInt::from_u32(3), Bytes::from_static(b"gone"));
+            world.settle();
+        }
+        assert!(wakes.iter().all(|w| count(w) == 1));
+        let error = connections[0].close_reason().unwrap();
+        assert_eq!(ready(write), Err(WriteError::ConnectionLost(error.clone())));
+        assert_eq!(ready(stopped), Err(StoppedError::ConnectionLost(error.clone())));
+        assert_eq!(ready(open).err(), Some(error));
+    }
+}
+
+#[test]
+fn a_stream_opened_by_the_server_reaches_the_client_when_it_allows_one() {
+    let (_endpoint, connections, mut world) = connected_to(1, |transport| {
+        transport.max_concurrent_uni_streams(VarInt::from_u32(1));
+    });
+    let mut control = ready(connections[0].open_uni()).unwrap();
+    let mut open = Box::pin(connections[0].open_uni());
+    let opening = waiting(open.as_mut());
+    ready(control.write_all(b"settings")).unwrap();
+    world.settle();
+    let id = world.clients[0].quic.streams().accept(Dir::Uni).unwrap();
+    assert_eq!(id, control.id());
+    let mut read = Vec::new();
+    assert_eq!(world.clients[0].read(id, &mut read), None);
+    assert_eq!(read, b"settings");
+    assert_eq!(count(&opening), 0);
+    drop(control);
+    world.settle();
+    assert_eq!(world.clients[0].read(id, &mut read), Some(Ok(())));
+    world.settle();
+    assert_eq!(count(&opening), 1);
+    assert_ne!(ready(open).unwrap().id(), id);
 }

@@ -46,6 +46,22 @@ impl Connection {
         Ok(RecvStream::new(self.0.clone(), id))
     }
 
+    pub async fn open_uni(&self) -> Result<SendStream, ConnectionError> {
+        let id = poll_fn(|cx| {
+            let mut conn = self.0.conn.borrow_mut();
+            if let Some(error) = &conn.error {
+                return Poll::Ready(Err(error.clone()));
+            }
+            if let Some(id) = conn.quic.streams().open(Dir::Uni) {
+                return Poll::Ready(Ok(id));
+            }
+            conn.openable.register(cx);
+            Poll::Pending
+        })
+        .await?;
+        Ok(SendStream::new(self.0.clone(), id))
+    }
+
     async fn accept(&self, dir: Dir) -> Result<StreamId, ConnectionError> {
         poll_fn(|cx| {
             let mut conn = self.0.conn.borrow_mut();

@@ -20,6 +20,7 @@ use crate::{Clock, Socket};
 const RECV_TIME_BOUND: Duration = Duration::from_micros(50);
 const RECV_SIZE: usize = 64 << 10;
 const MAX_SEGMENTS: usize = 44;
+const MAX_DATAGRAMS_WITHOUT_GSO: usize = 20;
 
 pub fn serve<S: Socket, C: Clock + 'static>(
     ends: EndpointConfig,
@@ -85,7 +86,12 @@ fn turn<S: Socket, C: Clock>(
     };
     let now = clock.borrow().now();
     expire(state, now);
-    sender.flush(cx);
+    if let Some((slot, datagrams)) = sender.flush(cx)
+        && let Some(conn) = state.conns.get(slot).and_then(Option::as_ref)
+    {
+        conn.borrow_mut().sent = datagrams;
+        state.charged.push(slot);
+    }
     drive(state, sender, now, cx);
     for reply in std::mem::take(&mut state.replies) {
         answer(&mut sender.socket, &reply.transmit, &reply.data, cx);
@@ -96,7 +102,8 @@ fn turn<S: Socket, C: Clock>(
     let next = state.timers.first().map(|&(at, _)| at);
     let due = clock.borrow_mut().poll_until(next, cx).is_ready() && next.is_some();
     state.driver = Some(cx.waker().clone());
-    if more || due {
+    let unsent = !state.queue.is_empty() && sender.kept.is_none();
+    if more || due || unsent {
         cx.waker().wake_by_ref();
     }
     Poll::Pending
@@ -121,6 +128,7 @@ fn expire(state: &mut State, now: Instant) {
 }
 
 fn drive<S: Socket>(state: &mut State, sender: &mut Sender<S>, now: Instant, cx: &mut Context) {
+    let mut skipped = VecDeque::new();
     let mut unsent = VecDeque::new();
     while let Some(slot) = state.queue.pop_front() {
         let Some(conn) = state.conns[slot].clone() else { continue };
@@ -128,6 +136,10 @@ fn drive<S: Socket>(state: &mut State, sender: &mut Sender<S>, now: Instant, cx:
         conn.queued = false;
         let mut drained = exchange(state, conn);
         conn.take_events(&mut state.wakes);
+        let full = sender.kept.is_some();
+        if conn.sent == 0 {
+            state.charged.push(slot);
+        }
         let all_sent = sender.send(conn, now, cx);
         drained |= exchange(state, conn);
         if drained {
@@ -138,10 +150,16 @@ fn drive<S: Socket>(state: &mut State, sender: &mut Sender<S>, now: Instant, cx:
         state.arm(conn);
         if !all_sent && !conn.queued {
             conn.queued = true;
-            unsent.push_back(slot);
+            if full { &mut skipped } else { &mut unsent }.push_back(slot);
         }
     }
-    state.queue = unsent;
+    skipped.append(&mut unsent);
+    state.queue = skipped;
+    for slot in state.charged.drain(..) {
+        if let Some(conn) = &state.conns[slot] {
+            conn.borrow_mut().sent = 0;
+        }
+    }
 }
 
 fn exchange(state: &mut State, conn: &mut Conn) -> bool {
@@ -237,32 +255,40 @@ fn batch<'a>(transmit: &quinn_proto::Transmit, data: &'a [u8]) -> quinn_udp::Tra
     }
 }
 
+struct Kept {
+    transmit: quinn_proto::Transmit,
+    slot: usize,
+}
+
 struct Sender<S> {
     socket: S,
-    kept: Option<quinn_proto::Transmit>,
+    kept: Option<Kept>,
     data: Vec<u8>,
 }
 
 impl<S: Socket> Sender<S> {
-    fn flush(&mut self, cx: &mut Context) -> bool {
-        if let Some(transmit) = &self.kept {
-            if self.socket.poll_send(cx, &batch(transmit, &self.data)).is_pending() {
-                return false;
-            }
-            self.kept = None;
+    fn flush(&mut self, cx: &mut Context) -> Option<(usize, usize)> {
+        let Kept { transmit, slot } = self.kept.as_ref()?;
+        if self.socket.poll_send(cx, &batch(transmit, &self.data)).is_pending() {
+            return None;
         }
-        true
+        let sent = (*slot, transmit.segment_size.map_or(1, |size| transmit.size.div_ceil(size)));
+        self.kept = None;
+        Some(sent)
     }
 
     fn send(&mut self, conn: &mut Conn, now: Instant, cx: &mut Context) -> bool {
         let segments = self.socket.segments().clamp(1, MAX_SEGMENTS);
-        while self.kept.is_none() {
+        let limit = if segments == 1 { MAX_DATAGRAMS_WITHOUT_GSO } else { MAX_SEGMENTS };
+        while self.kept.is_none() && conn.sent < limit {
             self.data.clear();
-            self.kept = conn.quic.poll_transmit(now, segments, &mut self.data);
-            if self.kept.is_none() {
+            let Some(transmit) = conn.quic.poll_transmit(now, segments.min(limit - conn.sent), &mut self.data) else {
                 return true;
+            };
+            self.kept = Some(Kept { transmit, slot: conn.handle.0 });
+            if let Some((_, datagrams)) = self.flush(cx) {
+                conn.sent += datagrams;
             }
-            self.flush(cx);
         }
         false
     }

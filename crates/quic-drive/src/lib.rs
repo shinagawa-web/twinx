@@ -13,9 +13,9 @@ use std::time::Instant;
 pub use connection::{Connecting, Connection};
 pub use driver::{Driver, serve};
 pub use endpoint::{Endpoint, Incoming};
-pub use quinn_proto::{Chunk, ClosedStream, ConnectionError, EndpointConfig, ServerConfig, StreamId, VarInt};
+pub use quinn_proto::{Chunk, ClosedStream, ConnectionError, EndpointConfig, ServerConfig, StreamId, VarInt, Written};
 pub use quinn_udp::{BATCH_SIZE, EcnCodepoint, RecvMeta, Transmit};
-pub use stream::{ReadError, RecvStream, ResetError, SendStream};
+pub use stream::{ReadError, RecvStream, ResetError, SendStream, StoppedError, WriteError};
 
 pub trait Socket {
     fn poll_recv(&mut self, cx: &mut Context, bufs: &mut [IoSliceMut], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>>;

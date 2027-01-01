@@ -1,24 +1,124 @@
 use std::error::Error;
 use std::fmt;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::task::{Context, Poll};
 
-use quinn_proto::{Chunk, ClosedStream, ConnectionError, ReadableError, StreamId, VarInt};
+use bytes::Bytes;
+use quinn_proto::{Chunk, ClosedStream, ConnectionError, FinishError, ReadableError, StreamId, VarInt, Written};
 
 use crate::shared::ConnRef;
 
 pub struct SendStream {
-    _conn: ConnRef,
+    conn: ConnRef,
     id: StreamId,
 }
 
 impl SendStream {
     pub(crate) fn new(conn: ConnRef, id: StreamId) -> Self {
-        SendStream { _conn: conn, id }
+        SendStream { conn, id }
     }
 
     pub fn id(&self) -> StreamId {
         self.id
+    }
+
+    pub async fn write_all(&mut self, mut buf: &[u8]) -> Result<(), WriteError> {
+        while !buf.is_empty() {
+            let written = poll_fn(|cx| self.poll_write_with(cx, |stream| stream.write(buf))).await?;
+            buf = &buf[written..];
+        }
+        Ok(())
+    }
+
+    pub async fn write_chunk(&mut self, buf: Bytes) -> Result<(), WriteError> {
+        let mut bufs = [buf];
+        while self.write_chunks(&mut bufs).await?.chunks == 0 {}
+        Ok(())
+    }
+
+    pub async fn write_chunks(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
+        poll_fn(|cx| self.poll_write_with(cx, |stream| stream.write_chunks(bufs))).await
+    }
+
+    fn poll_write_with<T>(
+        &mut self,
+        cx: &mut Context,
+        write: impl FnOnce(&mut quinn_proto::SendStream) -> Result<T, quinn_proto::WriteError>,
+    ) -> Poll<Result<T, WriteError>> {
+        self.conn.with(|state, conn| {
+            if let Some(error) = &conn.error {
+                return Poll::Ready(Err(WriteError::ConnectionLost(error.clone())));
+            }
+            Poll::Ready(match write(&mut conn.quic.send_stream(self.id)) {
+                Ok(written) => {
+                    state.transmit(conn);
+                    Ok(written)
+                }
+                Err(quinn_proto::WriteError::Blocked) => {
+                    conn.writers.insert(self.id, cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Err(quinn_proto::WriteError::Stopped(code)) => Err(WriteError::Stopped(code)),
+                Err(quinn_proto::WriteError::ClosedStream) => Err(WriteError::ClosedStream),
+            })
+        })
+    }
+
+    pub fn finish(&mut self) -> Result<(), ClosedStream> {
+        self.conn.with(|state, conn| match conn.quic.send_stream(self.id).finish() {
+            Ok(()) => {
+                state.transmit(conn);
+                Ok(())
+            }
+            Err(FinishError::Stopped(_)) => Ok(()),
+            Err(FinishError::ClosedStream) => Err(ClosedStream::default()),
+        })
+    }
+
+    pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
+        self.conn.with(|state, conn| {
+            conn.quic.send_stream(self.id).reset(error_code)?;
+            state.transmit(conn);
+            Ok(())
+        })
+    }
+
+    pub fn stopped(&self) -> impl Future<Output = Result<Option<VarInt>, StoppedError>> + 'static + use<> {
+        let conn = self.conn.clone();
+        let id = self.id;
+        poll_fn(move |cx| {
+            let conn = &mut *conn.conn.borrow_mut();
+            match conn.quic.send_stream(id).stopped() {
+                Err(_) => return Poll::Ready(Ok(None)),
+                Ok(Some(code)) => return Poll::Ready(Ok(Some(code))),
+                Ok(None) => {}
+            }
+            if let Some(error) = &conn.error {
+                return Poll::Ready(Err(StoppedError::ConnectionLost(error.clone())));
+            }
+            conn.stopped.entry(id).or_default().register(cx);
+            Poll::Pending
+        })
+    }
+}
+
+impl Drop for SendStream {
+    fn drop(&mut self) {
+        self.conn.with(|state, conn| {
+            conn.writers.remove(&self.id);
+            if conn.error.is_some() {
+                return;
+            }
+            let mut stream = conn.quic.send_stream(self.id);
+            let changed = match stream.finish() {
+                Ok(()) => true,
+                Err(FinishError::Stopped(code)) => stream.reset(code).is_ok(),
+                Err(FinishError::ClosedStream) => false,
+            };
+            if changed {
+                state.transmit(conn);
+            }
+        });
     }
 }
 
@@ -187,6 +287,75 @@ impl fmt::Display for ResetError {
 impl Error for ResetError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         let ResetError::ConnectionLost(error) = self;
+        Some(error)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    Stopped(VarInt),
+    ConnectionLost(ConnectionError),
+    ClosedStream,
+}
+
+impl From<ClosedStream> for WriteError {
+    fn from(_: ClosedStream) -> Self {
+        WriteError::ClosedStream
+    }
+}
+
+impl From<ConnectionError> for WriteError {
+    fn from(error: ConnectionError) -> Self {
+        WriteError::ConnectionLost(error)
+    }
+}
+
+impl From<StoppedError> for WriteError {
+    fn from(error: StoppedError) -> Self {
+        let StoppedError::ConnectionLost(error) = error;
+        WriteError::ConnectionLost(error)
+    }
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            WriteError::Stopped(code) => write!(f, "sending stopped by peer: error {code}"),
+            WriteError::ConnectionLost(_) => f.write_str("connection lost"),
+            WriteError::ClosedStream => f.write_str("closed stream"),
+        }
+    }
+}
+
+impl Error for WriteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            WriteError::ConnectionLost(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoppedError {
+    ConnectionLost(ConnectionError),
+}
+
+impl From<ConnectionError> for StoppedError {
+    fn from(error: ConnectionError) -> Self {
+        StoppedError::ConnectionLost(error)
+    }
+}
+
+impl fmt::Display for StoppedError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("connection lost")
+    }
+}
+
+impl Error for StoppedError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        let StoppedError::ConnectionLost(error) = self;
         Some(error)
     }
 }

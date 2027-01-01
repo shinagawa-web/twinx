@@ -5,7 +5,7 @@ use std::task::{Context, Waker};
 use std::time::Instant;
 
 use bytes::Bytes;
-use quinn_proto::{ConnectionError, ConnectionHandle, Event, StreamEvent, StreamId, TransportError, TransportErrorCode, VarInt};
+use quinn_proto::{ConnectionError, ConnectionHandle, Dir, Event, StreamEvent, StreamId, TransportError, TransportErrorCode, VarInt};
 
 use crate::Clock;
 
@@ -30,7 +30,11 @@ pub(crate) struct Conn {
     pub(crate) connecting: Wakers,
     pub(crate) closed: Wakers,
     pub(crate) opened: [Wakers; 2],
+    pub(crate) openable: Wakers,
     pub(crate) readers: HashMap<StreamId, Waker>,
+    pub(crate) writers: HashMap<StreamId, Waker>,
+    pub(crate) stopped: HashMap<StreamId, Wakers>,
+    pub(crate) sent: usize,
     handles: usize,
 }
 
@@ -44,7 +48,14 @@ impl Conn {
                 }
                 Event::ConnectionLost { reason } => self.fail(reason, wakes),
                 Event::Stream(StreamEvent::Opened { dir }) => wakes.append(&mut self.opened[dir as usize].0),
+                Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => wakes.append(&mut self.openable.0),
                 Event::Stream(StreamEvent::Readable { id }) => wakes.extend(self.readers.remove(&id)),
+                Event::Stream(StreamEvent::Writable { id }) => wakes.extend(self.writers.remove(&id)),
+                Event::Stream(StreamEvent::Finished { id }) => wakes.extend(self.stopped.remove(&id).unwrap_or_default().0),
+                Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                    wakes.extend(self.stopped.remove(&id).unwrap_or_default().0);
+                    wakes.extend(self.writers.remove(&id));
+                }
                 _ => {}
             }
         }
@@ -57,7 +68,10 @@ impl Conn {
         for opened in &mut self.opened {
             wakes.append(&mut opened.0);
         }
+        wakes.append(&mut self.openable.0);
         wakes.extend(self.readers.drain().map(|(_, waker)| waker));
+        wakes.extend(self.writers.drain().map(|(_, waker)| waker));
+        wakes.extend(self.stopped.drain().flat_map(|(_, wakers)| wakers.0));
     }
 }
 
@@ -72,6 +86,7 @@ pub(crate) struct State {
     pub(crate) conns: Vec<Option<Rc<RefCell<Conn>>>>,
     pub(crate) open: usize,
     pub(crate) queue: VecDeque<usize>,
+    pub(crate) charged: Vec<usize>,
     pub(crate) timers: BTreeSet<(Instant, usize)>,
     pub(crate) waiting: VecDeque<quinn_proto::Incoming>,
     pub(crate) accepting: Wakers,
@@ -91,6 +106,7 @@ impl State {
             conns: Vec::new(),
             open: 0,
             queue: VecDeque::new(),
+            charged: Vec::new(),
             timers: BTreeSet::new(),
             waiting: VecDeque::new(),
             accepting: Wakers::default(),
@@ -118,7 +134,11 @@ impl State {
             connecting: Wakers::default(),
             closed: Wakers::default(),
             opened: Default::default(),
+            openable: Wakers::default(),
             readers: HashMap::new(),
+            writers: HashMap::new(),
+            stopped: HashMap::new(),
+            sent: 0,
             handles: 0,
         }));
         if self.conns.len() <= handle.0 {
