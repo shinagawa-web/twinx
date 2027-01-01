@@ -1,0 +1,35 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - headers
+      service: backend
+      tls: {}
+  middlewares:
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: http://127.0.0.1:8090
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 32
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /work/c.pem
+        keyFile: /work/k.pem
