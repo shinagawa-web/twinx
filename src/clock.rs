@@ -30,7 +30,26 @@ fn fresh() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! { static STOPPED: Cell<Option<Duration>> = const { Cell::new(None) } }
+
+#[cfg(test)]
+pub struct Stopped;
+
+#[cfg(test)]
+pub fn stop() -> Stopped {
+    STOPPED.set(Some(fresh()));
+    Stopped
+}
+
+#[cfg(test)]
+impl Drop for Stopped {
+    fn drop(&mut self) { STOPPED.set(None); }
+}
+
 fn kept() -> Duration {
+    #[cfg(test)]
+    if let Some(at) = STOPPED.get() { return at }
     match RESOLUTION.load(Ordering::Relaxed) {
         0 => fresh(),
         _ => Duration::from_millis(KEPT.load(Ordering::Relaxed)),

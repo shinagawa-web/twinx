@@ -1642,6 +1642,14 @@ mod tests {
     }
 
     #[test]
+    fn try_files_that_finds_another_name_keeps_the_uri_as_received() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nroot /r;\nlocation / {\ntry_files $uri.html =404;\nproxy_pass http://127.0.0.1:81;\n}\nlocation /old/ {\nrewrite ^/old(/.*)$ $1 break;\ntry_files $uri.html =404;\nproxy_pass http://127.0.0.1:81;\n}\n}\n}\n"));
+        let ask = |path: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}","files":["/r/x.html"]}}"#));
+        assert!(ask("/x?q=1").contains(r#""uri m:8 /x?q=1"]"#), "{}", ask("/x?q=1"));
+        assert!(ask("/old/x?q=1").contains(r#""uri m:13 /x.html?q=1"]"#), "{}", ask("/old/x?q=1"));
+    }
+
+    #[test]
     fn a_client_that_is_refused_does_not_reach_try_files() {
         let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nlocation / {\ndeny all;\ntry_files $uri @app;\n}\nlocation /r {\nallow 10.0.0.0/8;\ndeny all;\ntry_files $uri @app;\n}\nlocation @app {\nreturn 200 app;\n}\n}\n}\n"));
         let ask = |path: &str, client: &str| explain_json(&conf, "m", &format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"{path}","files":[]{client}}}"#));
