@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::io::IoSlice;
 use std::pin::Pin;
@@ -12,7 +12,8 @@ use tokio::net::TcpStream;
 #[derive(Debug)]
 pub enum Stream {
     Tcp(TcpStream),
-    Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
+    Fresh(Fresh),
+    Server(Box<tokio_rustls::server::TlsStream<crate::ktls::Wire>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Unbuffered(Box<crate::unbuffered::Client>),
     Pipe(Pipe),
@@ -22,6 +23,94 @@ pub enum Stream {
     #[allow(dead_code)]
     Ktls(Box<crate::ktls::Ktls>),
     Shared(Box<Shared>),
+}
+
+pub struct Fresh { socket: Cell<Option<std::net::TcpStream>>, waits: OnceCell<Box<TcpStream>>, emptied: (bool, u16) }
+
+impl std::fmt::Debug for Fresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.debug_struct("Fresh").field("waits", &self.waits).finish_non_exhaustive() }
+}
+
+impl From<std::net::TcpStream> for Fresh {
+    fn from(socket: std::net::TcpStream) -> Self { Fresh { socket: Some(socket).into(), waits: OnceCell::new(), emptied: (false, 0) } }
+}
+
+impl From<TcpStream> for Fresh {
+    fn from(tcp: TcpStream) -> Self { Fresh { socket: None.into(), waits: Box::new(tcp).into(), emptied: (false, 0) } }
+}
+
+impl Fresh {
+    pub fn into_tcp(self) -> std::io::Result<TcpStream> {
+        self.tcp()?;
+        self.waits.into_inner().map(|tcp| *tcp).ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+    }
+
+    pub fn into_stream(self) -> Stream {
+        match self.waits.into_inner() { Some(tcp) => Stream::Tcp(*tcp), None => Stream::Fresh(Fresh { socket: self.socket, waits: OnceCell::new(), emptied: self.emptied }) }
+    }
+
+    fn tcp(&self) -> std::io::Result<&TcpStream> {
+        if let Some(tcp) = self.waits.get() { return Ok(tcp) }
+        let tcp = Box::new(TcpStream::from_std(self.socket.take().ok_or(std::io::ErrorKind::NotConnected)?)?);
+        Ok(self.waits.get_or_init(|| tcp))
+    }
+
+    fn socket<T>(&self, f: impl FnOnce(socket2::SockRef) -> T) -> Option<T> {
+        if let Some(tcp) = self.waits.get() { return Some(f((&**tcp).into())) }
+        let socket = self.socket.take()?;
+        let done = f((&socket).into());
+        self.socket.set(Some(socket));
+        Some(done)
+    }
+
+    fn poll_now<T>(&mut self, cx: &mut Context, f: impl FnOnce(&mut std::net::TcpStream) -> std::io::Result<T>) -> Poll<Option<std::io::Result<T>>> {
+        let Some(socket) = self.socket.get_mut() else { return Poll::Ready(None) };
+        let budget = std::task::ready!(tokio::task::coop::poll_proceed(cx));
+        let done = f(socket);
+        if matches!(&done, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) { return Poll::Ready(None) }
+        budget.made_progress();
+        Poll::Ready(Some(done))
+    }
+
+    fn waiting(&mut self) -> std::io::Result<Pin<&mut TcpStream>> {
+        self.tcp()?;
+        self.waits.get_mut().map(|tcp| Pin::new(&mut **tcp)).ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+    }
+}
+
+impl AsyncRead for Fresh {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        let unwatched = self.waits.get().is_none();
+        let now = std::task::ready!(self.poll_now(cx, |s| std::io::Read::read(s, buf.initialize_unfilled())));
+        if unwatched {
+            let emptied = now.as_ref().is_none_or(|read| matches!(read, Ok(n) if *n > 0 && *n < buf.remaining()));
+            self.emptied = (emptied, crate::clock::tick_msec() as u16);
+        }
+        if let Some(read) = now { return Poll::Ready(read.map(|n| buf.advance(n))) }
+        self.waiting()?.poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Fresh {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let now = self.poll_now(cx, |s| std::io::Write::write(s, buf));
+        if let Some(written) = std::task::ready!(now) { return Poll::Ready(written) }
+        self.waiting()?.poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        let now = self.poll_now(cx, |s| std::io::Write::write_vectored(s, bufs));
+        if let Some(written) = std::task::ready!(now) { return Poll::Ready(written) }
+        self.waiting()?.poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool { true }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<std::io::Result<()>> {
+        Poll::Ready(self.socket(|s| s.shutdown(std::net::Shutdown::Write)).unwrap_or_else(|| Err(std::io::ErrorKind::NotConnected.into())))
+    }
 }
 
 #[derive(Debug)]
@@ -63,7 +152,7 @@ impl Drop for Reading {
 }
 
 #[derive(Debug)]
-pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>> }
+pub struct Answer { to: Held, handing: Option<Handing>, asked: Asked, sending: Option<Arc<OnceLock<crate::http::Answering>>>, plain: bool }
 
 #[derive(Debug)]
 pub enum Asked { Nothing, Parts(Parts) }
@@ -143,7 +232,7 @@ impl Drop for Parts {
 }
 
 #[derive(Debug, Default)]
-struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
+struct Hold { bytes: Vec<u8>, plain: Option<Plain>, most: usize, wide: usize, head: Option<crate::h2::Answered>, ended: bool, gone: bool, reader: Option<Waker>, writer: Option<Waker>, waiting: Vec<Waker> }
 
 #[derive(Clone, Debug)]
 struct Held(Arc<Mutex<Hold>>);
@@ -230,9 +319,9 @@ impl Following {
 }
 
 pub fn answer(most: usize, asked: Asked, hands: bool) -> (Reads, Stream) {
-    let held = Held(Arc::new(Mutex::new(Hold { most, ..Hold::default() })));
+    let held = Held(Arc::new(Mutex::new(Hold { most, wide: most, ..Hold::default() })));
     let handing = hands.then(Handing::default);
-    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None }))))
+    (Reads(held.clone()), Stream::Pipe(Pipe::Answer(Box::new(Answer { to: held, handing, asked, sending: None, plain: false }))))
 }
 
 fn listen(waits: &mut Option<Waker>, cx: &Context) {
@@ -249,6 +338,7 @@ impl Reads {
         if let Some(head) = hold.head.take() { return Poll::Ready(Came::Head(head)) }
         if hold.bytes.is_empty() && let Some(plain) = hold.plain.take() { return Poll::Ready(Came::Plain(plain)) }
         let n = hold.bytes.len().min(room);
+        hold.most = if room - n < hold.wide { hold.wide.min(crate::h2::PIPE) } else { hold.wide };
         if n == 0 {
             if hold.ended && room > 0 {
                 recycle(std::mem::take(&mut hold.bytes));
@@ -300,7 +390,7 @@ impl Answer {
         let given = self.handing.as_mut().and_then(|h| h.head.as_mut());
         let whole: usize = bufs.iter().map(|b| b.len()).sum();
         let taken = given.as_ref().map_or(0, |(_, left)| whole.min(*left));
-        let room = hold.most - hold.bytes.len();
+        let room = hold.most.saturating_sub(hold.bytes.len());
         if room == 0 && taken == 0 {
             listen(&mut hold.writer, cx);
             return Poll::Pending;
@@ -389,8 +479,8 @@ impl Stream {
 
     pub fn share(&mut self) -> Option<Body> {
         if let Some(parts) = self.take_parts() { return Some(Body::Parts(parts)) }
-        let (Stream::Tcp(_) | Stream::Server(..) | Stream::Ktls(_)) = self else { return None };
-        let tcp = TcpStream::from_std(socket2::SockRef::from(self.tcp()?).try_clone().ok()?.into()).ok()?;
+        let (Stream::Tcp(_) | Stream::Fresh(_) | Stream::Server(..) | Stream::Ktls(_)) = self else { return None };
+        let tcp = TcpStream::from_std(self.socket(|s| s.try_clone())?.ok()?.into()).ok()?;
         let shared = Arc::new(Mutex::new(std::mem::replace(self, Stream::Pipe(tokio::io::duplex(1).0.into()))));
         let passed = Arc::new(OnceLock::new());
         *self = Stream::Shared(Box::new(Shared { tcp, client: shared.clone(), passed: passed.clone() }));
@@ -429,7 +519,11 @@ impl Stream {
     }
 
     pub fn takes_plain(&self) -> bool {
-        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.sending.is_some())
+        matches!(self, Stream::Pipe(Pipe::Answer(a)) if a.plain || a.sending.is_some())
+    }
+
+    pub fn take_plain(&mut self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self { a.plain = true; }
     }
 
     pub fn give(&self, plain: Plain) {
@@ -446,21 +540,40 @@ impl Stream {
         if let Stream::Pipe(Pipe::Answer(a)) = self { a.sending = to; }
     }
 
+    pub fn paced(&self) {
+        if let Stream::Pipe(Pipe::Answer(a)) = self {
+            let mut hold = a.to.0.lock().unwrap();
+            hold.wide = hold.wide.min(crate::h2::PIPE);
+            hold.most = hold.most.min(hold.wide);
+        }
+    }
+
     pub fn sending(&self, how: impl FnOnce() -> crate::http::Answering) {
         if let Stream::Pipe(Pipe::Answer(a)) = self && let Some(to) = &a.sending { let _ = to.set(how()); }
     }
 
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Unbuffered(s) => Some(s.tcp()), Stream::Shared(s) => Some(&s.tcp), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Fresh(s) => s.tcp().ok(), Stream::Server(s, _) => Some(s.get_ref().0.tcp()), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Unbuffered(s) => Some(s.tcp()), Stream::Shared(s) => Some(&s.tcp), Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => None }
+    }
+
+    pub fn socket<T>(&self, f: impl FnOnce(socket2::SockRef) -> T) -> Option<T> {
+        match self { Stream::Fresh(s) => s.socket(f), s => s.tcp().map(|tcp| f(tcp.into())) }
+    }
+
+    pub fn is_plain(&self) -> bool { matches!(self, Stream::Tcp(_) | Stream::Fresh(_)) }
+
+    fn unwatched_gone(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        matches!(self, Stream::Fresh(s) if s.waits.get().is_none() && s.socket(|s| hung_up(s.as_raw_fd())).unwrap_or(true))
     }
 
     pub fn buffered(&self) -> bool {
-        match self { Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write(), Stream::Ktls(s) => s.blocked(), Stream::Unbuffered(s) => s.wants_write(), Stream::Shared(s) => s.client.lock().unwrap().buffered(), Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
+        match self { Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write(), Stream::Ktls(s) => s.blocked(), Stream::Unbuffered(s) => s.wants_write(), Stream::Shared(s) => s.client.lock().unwrap().buffered(), Stream::Tcp(_) | Stream::Fresh(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
     }
 
     pub fn drained(&mut self) -> bool {
         let state = match self {
-            Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => return true,
+            Stream::Tcp(_) | Stream::Fresh(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => return true,
             Stream::Ktls(s) => return s.drained(),
             Stream::Unbuffered(s) => return s.drained(),
             Stream::Shared(s) => return s.client.lock().unwrap().drained(),
@@ -471,8 +584,11 @@ impl Stream {
     }
 
     pub fn waiting(&mut self) -> bool {
-        let peek = |tcp: &TcpStream| socket2::SockRef::from(tcp).peek(&mut [std::mem::MaybeUninit::uninit()]);
-        !self.drained() || self.tcp().is_some_and(|tcp| matches!(tcp.try_io(tokio::io::Interest::READABLE, || peek(tcp)), Ok(1..)))
+        let peek = |socket: socket2::SockRef| socket.peek(&mut [std::mem::MaybeUninit::uninit()]);
+        if let Stream::Fresh(s) = self && (!s.emptied.0 || s.waits.get().is_none()) {
+            return s.emptied != (true, crate::clock::tick_msec() as u16) && matches!(s.socket(peek), Some(Ok(1..)))
+        }
+        !self.drained() || self.tcp().is_some_and(|tcp| matches!(tcp.try_io(tokio::io::Interest::READABLE, || peek(tcp.into())), Ok(1..)))
     }
 
     fn most(&self) -> usize {
@@ -480,21 +596,21 @@ impl Stream {
     }
 
     pub fn close(&self) {
-        if let Some(tcp) = self.tcp() { let _ = socket2::SockRef::from(tcp).shutdown(std::net::Shutdown::Both); }
+        self.socket(|s| s.shutdown(std::net::Shutdown::Both));
     }
 }
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Unbuffered($s) => $e, Stream::Pipe($s) => $e, Stream::Shared(shared) => { let $s = &mut *shared.client.lock().unwrap(); $e } Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Fresh($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Unbuffered($s) => $e, Stream::Pipe($s) => $e, Stream::Shared(shared) => { let $s = &mut *shared.client.lock().unwrap(); $e } Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => Poll::Ready(Err(std::io::ErrorKind::Unsupported.into())) }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Unbuffered(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Memcached(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf), Stream::Shared(s) => Pin::new(&mut *s.client.lock().unwrap()).poll_read(cx, buf) };
-        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) | Stream::Ktls(_) | Stream::Unbuffered(_) | Stream::Shared(..) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Fresh(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Unbuffered(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf), Stream::Fastcgi(s) => s.poll_read(cx, buf), Stream::Memcached(s) => s.poll_read(cx, buf), Stream::Http2(s) => s.poll_read(cx, buf), Stream::Shared(s) => Pin::new(&mut *s.client.lock().unwrap()).poll_read(cx, buf) };
+        let wants = match this { Stream::Tcp(_) | Stream::Fresh(_) | Stream::Pipe(_) | Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) | Stream::Ktls(_) | Stream::Unbuffered(_) | Stream::Shared(..) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
             Poll::Ready(Err(e)) if matches!(this, Stream::Client(_)) && e.kind() == std::io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
@@ -511,12 +627,14 @@ impl AsyncWrite for Stream {
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        #[cfg(test)]
+        WRITES.set(WRITES.get() + 1);
         if self.most() < usize::MAX || matches!(*self, Stream::Http2(_)) { return self.poll_write(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b)) }
         each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Unbuffered(s) => s.is_write_vectored(), Stream::Pipe(s) => s.is_write_vectored(), Stream::Shared(s) => s.client.lock().unwrap().is_write_vectored(), Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Fresh(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Unbuffered(s) => s.is_write_vectored(), Stream::Pipe(s) => s.is_write_vectored(), Stream::Shared(s) => s.client.lock().unwrap().is_write_vectored(), Stream::Fastcgi(_) | Stream::Memcached(_) | Stream::Http2(_) => false }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
@@ -614,6 +732,17 @@ pub async fn read_more<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: 
     Ok(n)
 }
 
+pub async fn read_arrived<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    std::future::poll_fn(|cx| {
+        *buf = body_buffer();
+        buf.reserve(max);
+        let mut spare = ReadBuf::uninit(&mut buf.spare_capacity_mut()[..max]);
+        let read = Pin::new(&mut *s).poll_read(cx, &mut spare).map_ok(|()| spare.filled().len());
+        match read { Poll::Ready(Ok(n)) => unsafe { buf.set_len(n) }, _ => recycle_body(std::mem::take(buf)) }
+        read
+    }).await
+}
+
 pub async fn read_more_within<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, time: Duration) -> usize {
     let room = max.saturating_sub(buf.len());
     if room == 0 { return 0 }
@@ -699,7 +828,7 @@ pub trait Flush {
 }
 
 impl Flush for Stream {
-    fn needs_flush(&self) -> bool { !matches!(self, Stream::Tcp(_) | Stream::Ktls(_)) }
+    fn needs_flush(&self) -> bool { !matches!(self, Stream::Tcp(_) | Stream::Fresh(_) | Stream::Ktls(_)) }
 }
 
 impl Flush for Writing<'_, '_> {
@@ -741,6 +870,7 @@ impl Writing<'_, '_> {
         use std::os::fd::AsRawFd;
         let held = match &**self.0.borrow() { Stream::Pipe(Pipe::Answer(answer)) => Some(answer.to.clone()), _ => None };
         if let Some(held) = held { return held.gone().await }
+        if self.0.borrow().unwatched_gone() { return }
         loop {
             let readable = |cx: &mut Context| self.0.borrow().tcp().map_or(Poll::Pending, |tcp| tcp.poll_read_ready(cx));
             if std::future::poll_fn(readable).await.is_err() { return }
@@ -769,6 +899,7 @@ pub async fn gone(client: &Stream) {
     match client {
         Stream::Pipe(Pipe::Answer(answer)) => answer.to.gone().await,
         Stream::Pipe(Pipe::Duplex(..) | Pipe::Reading(_)) => std::future::pending().await,
+        _ if client.unwatched_gone() => {}
         _ => if let Some(tcp) = client.tcp() { closed(tcp).await },
     }
 }
@@ -776,6 +907,9 @@ pub async fn gone(client: &Stream) {
 pub async fn unless_closed<F: Future>(client: &Stream, f: F) -> Option<F::Output> {
     tokio::select! { biased; out = f => Some(out), () = gone(client) => None }
 }
+
+#[cfg(test)]
+thread_local! { pub static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } }
 
 #[cfg(test)]
 pub fn block_on<F: Future>(f: F) -> F::Output {
@@ -834,6 +968,25 @@ mod tests {
             let (mut reads, mut s) = answer(4, Asked::Nothing, false);
             s.shutdown().await.unwrap();
             assert!(matches!(reads.next(&mut got, 9).await, Came::Bytes(0)) && s.write(b"a").await.is_err());
+        });
+    }
+
+    #[test]
+    fn a_wide_stream_is_narrow_while_its_reader_has_no_room_or_its_writer_is_paced() {
+        block_on(async {
+            let (small, wide, data) = (crate::h2::PIPE, 2 * crate::h2::PIPE, vec![b'x'; 1 << 18]);
+            let (mut reads, mut s) = answer(wide, Asked::Nothing, false);
+            let mut got = Vec::new();
+            assert_eq!(s.write(&data).await.unwrap(), wide);
+            assert!(matches!(reads.next(&mut got, wide).await, Came::Bytes(n) if n == wide));
+            assert_eq!(s.write(&data).await.unwrap(), small);
+            assert!(at_once(reads.next(&mut got, 0)).await.is_none() && at_once(s.write(&data)).await.is_none());
+            assert!(matches!(reads.next(&mut got, 2 * wide).await, Came::Bytes(n) if n == small));
+            assert_eq!(s.write(&data).await.unwrap(), wide);
+            assert!(at_once(reads.next(&mut got, 0)).await.is_none() && at_once(s.write(&data)).await.is_none());
+            s.paced();
+            assert!(matches!(reads.next(&mut got, 2 * wide).await, Came::Bytes(n) if n == wide));
+            assert_eq!(s.write(&data).await.unwrap(), small);
         });
     }
 
@@ -953,6 +1106,26 @@ mod tests {
             assert_eq!((buf.as_slice(), buffer().capacity()), (&b"x"[..], 0));
             recycle(Vec::with_capacity(1 << 20));
             assert_eq!(buffer().capacity(), 0);
+        });
+    }
+
+    #[test]
+    fn a_read_that_waits_holds_no_buffer() {
+        block_on(async {
+            let (mut s, mut other) = tokio::io::duplex(1 << 20);
+            let mut buf = Vec::new();
+            recycle_body(Vec::with_capacity(BODY));
+            {
+                let mut read = std::pin::pin!(read_arrived(&mut s, &mut buf, 65536));
+                assert!(at_once(read.as_mut()).await.is_none());
+                assert_eq!(BODIES.with_borrow(Vec::len), 1);
+                other.write_all(&[b'x'; 70000]).await.unwrap();
+                assert_eq!(read.await.unwrap(), 65536);
+            }
+            assert_eq!(buf, [b'x'; 65536]);
+            assert_eq!(read_arrived(&mut s, &mut buf, 65536).await.unwrap(), 70000 - 65536);
+            drop(other);
+            assert_eq!(read_arrived(&mut s, &mut buf, 65536).await.unwrap(), 0);
         });
     }
 
@@ -1095,6 +1268,114 @@ mod tests {
                 assert!(read.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
             }
             assert_eq!(tokio::time::timeout(Duration::from_secs(5), read_until(&mut s, &mut buf, 1, &mut timer, || Some(by))).await, Ok(0));
+        });
+    }
+
+    fn unwatched() -> (Stream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = listener.accept().unwrap().0;
+        socket.set_nonblocking(true).unwrap();
+        (Fresh::from(socket).into_stream(), other)
+    }
+
+    fn watched(s: &Stream) -> bool { matches!(s, Stream::Fresh(f) if f.waits.get().is_some()) }
+
+    #[test]
+    fn a_write_that_blocks_goes_on_once_the_client_reads() {
+        block_on(async {
+            let (mut s, other) = unwatched();
+            let sent: Vec<u8> = (0..16 << 20).map(|i: u32| (i % 251) as u8).collect();
+            let expected = sent.clone();
+            assert!(within(Some(Duration::from_millis(50)), std::future::poll_fn(|cx| {
+                while let Poll::Ready(n) = Pin::new(&mut s).poll_write(cx, &[0; 65536]) { assert!(n.unwrap() > 0); }
+                Poll::<()>::Pending
+            })).await.is_none());
+            assert!(watched(&s));
+            let (mut s, mut other) = { drop((s, other)); unwatched() };
+            let reader = std::thread::spawn(move || { let mut got = Vec::new(); std::io::Read::read_to_end(&mut other, &mut got).unwrap(); got });
+            let (head, rest) = sent.split_at(1000);
+            let n = s.write_vectored(&[IoSlice::new(head), IoSlice::new(rest)]).await.unwrap();
+            s.write_all(&sent[n..]).await.unwrap();
+            s.shutdown().await.unwrap();
+            assert!(reader.join().unwrap() == expected);
+        });
+    }
+
+    #[test]
+    fn an_error_on_a_fresh_socket_ends_it() {
+        block_on(async {
+            for waits in [false, true] {
+                let (mut s, other) = unwatched();
+                if waits { assert!(within(Some(Duration::from_millis(5)), s.read(&mut [0; 4])).await.is_none()); }
+                socket2::SockRef::from(&other).set_linger(Some(Duration::ZERO)).unwrap();
+                drop(other);
+                assert_eq!(s.read(&mut [0; 4]).await.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+                assert_eq!(watched(&s), waits);
+                assert!(s.write(b"x").await.is_err() && !s.waiting());
+                gone(&s).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_fresh_socket_that_cannot_be_watched_is_given_up() {
+        block_on(async {
+            let file = std::net::TcpStream::from(std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()));
+            file.set_nonblocking(true).unwrap_or_default();
+            let mut s = Fresh::from(file).into_stream();
+            assert!(s.socket(|_| ()).is_some() && s.tcp().is_none() && s.socket(|_| ()).is_none() && !s.waiting());
+            assert!(s.read(&mut [0; 4]).await.is_err() && s.write(b"x").await.is_err() && s.shutdown().await.is_err());
+            gone(&s).await;
+        });
+    }
+
+    #[test]
+    fn bytes_left_by_a_full_read_are_found_after_the_socket_is_watched() {
+        block_on(async {
+            let (mut s, mut other) = unwatched();
+            std::io::Write::write_all(&mut other, b"abcd").unwrap();
+            assert_eq!(s.read(&mut [0; 2]).await.unwrap(), 2);
+            assert!(s.waiting() && s.tcp().is_some() && watched(&s) && s.waiting());
+            assert_eq!(s.read(&mut [0; 9]).await.unwrap(), 2);
+            assert!(!s.waiting());
+        });
+    }
+
+    #[test]
+    fn a_client_that_closed_its_side_is_found_gone_and_still_gets_the_answer() {
+        block_on(async {
+            let (mut s, mut other) = unwatched();
+            std::io::Write::write_all(&mut other, b"ab").unwrap();
+            other.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(s.read(&mut [0; 9]).await.unwrap(), 2);
+            gone(&s).await;
+            assert!(!watched(&s) && !s.waiting());
+            assert_eq!(s.read(&mut [0; 9]).await.unwrap(), 0);
+            s.write_all(b"xy").await.unwrap();
+            drop(s);
+            let mut got = Vec::new();
+            std::io::Read::read_to_end(&mut other, &mut got).unwrap();
+            assert_eq!(got, b"xy");
+        });
+    }
+
+    #[test]
+    fn a_fresh_socket_is_watched_only_once_it_has_to_wait() {
+        block_on(async {
+            let (mut s, mut other) = unwatched();
+            std::io::Write::write_all(&mut other, b"abc").unwrap();
+            let (mut buf, mut timer) = (Vec::new(), Timer::default());
+            assert_eq!(read_until(&mut s, &mut buf, 2, &mut timer, || None).await, 2);
+            assert!(s.waiting() && !watched(&s));
+            assert_eq!(read_until(&mut s, &mut buf, 9, &mut timer, || None).await, 1);
+            s.write_all(b"xy").await.unwrap();
+            assert!(!s.waiting() && !watched(&s) && s.is_plain() && !s.needs_flush());
+            assert!(within(Some(Duration::from_millis(20)), s.read(&mut [0; 4])).await.is_none() && watched(&s));
+            std::io::Write::write_all(&mut other, b"d").unwrap();
+            assert_eq!((read_until(&mut s, &mut buf, 9, &mut timer, || None).await, &buf[..]), (1, &b"abcd"[..]));
+            drop(other);
+            gone(&s).await;
         });
     }
 

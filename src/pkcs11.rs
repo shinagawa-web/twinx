@@ -1313,7 +1313,7 @@ mod tests {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         for (curve, oid) in [(Curve::P256, P256_OID), (Curve::P384, P384_OID)] {
             let (pkcs8, point, _) = ring_ec(curve);
-            let loaded = rustls::crypto::ring::default_provider().key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8))).unwrap();
+            let loaded = crate::tls::provider().key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8))).unwrap();
             let want = loaded.public_key().unwrap().as_ref().to_vec();
             let raw = PublicParts::Ec { params: oid.to_vec(), point: point.clone() };
             assert_eq!(spki(&raw).unwrap(), want);

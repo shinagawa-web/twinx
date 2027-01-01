@@ -15,7 +15,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http proxy fastcgi cache/)->plan(12)
+my $t = Test::Nginx->new()->has(qw/http proxy fastcgi cache/)->plan(24)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -69,6 +69,18 @@ for my $by ('proxy', 'fastcgi') {
 	is(states("/$by/stored"), $stale, "$by - value of the stored answer");
 	is(states("/$by/only"), $stale, "$by - value of a 304 without a time");
 	is(states("/$by/gone"), $error, "$by - 304 with a time and no value");
+	is(states("/$by/while_told"), $stale, "$by - while-revalidate of the 304");
+	is(states("/$by/while_stored"), $stale,
+		"$by - while-revalidate of the stored answer");
+	is(states("/$by/while_only"), $stale,
+		"$by - while-revalidate of a 304 without a time");
+	is(states("/$by/replaced"), $error,
+		"$by - if-error beside while-revalidate in the 304");
+	is(state("/$by/while?up") . ', ' . state("/$by/while?down"),
+		'200 MISS, 200 STALE', "$by - while-revalidate of the 200");
+	is(state("/$by/zero?up") . ', ' . state("/$by/zero?down"),
+		'200 MISS, 502 EXPIRED',
+		"$by - if-error beside while-revalidate in the 200");
 }
 
 $t->stop();
@@ -96,7 +108,16 @@ sub fields {
 	my ($kind, $renewal) = @_;
 	my $ended = 'X-Accel-Expires: @' . (time() - 1) . "\r\n";
 	my $value = "Cache-Control: stale-if-error=60\r\n";
+	my $while = "Cache-Control: stale-while-revalidate=60\r\n";
+	my $zero = "Cache-Control: stale-if-error=0, "
+		. "stale-while-revalidate=60\r\n";
 	my %fields = (
+		while_told => ["X-Accel-Expires: \@1\r\n", $ended . $while],
+		while_stored => [$ended . $while, ''],
+		while_only => [$ended, $while],
+		replaced => [$ended, $ended . $zero],
+		while => [$ended . $while, ''],
+		zero => [$ended . $zero, ''],
 		told => ["X-Accel-Expires: \@1\r\n", $ended . $value],
 		stored => [$ended . $value, ''],
 		only => [$ended, $value],

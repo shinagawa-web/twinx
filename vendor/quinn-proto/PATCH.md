@@ -169,7 +169,7 @@ bytes a stream holds that were written and not acknowledged. `Send::write`
 takes no more than the room left (`SendBuffer::unacked`) and otherwise returns
 `Blocked` and marks the stream (`window_blocked`); `StreamsState::received_ack_of`
 queues one `StreamEvent::Writable` for a marked stream once an acknowledgement
-leaves enough room (change 13). A stream blocked this way sends no
+leaves enough room (change 16). A stream blocked this way sends no
 STREAM_DATA_BLOCKED. Acknowledged bytes count as room in any order. No place
 carries a comment.
 
@@ -242,7 +242,54 @@ quinn closes a connection dropped in its handshake with the application code 0.
 Upstream sends that as APPLICATION_ERROR in Initial and Handshake packets, while
 nginx sends NO_ERROR when `client_header_timeout` ends a handshake.
 
-## Change 13: a blocked stream is woken when half of its window is free (#3630)
+## Change 13: a call deprecated by rustls 0.23.49 is allowed (#3700)
+
+`src/crypto/rustls.rs`: `ring::default_provider()` is still used, with an
+`#[allow(deprecated)]`. Nothing else changes. The place carries a comment
+naming #3700.
+
+## Change 14: rustls is given the packet number space of handshake data (#3702)
+
+`src/crypto.rs`, `Session::read_handshake` takes the `SpaceId` the data came in
+as a further argument. `src/lib.rs` exports `SpaceId`, whose missing doc
+comments are added in `src/packet.rs`.
+`src/connection/mod.rs`, `Connection::read_crypto`, passes it, and
+`src/crypto/rustls.rs` calls `read_hs_in_space()` with it. The changed places
+carry a comment naming #3702.
+
+### Why
+
+rustls 0.23.47 deprecated `read_hs()` for `read_hs_in_space()`, which refuses a
+handshake message that starts in one packet number space and goes on in another.
+
+## Change 15: sent packets are kept in a ring (#3630)
+
+`src/connection/sent_packets.rs` (new): `SentPackets` takes the place of the
+`BTreeMap` in `PacketSpace::sent_packets`. It holds the packets in a `VecDeque`
+indexed by packet number. When fewer than one in four slots would hold a packet
+and there are more than 64 slots, the oldest packets move to a map, so a packet
+that stays unacknowledged does not make the ring grow.
+
+`src/connection/mod.rs`, `Connection::set_due_loss_timer` (new):
+`PacketBuilder::finish_and_track` only notes that the loss detection timer is
+due, and `Connection::poll_transmit` sets it once for all packets of a
+transmit. It does so before the bytes count in `total_sent`: after that, a
+server at its anti-amplification limit would stop the timer.
+
+`src/connection/send_buffer.rs`, `SendBuffer::ack`: an acknowledgement of the
+oldest data, with no other range waiting, does not go through the range set.
+
+These places carry a comment. The tests are in `sent_packets.rs`,
+`send_buffer.rs` (`acked_in_any_order`) and `src/tests/mod.rs`
+(`generated_loss_and_reordering`,
+`loss_timer_is_set_when_amplification_limit_is_reached`).
+
+### Why
+
+A large answer sends and acknowledges many packets in order. Each took a search
+in the map, a new setting of the timer and a pass through the range set.
+
+## Change 16: a blocked stream is woken when half of its window is free (#3630)
 
 `src/connection/streams/state.rs`, `StreamsState::received_ack_of`: a stream
 that `stream_send_window` blocked gets its `StreamEvent::Writable` when at most
@@ -274,9 +321,12 @@ memory and cover the patches instead:
 - `frames_before_between_and_after_runs_of_padding_are_all_read` (change 9)
 - `a_connection_whose_first_packet_closes_it_ends_after_three_probe_timeouts`
   (change 10)
-- `a_blocked_writer_is_woken_when_half_of_its_window_is_free` (change 13)
-- `no_answer_hangs_whatever_window_blocks_its_writer` (changes 8 and 13)
 - `a_request_received_with_its_reset_is_read_first_and_credited_once` (change 11)
+- `a_handshake_message_split_over_two_packet_number_spaces_is_an_error` (change 14)
+- `an_answer_with_lost_and_reordered_packets_arrives_whole` (change 15)
+- `the_loss_timer_is_set_when_the_amplification_limit_is_reached` (change 15)
+- `a_blocked_writer_is_woken_when_half_of_its_window_is_free` (change 16)
+- `no_answer_hangs_whatever_window_blocks_its_writer` (changes 8 and 16)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -305,7 +355,8 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    commit of #2492) and the padding change (`git show` the patch commit of
    #2438 that changes `src/frame.rs`) and the close timer of a first packet
    (`git show` the patch commit of #2707) and the data before a reset
-   (`git show` the patch commit of #2802) and the wake at half of the window
+   (`git show` the patch commit of #2802) and the ring of sent packets
+   (`git show` the patch commit of #3630) and the wake at half of the window
    (`git show` the patch commit of #3630), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.
