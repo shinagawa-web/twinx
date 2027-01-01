@@ -4296,7 +4296,7 @@ mod tests {
                 let log = dir.join("log");
                 let _ = std::fs::remove_file(&log);
                 let usual = if usual { "allow all;" } else { "" };
-                let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; server {{ listen 80; http2 on; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
+                let http = format!("events {{ }} http {{ log_format f '$request $uri $status $bytes_sent $body_bytes_sent $request_length $connection_requests $host $http_referer $http_user_agent $http_host $server_protocol $scheme $server_name $server_port $http_x_forwarded_for $upstream_addr'; access_log {0}/log f; error_log {0}/errors; server {{ listen 80; http2 on; root {0}; location / {{ {usual} {lines} }} location /t {{ {usual} return 404 fixed; }} location /full/ {{ {usual} access_log /dev/full; alias {0}/; }} }} }}", dir.display());
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                 assert_eq!(config.servers[0].locations.iter().any(|l| l.level.short.is_some()), usual.is_empty());
                 let (ours, mut client) = tokio::io::duplex(1 << 18);
@@ -4317,14 +4317,18 @@ mod tests {
                 (answers, std::fs::read_to_string(log).unwrap_or_default())
             };
             let window = |size: u32| framed(SETTINGS, 0, 0, &[&[0, 4][..], &size.to_be_bytes()].concat());
-            for lines in ["", "etag off; server_tokens off; add_header X-A 1; keepalive_timeout 5 9;", "open_file_cache max=9; http2_chunk_size 1k; sendfile on;", "expires max; add_header Cache-Control public;", "expires epoch;", "expires modified -1h;"] {
+            for lines in ["", "etag off; server_tokens off; add_header X-A 1; keepalive_timeout 5 9;", "open_file_cache max=9; http2_chunk_size 1k; sendfile on;", "expires max; add_header Cache-Control public;", "expires epoch;", "expires modified -1h;", "try_files $uri $uri/ /a.html =404;"] {
                 for (sent, logged) in [
                     (["/empty", "/a.html?a=1", "/b", "/none", "/dir", "/t"].iter().enumerate().flat_map(|(i, path)| get(2 * i as u32 + 1, "GET", path)).collect(), 6),
                     ([get(1, "HEAD", "/a.html"), get(3, "HEAD", "/t"), get(5, "GET", "/c")].concat(), 3),
                     ([window(3), get(1, "GET", "/a.html")].concat(), 1),
                     ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
                 ] {
-                    let (short, usual) = (served(false, lines, sent.clone()).await, served(true, lines, sent).await);
+                    crate::http::short::TRIED.set(0);
+                    let short = served(false, lines, sent.clone()).await;
+                    assert_eq!(crate::http::short::TRIED.take() > 0, lines.contains("try_files") && logged > 0, "{lines}");
+                    let usual = served(true, lines, sent).await;
+                    assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
                     assert_eq!(short, usual, "{lines}");
                     assert_eq!(short.1.lines().count(), logged, "{lines} {}", short.1);
                 }

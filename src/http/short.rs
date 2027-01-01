@@ -83,7 +83,7 @@ pub struct Files {
 
 const CLOSE: &str = "Connection: close\r\n";
 
-pub struct Asked<'a> { head: bool, pub path: &'a str, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
+pub struct Asked<'a> { head: bool, pub path: &'a str, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
 
@@ -102,11 +102,13 @@ struct Written { status: u16, at: usize, length: Option<usize> }
 struct More { content: Vec<u8>, came: Came, at: usize, length: Option<usize> }
 
 impl Asked<'_> {
+    fn uri(&self) -> &str { self.found.get().map_or(self.path, String::as_str) }
+
     pub fn log(&self, (server, level): (&Server, &Level), (size, passed): (&Size, Option<Passed>), (local, peer, requests, started, length): (SocketAddr, (SocketAddr, u64), u64, crate::clock::Stamp, usize), tell: impl Fn(&str, &str)) {
         if level.access_log.is_empty() { return }
         let method = if self.head { "HEAD" } else { "GET" };
         let brief = crate::vars::Brief {
-            method, uri: self.path, target: self.target, version: self.version, host: self.host, host_line: self.host_line, referer: self.referer, agent: self.agent,
+            method, uri: self.uri(), target: self.target, version: self.version, host: self.host, host_line: self.host_line, referer: self.referer, agent: self.agent,
             server_name: &server.name, local, tls: self.tls, passed,
             peer: peer.0, number: peer.1, requests, started, length, status: size.status, bytes: size.head + size.body, body: size.body,
         };
@@ -126,10 +128,10 @@ impl Short {
         let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
             && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
             && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
-            && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.try_files.is_none() && level.slice == 0
+            && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.slice == 0
             && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero();
         let files = level.proxy.is_none() && level.fastcgi.is_none() && level.script.is_empty();
-        if !plain || !files && level.expires.is_some() { return None }
+        if !plain || !files && (level.expires.is_some() || level.try_files.is_some()) { return None }
         if level.proxy.is_some() { return Direct::of(level).map(Short::Proxy) }
         if level.fastcgi.is_some() { return Records::of(level).map(Short::Fastcgi) }
         if level.script.is_empty() { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
@@ -671,7 +673,9 @@ impl Files {
             && level.gzip_static.is_none() && level.directio.is_none() && level.aio_pool.is_none() && level.max_ranges.is_none()
             && level.disable_symlinks.0 == crate::symlinks::OFF && (level.open_file_cache.is_none() || level.open_file_cache_use.min_uses <= 1)
             && !level.add_header.iter().any(|h| OWN.iter().any(|own| h.0.eq_ignore_ascii_case(own)));
-        if !plain { return None }
+        let known = |part: &Part| match part { Part::Text(text) => crate::vars::plain(text.as_bytes()), Part::Var(var) => matches!(var, Var::Uri) };
+        let tries = level.try_files.as_ref().is_none_or(|tf| level.alias.is_none() && tf.files.iter().all(|(name, _)| name.0.iter().all(known)));
+        if !plain || !tries { return None }
         let (base, cut) = match &level.alias { Some(alias) => (alias, level.alias_len?), None => (&level.root, 0) };
         let expires = match &level.expires { Some((modified, value)) => expires::read(value.fixed()?, *modified).ok()?, None => expires::Expires::Off };
         Some(Files {
@@ -680,13 +684,41 @@ impl Files {
         })
     }
 
+    fn open(&self, level: &Level, path: &std::path::Path) -> crate::ofc::Opened {
+        match &level.open_file_cache {
+            None => kept::open(path, self.most).map(|(file, meta)| (crate::ofc::Handle::Shared(file), meta)),
+            Some(cache) => cache.open_walked(path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
+        }
+    }
+
+    fn found(&self, level: &Level, asked: &Asked) -> Option<(crate::ofc::Handle, std::fs::Metadata)> {
+        let Some(tf) = &level.try_files else {
+            if asked.path.ends_with('/') { return None }
+            return self.open(level, &twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?)).ok()
+        };
+        for (name, wants_dir) in &tf.files {
+            let name = match &name.0[..] {
+                [Part::Var(_)] => Cow::Borrowed(asked.path),
+                parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => asked.path }).collect()),
+            };
+            let path = twinx_engine::try_files::under(&self.base, &name);
+            let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path).map(|(file, meta)| (Some(file), meta)) };
+            match got {
+                Ok((_, meta)) if meta.is_dir() != *wants_dir => {}
+                Ok(_) if *wants_dir => return None,
+                Ok((file, meta)) => {
+                    if let Cow::Owned(name) = name { let _ = asked.found.set(name); }
+                    return Some((file?, meta))
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     fn read(&self, level: &Level, asked: &Asked, most: u64, room: &mut Vec<u8>) -> Option<usize> {
-        if asked.path.ends_with('/') { return None }
-        let path = twinx_engine::try_files::under(&self.base, asked.path.get(self.cut..)?);
-        let (file, meta) = match &level.open_file_cache {
-            None => kept::open(&path, self.most).map(|(file, meta)| (crate::ofc::Handle::Shared(file), meta)),
-            Some(cache) => cache.open_walked(&path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
-        }.ok()?;
+        let (file, meta) = self.found(level, asked)?;
         if !meta.is_file() || !asked.head && meta.len() > most { return None }
         room.clear();
         self.head(level, asked, &meta, room)?;
@@ -695,6 +727,8 @@ impl Files {
             room.resize(head + meta.len() as usize, 0);
             file.read_exact_at(&mut room[head..], 0).ok()?;
         }
+        #[cfg(test)]
+        if level.try_files.is_some() { TRIED.set(TRIED.get() + 1) }
         Some(head)
     }
 
@@ -721,7 +755,7 @@ impl Files {
         out.extend_from_slice(&self.before);
         crate::clock::date_line(|line| out.extend_from_slice(line.as_bytes()));
         out.extend_from_slice(b"Content-Type: ");
-        out.extend(crate::vars::bytes(&content_type(level, exten(asked.path))));
+        out.extend(crate::vars::bytes(&content_type(level, exten(asked.uri()))));
         out.extend_from_slice(b"\r\nContent-Length: ");
         out.extend_from_slice(digits(&mut [0; 20], meta.len()));
         out.extend_from_slice(b"\r\n");
@@ -736,6 +770,9 @@ impl Files {
         Some(())
     }
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static TRIED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
 
 #[cfg(test)]
 thread_local! { static PASSED: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) } }
@@ -849,7 +886,7 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
     let (path, dot, rest) = target(whole)?;
     if !rest.is_empty() { return None }
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path, dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, close: false };
+    let asked = Asked { head: method == b"HEAD", path, found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, close: false };
     let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
@@ -876,7 +913,7 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
     let (mut host, mut host_line, mut referer, mut agent, mut seen, mut count, mut odd) = (None, None, None, None, 0u32, 0, false);
     let mut close = false;
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path, dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, close }) }
+        if rest == b"\r\n" { return Some(Asked { head, path, found: Default::default(), dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, close }) }
         let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
         let mut colon = rest.iter().position(|&c| !plain(c))?;
         if rest[colon] != b':' {
@@ -1384,14 +1421,15 @@ mod tests {
     fn a_location_that_only_sends_files_is_short() {
         let file = &ASKED.replace("/ ", "/a.html ");
         for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;",
-            "expires 1h;", "expires -1h;", "expires 0;", "expires epoch;", "expires max;", "expires off;", "expires modified 1h;", "expires modified -1h;", "expires @15h30m;", "expires 1h; add_header Cache-Control public;"] {
+            "expires 1h;", "expires -1h;", "expires 0;", "expires epoch;", "expires max;", "expires off;", "expires modified 1h;", "expires modified -1h;", "expires @15h30m;", "expires 1h; add_header Cache-Control public;",
+            "try_files $uri =404;", "try_files $uri $uri/ =404;", "try_files $uri $uri.html /x/$uri/y /z /$host;", "try_files $document_uri @n;"] {
             for asked in [file, &file.replace("GET", "HEAD")] {
                 assert!(taken(&format!("server {{ location / {{ {lines} }} }}"), asked), "{lines}");
             }
         }
         for lines in [
             "root /$host;", "alias /$host/;", "gzip_static on;", "gzip on;", "charset utf-8;", "directio 1;", "aio threads=a$host;", "max_ranges 1;", "disable_symlinks on;", "open_file_cache max=9; open_file_cache_min_uses 2;",
-            "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files $uri =404;", "expires $arg_a;", "expires modified $arg_a;", "expires max; proxy_pass http://127.0.0.1:1;", "expires off; fastcgi_pass 127.0.0.1:1;", "expires off; return 200 ok;", "limit_rate 1k;", "internal;", "allow all;",
+            "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files /$host =404;", "try_files $uri $uri$is_args =404;", "alias /x/; try_files $uri =404;", "try_files $uri =404; proxy_pass http://127.0.0.1:1;", "try_files $uri =404; fastcgi_pass 127.0.0.1:1;", "expires $arg_a;", "expires modified $arg_a;", "expires max; proxy_pass http://127.0.0.1:1;", "expires off; fastcgi_pass 127.0.0.1:1;", "expires off; return 200 ok;", "limit_rate 1k;", "internal;", "allow all;",
             "add_header X $uri;", "add_header Accept-Ranges none;", "add_header Content-Range a;", "add_header Content-Encoding a;", "add_header ETag a;", "add_header Last-Modified a;", "access_log /dev/null combined if=$arg_a;", "set $x 1;",
         ] {
             assert!(!taken(&format!("server {{ location / {{ {lines} }} }}"), file), "{lines}");
@@ -1416,7 +1454,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-short-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dir")).unwrap();
-        for (name, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("cut", 9)] {
+        for (name, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("cut", 9), ("spare.gif", 7)] {
             std::fs::write(dir.join(name), vec![b'x'; len]).unwrap();
         }
         std::fs::File::options().write(true).open(dir.join("b")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
@@ -1430,9 +1468,13 @@ mod tests {
             for (lines, most) in [("", 32768), ("sendfile on;", 16384), ("etag off; keepalive_timeout 5 9; add_header X-A \u{e9};", 32768), ("open_file_cache max=9; server_tokens off;", 32768),
                 ("expires 1h;", 32768), ("expires -1h;", 32768), ("expires 0;", 32768), ("expires epoch;", 32768), ("expires max;", 32768), ("expires off;", 32768),
                 ("expires modified 1h;", 32768), ("expires modified -1h;", 32768), ("expires modified 0;", 32768), ("expires @15h30m;", 32768), ("expires @0;", 32768), ("expires @24h;", 32768),
-                ("expires 1h; add_header Cache-Control public; add_header X-A 1;", 32768), ("expires max; add_header Expires 0 always; etag off;", 32768), ("expires off; add_header Cache-Control public;", 32768)] {
+                ("expires 1h; add_header Cache-Control public; add_header X-A 1;", 32768), ("expires max; add_header Expires 0 always; etag off;", 32768), ("expires off; add_header Cache-Control public;", 32768),
+                ("try_files $uri $uri/ =404;", 32768), ("open_file_cache max=9; try_files $uri $uri/ =404;", 32768), ("open_file_cache max=9 inactive=9s; open_file_cache_errors on; try_files $uri /spare.gif =404;", 32768),
+                ("try_files $uri /spare.gif =404;", 32768), ("sendfile on; expires 1h; try_files $uri /dir /none/ /spare.gif/ $uri.none /spare.gif @none;", 16384)] {
                 let config = Arc::new(built(&format!("server {{ root {}; location / {{ {lines} }} }}", dir.display())));
                 for (path, len) in [("empty.txt", 0), ("a.html", 5), ("b", 16384), ("c.gif", 16385), ("d", 32768), ("e", 32769), ("dir", u64::MAX), ("dir/", u64::MAX), ("none", u64::MAX), ("a.html/x", u64::MAX), ("cut", 9)] {
+                    let spare = len == u64::MAX && lines.contains("/spare.gif");
+                    let len = if spare { 7 } else { len };
                     for method in ["GET", "HEAD"] {
                         let asked = format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n\r\n");
                         loop {
@@ -1451,6 +1493,7 @@ mod tests {
                             let usual = answered_bytes(&config, &asked.replace("Host: a", "Host: a\r\nX_Any: 1"), ends().await).await;
                             if crate::clock::seconds() != second { continue }
                             let got = undated(latin(got));
+                            assert!(!spare || got.contains("\r\nContent-Type: image/gif\r\nContent-Length: 7\r\n"), "{lines} {got}");
                             assert_eq!(got, undated(latin(usual)), "{lines} {asked}");
                             assert_eq!(got.contains("\r\nExpires: "), lines.contains("expires") && !lines.contains("expires off;"), "{lines} {got}");
                             break
@@ -1534,6 +1577,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("f"), vec![b'x'; 32768]).unwrap();
+        std::fs::write(dir.join("g.html"), vec![b'x'; 200]).unwrap();
         let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
         crate::stream::block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1548,18 +1592,23 @@ mod tests {
             let line = "$server_port $server_addr $server_name $server_protocol $scheme $remote_port $http_host $http_x_forwarded_for $upstream_addr $upstream_status $upstream_response_time $upstream_connect_time $upstream_header_time $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $remote_addr $remote_user $request_method $uri $request_uri $request $status $body_bytes_sent $bytes_sent $host $connection $connection_requests $request_length $http_referer $http_user_agent";
             let config = |escape: &str, usual: bool| {
                 let (name, also) = if usual { ("usual", "access_log /dev/null p;") } else { ("short", "") };
-                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
+                let http = format!("log_format p '$pipe'; log_format l escape={escape} '{line}'; server {{ server_name s.t; root {0}; error_log {0}/{name}.error; location / {{ access_log {0}/{name} l; {also} }} location /t {{ access_log {0}/{name} l; {also} return 404 gone; }} location /x/ {{ access_log {0}/{name} l; {also} try_files $uri $uri/ /g.html =404; }} location /full {{ access_log /dev/full l; {also} return 200 ok; }} }}", dir.display());
                 assert_eq!(taken(&http, &ASKED.replace("/ ", "/f ")), !usual);
                 Arc::new(built(&http))
             };
             for escape in ["default", "json", "none"] {
-                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n",
+                for asked in ["GET /f?a=%20b HTTP/1.1\r\nHost: a:80\r\n\r\n", "HEAD /f HTTP/1.1\r\nHost: b\r\nUser-Agent:  \"x\" \\ y \r\n\r\n", "GET /t HTTP/1.1\r\nReferer:\r\nHost: a\r\nuser-agent: z\r\n\r\n", "GET /x/none?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
                     &format!("GET /t HTTP/1.1\r\nReferer: \t\u{e9} \r\nX-Any: 1\r\nHost: a\r\nCookie: {}\r\nUser-Agent: \t\r\n\r\n", "c".repeat(2000))] {
-                    for usual in [false, true] { logged(&config(escape, usual), asked, ends(false).await, 100).await; }
+                    for usual in [false, true] {
+                        TRIED.set(0);
+                        logged(&config(escape, usual), asked, ends(false).await, 100).await;
+                        assert_eq!(TRIED.take(), (!usual && asked.contains("/x/")) as u32, "{asked}");
+                    }
                     assert_eq!(log("short"), log("usual"), "{escape} {asked}");
                 }
             }
-            assert_eq!(log("short").lines().count(), 12);
+            assert_eq!(log("short").lines().count(), 15);
+            assert!(log("short").contains("192.0.2.7 - GET /g.html /x/none?a=1 GET /x/none?a=1 HTTP/1.1 200 200 "), "{}", log("short"));
             assert!(log("short").contains("192.0.2.7 - GET /f /f?a=%20b GET /f?a=%20b HTTP/1.1 200 32768 "), "{}", log("short"));
             for usual in [false, true] { logged(&config("none", usual), &ASKED.replace("/ ", "/full "), ends(false).await, 100).await; }
             let undated = |text: String| text.split_once("[alert]").map(|(_, rest)| rest.to_string());
