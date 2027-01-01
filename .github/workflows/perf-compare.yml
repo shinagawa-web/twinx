@@ -111,9 +111,12 @@ jobs:
           | .scenarios[] | . as $scenario
           | $order[] as $server | .servers[$server] | select(. != null and (no_configuration | not)) | .median as $m
           | (if $server == "twinx" or $server == "base" then "twinx " else "" end + $labels[$server]) as $label
+          | (if .not_measured then {} else .differs // {} end) as $differs
           | if $table == "figures" then
-              [$scenario.name, $label, $m.rps, $m.p50_ms, $m.p99_ms, $m.cpu_ms_per_1k_requests, $m.peak_rss_mb,
+              [$scenario.name, $label + (if $differs == {} then "" else " (answer differs)" end), $m.rps, $m.p50_ms, $m.p99_ms, $m.cpu_ms_per_1k_requests, $m.peak_rss_mb,
                if .not_measured then "not measured" else (.error_sums | add) end]
+            elif $table == "differs" then
+              ($differs | to_entries[] | [$label, $scenario.name, .key, .value.nginx // "none", .value.answered // "none", .value.reason])
             elif .not_measured then
               [$label, $scenario.name, "all", .not_measured]
             elif $m.errors then
@@ -122,10 +125,17 @@ jobs:
           | row
           EOF
           jq -r --arg table reasons -f rows.jq parts/*.json | sort > reasons
+          jq -r --arg table differs -f rows.jq parts/*.json | sort > differs
           {
             echo '| Scenario | Server | Requests/s | p50 ms | p99 ms | CPU ms per 1000 requests | Peak memory MB | Errors |'
             echo '|---|---|---|---|---|---|---|---|'
             jq -r --arg table figures -f rows.jq parts/*.json
+            if [ -s differs ]; then
+              printf '\n### Answers that differ\n\n'
+              echo '| Server | Scenario | Field | nginx | Answered | Reason |'
+              echo '|---|---|---|---|---|---|'
+              cat differs
+            fi
             printf '\n### Not measured\n\n'
             if [ -s reasons ]; then
               echo '| Server | Scenario | Rounds | Reason |'

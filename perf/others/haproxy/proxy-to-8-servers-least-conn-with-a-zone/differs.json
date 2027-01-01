@@ -1,0 +1,3 @@
+{
+  "x-peer": "among servers with equally few connections, HAProxy does not choose in their order as nginx does"
+}

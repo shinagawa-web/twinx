@@ -35,6 +35,7 @@ import statistics
 import subprocess
 import threading
 import time
+import zlib
 
 import certs
 import udp
@@ -45,6 +46,7 @@ from scenarios import (ANY, BACKEND, BACKEND_H2, BACKEND_TLS, BACKEND_VERIFIED, 
 WORK = "/work"
 PORTS = {"nginx": 8080, "base": 8081, "twinx": 8082}
 OTHERS, OTHERS_PORT = "/others", 8140
+DIFFERS = "differs.json"
 TICK = os.sysconf("SC_CLK_TCK")
 AFTER_CLIENTS = 2
 
@@ -209,12 +211,36 @@ def other_conf(name, q, prefix, workers):
         return None
     values = {"@prefix@": prefix, "@port@": str(PORTS[name]), "@workers@": str(workers)}
     conf = {}
-    for file in sorted(os.listdir(where)):
+    for file in sorted(set(os.listdir(where)) - {DIFFERS}):
         text = open(f"{where}/{file}").read()
         for k, v in values.items():
             text = text.replace(k, v)
         conf[file] = text
     return conf
+
+
+def checked(expect):
+    """What another server must answer as nginx does: the status, the version, the body and the
+    headers the scenario expects, but for Connection: HTTP/1.1 keeps a connection without it."""
+    return ({"status", "version", "length", "body"} | set(expect)) - {"connection"}
+
+
+def may_differ(name, q, root=OTHERS):
+    """The fields of scenario q's answer that cannot be nginx's for another server, each with the
+    reason, from its differs.json; empty without one."""
+    path = f"{root}/{name}/{slug(q)}/{DIFFERS}"
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        fields = json.load(f)
+    if not isinstance(fields, dict) or not fields or not all(isinstance(v, str) and v.strip() for v in fields.values()):
+        raise SystemExit(f"{path} does not name fields, each with a reason")
+    if q.get("tool") in ("websocket", "udp"):
+        raise SystemExit(f"{path}: the answers of this scenario are not compared by field")
+    wrong = sorted(set(fields) - (checked(q["expect"]) - {"status", "version", "body"}))
+    if wrong:
+        raise SystemExit(f"{path} names what is not checked or must be nginx's: {', '.join(wrong)}")
+    return fields
 
 
 def definition(q):
@@ -275,18 +301,31 @@ def answer(port, q, whole=False):
         elif got["length"]:
             raise RuntimeError(f"curl: no file for a body of {got['length']} bytes")
         got["body"] = hashlib.sha256(body).hexdigest()
+        got["unpacked"] = unpacked(body) if got.get("content-encoding") == "gzip" else None
         return got
     return {k: got.get(k) for k in q["expect"]}
 
 
-def against(got, nginx, expect):
-    """What another server answered otherwise than nginx: what makes it another answer (the
-    status, the version, the body and the headers the scenario expects), and the headers that
-    may differ. Connection may: HTTP/1.1 keeps a connection without it."""
-    differ = {k: [nginx.get(k), got.get(k)] for k in sorted({*nginx, *got}) if nginx.get(k) != got.get(k)
+def unpacked(body):
+    """A digest of what a gzipped body holds; None when it cannot be unpacked."""
+    try:
+        return hashlib.sha256(gzip.decompress(body)).hexdigest()
+    except (OSError, EOFError, zlib.error):
+        return None
+
+
+def against(got, nginx, expect, allowed=()):
+    """What another server answered otherwise than nginx: what makes it another answer, the
+    headers that may differ in any scenario, and the fields of allowed that do. Where the
+    length of a gzipped body is allowed to differ, the body is compared unpacked."""
+    differ = {k: [nginx.get(k), got.get(k)] for k in sorted({*nginx, *got} - {"unpacked"}) if nginx.get(k) != got.get(k)
               and not (k == "date" and k in nginx and k in got)}
-    must = ({"status", "version", "length", "body"} | set(expect)) - {"connection"}
-    return {k: v for k, v in differ.items() if k in must}, {k: v for k, v in differ.items() if k not in must}
+    if "length" in allowed and got["unpacked"] and got["unpacked"] == nginx["unpacked"]:
+        differ.pop("body", None)
+    must = checked(expect)
+    return ({k: v for k, v in differ.items() if k in must and k not in allowed},
+            {k: v for k, v in differ.items() if k not in must},
+            {k: v for k, v in differ.items() if k in allowed})
 
 
 def url(port, q):
@@ -934,6 +973,9 @@ def main():
               and (not args.scenario or q["name"] in args.scenario)]
     if not wanted:
         raise SystemExit("no such scenario")
+    for name in others:
+        for q in wanted:
+            may_differ(name, q)
     certs.make(WORK)
     backend_prefix = f"{WORK}/backend"
     write_prefix(backend_prefix, {"html/4k.bin": 4096, "html/1m.bin": 1 << 20, "html/10m.bin": 10 << 20,
@@ -1025,8 +1067,14 @@ def main():
             except RuntimeError as e:
                 got = str(e)
             if whole and name in others and isinstance(got, dict) and nginx_whole:
-                other_answer, state[name]["headers_not_as_nginx"] = against(got, nginx_whole, q["expect"])
+                allowed = may_differ(name, q)
+                other_answer, state[name]["headers_not_as_nginx"], differs = against(got, nginx_whole, q["expect"], allowed)
+                if allowed:
+                    state[name]["differs"] = {k: {"nginx": v[0], "answered": v[1], "reason": allowed[k]} for k, v in differs.items()}
                 got, want = other_answer, {}
+                left_over = sorted(set(allowed) - set(differs))
+                if not got and left_over:
+                    got, want = f"as nginx in {', '.join(left_over)}", f"otherwise, as its {DIFFERS} says"
             elif name == "nginx":
                 reference = got
                 want = dict(q["expect"])

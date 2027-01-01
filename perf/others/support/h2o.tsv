@@ -18,7 +18,7 @@ files	static 1m, 64 connections	yes	file.dir (sendfile); file is opened once per
 files	static 4k	yes	file.dir	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/srcdoc/configure/file_directives.mt
 files	try_files, to a 4k file	yes	a sequence of handlers on the path: file.dir, then file.file; the file handler passes on to the next when the file is missing; the order is to be confirmed by a run	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/lib/handler/file.c
 files	range, 4k of 1m	yes	file.dir, Range is built in	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/lib/handler/file.c
-files	304	differs	file.dir, If-Modified-Since is built in; the 304 has no Last-Modified, which nginx sends, so it does not pass the check and is not measured (tried)	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/lib/handler/file.c
+files	304	differs	file.dir, If-Modified-Since is built in; the 304 has no Last-Modified, which nginx sends; differs.json names it (tried)	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/lib/handler/file.c
 files	gzip, 64k of text	yes	compress: [gzip] at quality 1 (default, as nginx); .txt must be is_compressible	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/srcdoc/configure/compress_directives.mt
 files	gunzip, 64k of text	yes	file.send-compressed: gunzip, with the plain file removed (it is taken first if present)	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/srcdoc/configure/file_directives.mt
 files	gzip_static, 64k of text	yes	file.send-compressed: ON	https://github.com/h2o/h2o/blob/52a347613224200d184b8272815bc5fa8cdd5878/srcdoc/configure/file_directives.mt
