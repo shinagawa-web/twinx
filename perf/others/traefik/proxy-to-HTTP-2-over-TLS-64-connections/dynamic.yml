@@ -1,0 +1,29 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - headers
+      service: backend
+  middlewares:
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: https://127.0.0.1:8490
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64
+      insecureSkipVerify: true

@@ -1,0 +1,40 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - buffering
+      - retry
+      - headers
+      service: backend
+  middlewares:
+    buffering:
+      buffering:
+        memRequestBodyBytes: 16384
+        disableResponseBuffer: true
+    retry:
+      retry:
+        attempts: 5
+        status:
+        - "500"
+        retryNonIdempotentMethod: true
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: backend
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: h2c://127.0.0.1:8190
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64

@@ -1,0 +1,18 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  main:
+    address: 127.0.0.1:@port@
+    transport:
+      keepAliveMaxRequests: 1000
+    forwardedHeaders:
+      insecure: true
+      notAppendXForwardedFor: true
+    http:
+      aliasHeadersStrategy: delete
+
+providers:
+  file:
+    filename: @prefix@/conf/dynamic.yml
