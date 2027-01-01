@@ -1,0 +1,262 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	@r0 path_regexp ^/r0/
+	handle @r0 {
+		respond "ok 0
+" 200
+	}
+	@r1 path_regexp ^/r1/
+	handle @r1 {
+		respond "ok 1
+" 200
+	}
+	@r2 path_regexp ^/r2/
+	handle @r2 {
+		respond "ok 2
+" 200
+	}
+	@r3 path_regexp ^/r3/
+	handle @r3 {
+		respond "ok 3
+" 200
+	}
+	@r4 path_regexp ^/r4/
+	handle @r4 {
+		respond "ok 4
+" 200
+	}
+	@r5 path_regexp ^/r5/
+	handle @r5 {
+		respond "ok 5
+" 200
+	}
+	@r6 path_regexp ^/r6/
+	handle @r6 {
+		respond "ok 6
+" 200
+	}
+	@r7 path_regexp ^/r7/
+	handle @r7 {
+		respond "ok 7
+" 200
+	}
+	@r8 path_regexp ^/r8/
+	handle @r8 {
+		respond "ok 8
+" 200
+	}
+	@r9 path_regexp ^/r9/
+	handle @r9 {
+		respond "ok 9
+" 200
+	}
+	@r10 path_regexp ^/r10/
+	handle @r10 {
+		respond "ok 10
+" 200
+	}
+	@r11 path_regexp ^/r11/
+	handle @r11 {
+		respond "ok 11
+" 200
+	}
+	@r12 path_regexp ^/r12/
+	handle @r12 {
+		respond "ok 12
+" 200
+	}
+	@r13 path_regexp ^/r13/
+	handle @r13 {
+		respond "ok 13
+" 200
+	}
+	@r14 path_regexp ^/r14/
+	handle @r14 {
+		respond "ok 14
+" 200
+	}
+	@r15 path_regexp ^/r15/
+	handle @r15 {
+		respond "ok 15
+" 200
+	}
+	@r16 path_regexp ^/r16/
+	handle @r16 {
+		respond "ok 16
+" 200
+	}
+	@r17 path_regexp ^/r17/
+	handle @r17 {
+		respond "ok 17
+" 200
+	}
+	@r18 path_regexp ^/r18/
+	handle @r18 {
+		respond "ok 18
+" 200
+	}
+	@r19 path_regexp ^/r19/
+	handle @r19 {
+		respond "ok 19
+" 200
+	}
+	@r20 path_regexp ^/r20/
+	handle @r20 {
+		respond "ok 20
+" 200
+	}
+	@r21 path_regexp ^/r21/
+	handle @r21 {
+		respond "ok 21
+" 200
+	}
+	@r22 path_regexp ^/r22/
+	handle @r22 {
+		respond "ok 22
+" 200
+	}
+	@r23 path_regexp ^/r23/
+	handle @r23 {
+		respond "ok 23
+" 200
+	}
+	@r24 path_regexp ^/r24/
+	handle @r24 {
+		respond "ok 24
+" 200
+	}
+	@r25 path_regexp ^/r25/
+	handle @r25 {
+		respond "ok 25
+" 200
+	}
+	@r26 path_regexp ^/r26/
+	handle @r26 {
+		respond "ok 26
+" 200
+	}
+	@r27 path_regexp ^/r27/
+	handle @r27 {
+		respond "ok 27
+" 200
+	}
+	@r28 path_regexp ^/r28/
+	handle @r28 {
+		respond "ok 28
+" 200
+	}
+	@r29 path_regexp ^/r29/
+	handle @r29 {
+		respond "ok 29
+" 200
+	}
+	@r30 path_regexp ^/r30/
+	handle @r30 {
+		respond "ok 30
+" 200
+	}
+	@r31 path_regexp ^/r31/
+	handle @r31 {
+		respond "ok 31
+" 200
+	}
+	@r32 path_regexp ^/r32/
+	handle @r32 {
+		respond "ok 32
+" 200
+	}
+	@r33 path_regexp ^/r33/
+	handle @r33 {
+		respond "ok 33
+" 200
+	}
+	@r34 path_regexp ^/r34/
+	handle @r34 {
+		respond "ok 34
+" 200
+	}
+	@r35 path_regexp ^/r35/
+	handle @r35 {
+		respond "ok 35
+" 200
+	}
+	@r36 path_regexp ^/r36/
+	handle @r36 {
+		respond "ok 36
+" 200
+	}
+	@r37 path_regexp ^/r37/
+	handle @r37 {
+		respond "ok 37
+" 200
+	}
+	@r38 path_regexp ^/r38/
+	handle @r38 {
+		respond "ok 38
+" 200
+	}
+	@r39 path_regexp ^/r39/
+	handle @r39 {
+		respond "ok 39
+" 200
+	}
+	@r40 path_regexp ^/r40/
+	handle @r40 {
+		respond "ok 40
+" 200
+	}
+	@r41 path_regexp ^/r41/
+	handle @r41 {
+		respond "ok 41
+" 200
+	}
+	@r42 path_regexp ^/r42/
+	handle @r42 {
+		respond "ok 42
+" 200
+	}
+	@r43 path_regexp ^/r43/
+	handle @r43 {
+		respond "ok 43
+" 200
+	}
+	@r44 path_regexp ^/r44/
+	handle @r44 {
+		respond "ok 44
+" 200
+	}
+	@r45 path_regexp ^/r45/
+	handle @r45 {
+		respond "ok 45
+" 200
+	}
+	@r46 path_regexp ^/r46/
+	handle @r46 {
+		respond "ok 46
+" 200
+	}
+	@r47 path_regexp ^/r47/
+	handle @r47 {
+		respond "ok 47
+" 200
+	}
+	@r48 path_regexp ^/r48/
+	handle @r48 {
+		respond "ok 48
+" 200
+	}
+	@r49 path_regexp ^/r49/
+	handle @r49 {
+		respond "ok 49
+" 200
+	}
+	handle {
+		respond 404
+	}
+}

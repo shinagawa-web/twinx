@@ -1,0 +1,563 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	@r0 header_regexp Host (?i)^a0\.r\.test(:[0-9]+)?$
+	handle @r0 {
+		respond "r 0
+" 200
+	}
+	@r1 header_regexp Host (?i)^a1\.r\.test(:[0-9]+)?$
+	handle @r1 {
+		respond "r 1
+" 200
+	}
+	@r2 header_regexp Host (?i)^a2\.r\.test(:[0-9]+)?$
+	handle @r2 {
+		respond "r 2
+" 200
+	}
+	@r3 header_regexp Host (?i)^a3\.r\.test(:[0-9]+)?$
+	handle @r3 {
+		respond "r 3
+" 200
+	}
+	@r4 header_regexp Host (?i)^a4\.r\.test(:[0-9]+)?$
+	handle @r4 {
+		respond "r 4
+" 200
+	}
+	@r5 header_regexp Host (?i)^a5\.r\.test(:[0-9]+)?$
+	handle @r5 {
+		respond "r 5
+" 200
+	}
+	@r6 header_regexp Host (?i)^a6\.r\.test(:[0-9]+)?$
+	handle @r6 {
+		respond "r 6
+" 200
+	}
+	@r7 header_regexp Host (?i)^a7\.r\.test(:[0-9]+)?$
+	handle @r7 {
+		respond "r 7
+" 200
+	}
+	@r8 header_regexp Host (?i)^a8\.r\.test(:[0-9]+)?$
+	handle @r8 {
+		respond "r 8
+" 200
+	}
+	@r9 header_regexp Host (?i)^a9\.r\.test(:[0-9]+)?$
+	handle @r9 {
+		respond "r 9
+" 200
+	}
+	@r10 header_regexp Host (?i)^a10\.r\.test(:[0-9]+)?$
+	handle @r10 {
+		respond "r 10
+" 200
+	}
+	@r11 header_regexp Host (?i)^a11\.r\.test(:[0-9]+)?$
+	handle @r11 {
+		respond "r 11
+" 200
+	}
+	@r12 header_regexp Host (?i)^a12\.r\.test(:[0-9]+)?$
+	handle @r12 {
+		respond "r 12
+" 200
+	}
+	@r13 header_regexp Host (?i)^a13\.r\.test(:[0-9]+)?$
+	handle @r13 {
+		respond "r 13
+" 200
+	}
+	@r14 header_regexp Host (?i)^a14\.r\.test(:[0-9]+)?$
+	handle @r14 {
+		respond "r 14
+" 200
+	}
+	@r15 header_regexp Host (?i)^a15\.r\.test(:[0-9]+)?$
+	handle @r15 {
+		respond "r 15
+" 200
+	}
+	@r16 header_regexp Host (?i)^a16\.r\.test(:[0-9]+)?$
+	handle @r16 {
+		respond "r 16
+" 200
+	}
+	@r17 header_regexp Host (?i)^a17\.r\.test(:[0-9]+)?$
+	handle @r17 {
+		respond "r 17
+" 200
+	}
+	@r18 header_regexp Host (?i)^a18\.r\.test(:[0-9]+)?$
+	handle @r18 {
+		respond "r 18
+" 200
+	}
+	@r19 header_regexp Host (?i)^a19\.r\.test(:[0-9]+)?$
+	handle @r19 {
+		respond "r 19
+" 200
+	}
+	@r20 header_regexp Host (?i)^a20\.r\.test(:[0-9]+)?$
+	handle @r20 {
+		respond "r 20
+" 200
+	}
+	@r21 header_regexp Host (?i)^a21\.r\.test(:[0-9]+)?$
+	handle @r21 {
+		respond "r 21
+" 200
+	}
+	@r22 header_regexp Host (?i)^a22\.r\.test(:[0-9]+)?$
+	handle @r22 {
+		respond "r 22
+" 200
+	}
+	@r23 header_regexp Host (?i)^a23\.r\.test(:[0-9]+)?$
+	handle @r23 {
+		respond "r 23
+" 200
+	}
+	@r24 header_regexp Host (?i)^a24\.r\.test(:[0-9]+)?$
+	handle @r24 {
+		respond "r 24
+" 200
+	}
+	@r25 header_regexp Host (?i)^a25\.r\.test(:[0-9]+)?$
+	handle @r25 {
+		respond "r 25
+" 200
+	}
+	@r26 header_regexp Host (?i)^a26\.r\.test(:[0-9]+)?$
+	handle @r26 {
+		respond "r 26
+" 200
+	}
+	@r27 header_regexp Host (?i)^a27\.r\.test(:[0-9]+)?$
+	handle @r27 {
+		respond "r 27
+" 200
+	}
+	@r28 header_regexp Host (?i)^a28\.r\.test(:[0-9]+)?$
+	handle @r28 {
+		respond "r 28
+" 200
+	}
+	@r29 header_regexp Host (?i)^a29\.r\.test(:[0-9]+)?$
+	handle @r29 {
+		respond "r 29
+" 200
+	}
+	@r30 header_regexp Host (?i)^a30\.r\.test(:[0-9]+)?$
+	handle @r30 {
+		respond "r 30
+" 200
+	}
+	@r31 header_regexp Host (?i)^a31\.r\.test(:[0-9]+)?$
+	handle @r31 {
+		respond "r 31
+" 200
+	}
+	@r32 header_regexp Host (?i)^a32\.r\.test(:[0-9]+)?$
+	handle @r32 {
+		respond "r 32
+" 200
+	}
+	@r33 header_regexp Host (?i)^a33\.r\.test(:[0-9]+)?$
+	handle @r33 {
+		respond "r 33
+" 200
+	}
+	@r34 header_regexp Host (?i)^a34\.r\.test(:[0-9]+)?$
+	handle @r34 {
+		respond "r 34
+" 200
+	}
+	@r35 header_regexp Host (?i)^a35\.r\.test(:[0-9]+)?$
+	handle @r35 {
+		respond "r 35
+" 200
+	}
+	@r36 header_regexp Host (?i)^a36\.r\.test(:[0-9]+)?$
+	handle @r36 {
+		respond "r 36
+" 200
+	}
+	@r37 header_regexp Host (?i)^a37\.r\.test(:[0-9]+)?$
+	handle @r37 {
+		respond "r 37
+" 200
+	}
+	@r38 header_regexp Host (?i)^a38\.r\.test(:[0-9]+)?$
+	handle @r38 {
+		respond "r 38
+" 200
+	}
+	@r39 header_regexp Host (?i)^a39\.r\.test(:[0-9]+)?$
+	handle @r39 {
+		respond "r 39
+" 200
+	}
+	@r40 header_regexp Host (?i)^a40\.r\.test(:[0-9]+)?$
+	handle @r40 {
+		respond "r 40
+" 200
+	}
+	@r41 header_regexp Host (?i)^a41\.r\.test(:[0-9]+)?$
+	handle @r41 {
+		respond "r 41
+" 200
+	}
+	@r42 header_regexp Host (?i)^a42\.r\.test(:[0-9]+)?$
+	handle @r42 {
+		respond "r 42
+" 200
+	}
+	@r43 header_regexp Host (?i)^a43\.r\.test(:[0-9]+)?$
+	handle @r43 {
+		respond "r 43
+" 200
+	}
+	@r44 header_regexp Host (?i)^a44\.r\.test(:[0-9]+)?$
+	handle @r44 {
+		respond "r 44
+" 200
+	}
+	@r45 header_regexp Host (?i)^a45\.r\.test(:[0-9]+)?$
+	handle @r45 {
+		respond "r 45
+" 200
+	}
+	@r46 header_regexp Host (?i)^a46\.r\.test(:[0-9]+)?$
+	handle @r46 {
+		respond "r 46
+" 200
+	}
+	@r47 header_regexp Host (?i)^a47\.r\.test(:[0-9]+)?$
+	handle @r47 {
+		respond "r 47
+" 200
+	}
+	@r48 header_regexp Host (?i)^a48\.r\.test(:[0-9]+)?$
+	handle @r48 {
+		respond "r 48
+" 200
+	}
+	@r49 header_regexp Host (?i)^a49\.r\.test(:[0-9]+)?$
+	handle @r49 {
+		respond "r 49
+" 200
+	}
+	handle {
+		respond "ok
+" 200
+	}
+}
+
+http://*.w0.test:@port@ {
+	bind 127.0.0.1
+	respond "w 0
+" 200
+}
+
+http://*.w1.test:@port@ {
+	bind 127.0.0.1
+	respond "w 1
+" 200
+}
+
+http://*.w2.test:@port@ {
+	bind 127.0.0.1
+	respond "w 2
+" 200
+}
+
+http://*.w3.test:@port@ {
+	bind 127.0.0.1
+	respond "w 3
+" 200
+}
+
+http://*.w4.test:@port@ {
+	bind 127.0.0.1
+	respond "w 4
+" 200
+}
+
+http://*.w5.test:@port@ {
+	bind 127.0.0.1
+	respond "w 5
+" 200
+}
+
+http://*.w6.test:@port@ {
+	bind 127.0.0.1
+	respond "w 6
+" 200
+}
+
+http://*.w7.test:@port@ {
+	bind 127.0.0.1
+	respond "w 7
+" 200
+}
+
+http://*.w8.test:@port@ {
+	bind 127.0.0.1
+	respond "w 8
+" 200
+}
+
+http://*.w9.test:@port@ {
+	bind 127.0.0.1
+	respond "w 9
+" 200
+}
+
+http://*.w10.test:@port@ {
+	bind 127.0.0.1
+	respond "w 10
+" 200
+}
+
+http://*.w11.test:@port@ {
+	bind 127.0.0.1
+	respond "w 11
+" 200
+}
+
+http://*.w12.test:@port@ {
+	bind 127.0.0.1
+	respond "w 12
+" 200
+}
+
+http://*.w13.test:@port@ {
+	bind 127.0.0.1
+	respond "w 13
+" 200
+}
+
+http://*.w14.test:@port@ {
+	bind 127.0.0.1
+	respond "w 14
+" 200
+}
+
+http://*.w15.test:@port@ {
+	bind 127.0.0.1
+	respond "w 15
+" 200
+}
+
+http://*.w16.test:@port@ {
+	bind 127.0.0.1
+	respond "w 16
+" 200
+}
+
+http://*.w17.test:@port@ {
+	bind 127.0.0.1
+	respond "w 17
+" 200
+}
+
+http://*.w18.test:@port@ {
+	bind 127.0.0.1
+	respond "w 18
+" 200
+}
+
+http://*.w19.test:@port@ {
+	bind 127.0.0.1
+	respond "w 19
+" 200
+}
+
+http://*.w20.test:@port@ {
+	bind 127.0.0.1
+	respond "w 20
+" 200
+}
+
+http://*.w21.test:@port@ {
+	bind 127.0.0.1
+	respond "w 21
+" 200
+}
+
+http://*.w22.test:@port@ {
+	bind 127.0.0.1
+	respond "w 22
+" 200
+}
+
+http://*.w23.test:@port@ {
+	bind 127.0.0.1
+	respond "w 23
+" 200
+}
+
+http://*.w24.test:@port@ {
+	bind 127.0.0.1
+	respond "w 24
+" 200
+}
+
+http://*.w25.test:@port@ {
+	bind 127.0.0.1
+	respond "w 25
+" 200
+}
+
+http://*.w26.test:@port@ {
+	bind 127.0.0.1
+	respond "w 26
+" 200
+}
+
+http://*.w27.test:@port@ {
+	bind 127.0.0.1
+	respond "w 27
+" 200
+}
+
+http://*.w28.test:@port@ {
+	bind 127.0.0.1
+	respond "w 28
+" 200
+}
+
+http://*.w29.test:@port@ {
+	bind 127.0.0.1
+	respond "w 29
+" 200
+}
+
+http://*.w30.test:@port@ {
+	bind 127.0.0.1
+	respond "w 30
+" 200
+}
+
+http://*.w31.test:@port@ {
+	bind 127.0.0.1
+	respond "w 31
+" 200
+}
+
+http://*.w32.test:@port@ {
+	bind 127.0.0.1
+	respond "w 32
+" 200
+}
+
+http://*.w33.test:@port@ {
+	bind 127.0.0.1
+	respond "w 33
+" 200
+}
+
+http://*.w34.test:@port@ {
+	bind 127.0.0.1
+	respond "w 34
+" 200
+}
+
+http://*.w35.test:@port@ {
+	bind 127.0.0.1
+	respond "w 35
+" 200
+}
+
+http://*.w36.test:@port@ {
+	bind 127.0.0.1
+	respond "w 36
+" 200
+}
+
+http://*.w37.test:@port@ {
+	bind 127.0.0.1
+	respond "w 37
+" 200
+}
+
+http://*.w38.test:@port@ {
+	bind 127.0.0.1
+	respond "w 38
+" 200
+}
+
+http://*.w39.test:@port@ {
+	bind 127.0.0.1
+	respond "w 39
+" 200
+}
+
+http://*.w40.test:@port@ {
+	bind 127.0.0.1
+	respond "w 40
+" 200
+}
+
+http://*.w41.test:@port@ {
+	bind 127.0.0.1
+	respond "w 41
+" 200
+}
+
+http://*.w42.test:@port@ {
+	bind 127.0.0.1
+	respond "w 42
+" 200
+}
+
+http://*.w43.test:@port@ {
+	bind 127.0.0.1
+	respond "w 43
+" 200
+}
+
+http://*.w44.test:@port@ {
+	bind 127.0.0.1
+	respond "w 44
+" 200
+}
+
+http://*.w45.test:@port@ {
+	bind 127.0.0.1
+	respond "w 45
+" 200
+}
+
+http://*.w46.test:@port@ {
+	bind 127.0.0.1
+	respond "w 46
+" 200
+}
+
+http://*.w47.test:@port@ {
+	bind 127.0.0.1
+	respond "w 47
+" 200
+}
+
+http://*.w48.test:@port@ {
+	bind 127.0.0.1
+	respond "w 48
+" 200
+}
+
+http://*.w49.test:@port@ {
+	bind 127.0.0.1
+	respond "w 49
+" 200
+}

@@ -1,0 +1,21 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle_path /a/* {
+		@post method POST
+		respond @post 405
+		root @prefix@/html
+		header Cache-Control max-age=3600
+		file_server {
+			index none.html i.html
+		}
+	}
+	handle {
+		respond 404
+	}
+}

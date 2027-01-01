@@ -1,0 +1,24 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle /none {
+		error 404
+	}
+	handle /out {
+		respond "ok
+" 200
+	}
+	handle {
+		respond 404
+	}
+	handle_errors 404 {
+		rewrite * /out
+		respond /out "ok
+" 200
+	}
+}
