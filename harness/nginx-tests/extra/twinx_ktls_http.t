@@ -76,17 +76,19 @@ my @cases = (
 	['TLSv1_3', undef, 'TLS_CHACHA20_POLY1305_SHA256', 'TLS 1.3 ChaCha20'],
 );
 
-$t->try_run('no ssl_conf_command')->plan(8 * @cases);
+$t->try_run('no ssl_conf_command')->plan(10 * @cases);
 
 for my $case (@cases) {
 	my ($version, $cipher, $suite, $name) = @$case;
 
 	my $before = tls_stat();
-	my ($small, $body, $open) = fetch(8443, $version, $cipher, $suite);
+	my ($small, $body, $open, $again) = fetch(8443, $version, $cipher, $suite);
 	my $after = settle($before);
 
 	is($small, 'SEE-THIS', "$name ktls small body");
 	ok(defined $body && $body eq $big, "$name ktls big body");
+	is($again, 'SEE-THIS', "$name ktls request after the big body");
+	is(delta($before, $after, 'TlsDecryptError'), 0, "$name TlsDecryptError");
 	cmp_ok(delta($before, $after, 'TlsTxSw'), '>', 0, "$name TlsTxSw rose");
 	cmp_ok(delta($before, $after, 'TlsRxSw'), '>', 0, "$name TlsRxSw rose");
 	cmp_ok(delta($before, $open, 'TlsCurrTxSw'), '>', 0,
@@ -146,8 +148,9 @@ sub fetch {
 	my $small = request($s, '/index.html');
 	my $body = request($s, '/big.html');
 	my $open = tls_stat();
+	my $again = request($s, '/index.html');
 	close $s;
-	return ($small, $body, $open);
+	return ($small, $body, $open, $again);
 }
 
 sub request {

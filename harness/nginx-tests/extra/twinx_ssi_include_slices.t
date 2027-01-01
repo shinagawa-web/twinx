@@ -32,6 +32,7 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     proxy_cache_path  %%TESTDIR%%/cache  keys_zone=NAME:1m;
+    log_format cache "$uri $upstream_cache_status";
 
     server {
         listen       127.0.0.1:8080;
@@ -52,6 +53,8 @@ http {
 
         location /cached/ {
             slice 100000;
+            log_subrequest on;
+            access_log %%TESTDIR%%/cache.log cache;
             proxy_cache NAME;
             proxy_cache_key $uri$slice_range;
             proxy_cache_valid 200 206 1h;
@@ -75,7 +78,7 @@ my $long = join('', map { sprintf "%07d\n", $_ } 1 .. 31250);
 
 $t->run_daemon(\&http_daemon, port(8081), $t->testdir(), $long, $size,
 	\%pages);
-$t->plan(7)->run()->waitforsocket('127.0.0.1:' . port(8081));
+$t->plan(9)->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my ($during, $body) = get($t, '/one', '/plain/one');
 
@@ -95,6 +98,13 @@ ok($body eq "a $long b", 'cache, body');
 ($during, $body) = get($t, '/cache', '/cached/one');
 
 ok($body eq "a $long b", 'from the cache, body');
+
+$t->stop();
+
+my ($first, @status) = map { (split)[1] } split /\n/, $t->read_file('cache.log');
+
+is($first, 'MISS', 'cache, status');
+is($status[-1], 'HIT', 'from the cache, status');
 
 sub get {
 	my ($t, $uri, $included) = @_;

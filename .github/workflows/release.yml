@@ -74,7 +74,7 @@ jobs:
             exit 1
           fi
 
-      - name: Refuse a vendored crate with a published advisory that its PATCH.md does not name
+      - name: Refuse a crate with an advisory in RustSec, and a vendored one with an advisory there or at GitHub that its PATCH.md does not name
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}
@@ -83,6 +83,16 @@ jobs:
             echo "release: the tag $TAG_INPUT is older than harness/vendored_advisories.py; its vendored crates are not checked"
           else
             python3 harness/vendored_advisories.py
+          fi
+
+      - name: Refuse a vendored crate that differs from the published one in a way its twinx.patch does not hold
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          if [ -n "$TAG_INPUT" ] && [ ! -f harness/vendored_crates.py ]; then
+            echo "release: the tag $TAG_INPUT is older than harness/vendored_crates.py; its vendored crates are not compared"
+          else
+            python3 harness/vendored_crates.py
           fi
 
       - name: Choose the commit and the tag, and check Cargo.toml's version and that a new tag does not exist yet
@@ -281,7 +291,14 @@ jobs:
 
   publish:
     needs: [release-tag, build, engine-wasm, image-check, nginx-minors]
-    if: ${{ !failure() && !cancelled() && !inputs.dry_run }}
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && needs.release-tag.result == 'success'
+      && needs.build.result == 'success'
+      && needs.engine-wasm.result == 'success'
+      && needs.image-check.result == 'success'
+      && (needs.nginx-minors.result == 'success'
+      || (needs.nginx-minors.result == 'skipped' && needs.release-tag.outputs.new == 'false')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
