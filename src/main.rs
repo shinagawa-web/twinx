@@ -12,6 +12,7 @@ mod bpf;
 mod cache;
 mod clock;
 mod coding;
+mod conduit;
 mod config;
 mod conf;
 mod dav;
