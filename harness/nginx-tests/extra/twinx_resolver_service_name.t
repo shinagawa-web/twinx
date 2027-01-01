@@ -104,6 +104,8 @@ for my $name (@names) {
 		qr/SEE-THIS$/, "stream, service $service{$name}");
 }
 
+undef $t;
+
 sub again {
 	my ($get) = @_;
 	my $r;
