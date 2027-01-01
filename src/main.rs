@@ -558,6 +558,7 @@ fn run(a: &Args) -> Result<(), String> {
     let addrs = http::addresses(&listeners);
     if sig == SIGQUIT { listeners.clear() }
     children.append(&mut old);
+    if sig == SIGQUIT { drop(stream_udp::swap(Vec::new())) }
     stop(&config, &children, sig, daemonized);
     if let Err(e) = bpf::exit() { log(&config.emerg_logs, "emerg", &e) }
     if up.new_binary > 0 {
