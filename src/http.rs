@@ -7837,7 +7837,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
 fn renew((zone, key, e): (&crate::cache::Zone, &str, &crate::cache::Found), headers: &crate::vars::Lines, (ignored, valid): (&[String], &[(Option<u16>, Duration)]), r: &Request) -> crate::cache::Found {
     *r.shared.cache_status.borrow_mut() = Some("REVALIDATED");
     let now = crate::clock::seconds();
-    let said = |headers: &crate::vars::Lines| crate::cache::said(headers, ignored, now).and_then(|(until, updating)| until.map(|u| (u, updating)));
+    let said = |headers: &crate::vars::Lines| crate::cache::renews(headers, ignored, now);
     let told = said(headers).map(|(until, updating)| (until, updating, crate::cache::stale_if_error(headers, ignored)));
     let stored = || said(&e.upstream).or_else(|| crate::cache::validity(valid, e.status).map(|t| (now.saturating_add(t.as_secs() as i64), 0)));
     let kept = || stored().map(|(until, updating)| (until, updating, crate::cache::stale_if_error_kept(headers, &e.upstream, ignored)));
