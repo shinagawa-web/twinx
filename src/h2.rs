@@ -749,6 +749,11 @@ pub(crate) fn fixed_block(head: &[u8]) -> Option<Vec<u8>> {
     answer_head(head).map(|(status, headers)| header_block(status, &headers))
 }
 
+#[cfg(test)]
+pub(crate) fn block_fields(block: &[u8]) -> Fields {
+    Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE }.decode(block, block.len(), (4, 8192)).unwrap()
+}
+
 pub(crate) fn request_text(fields: &Block) -> Option<Vec<u8>> {
     request_of(fields.fields(), true, b"HTTP/1.1", true, false).map(|head| match head.asked { Asked::Fields(fields) => fields.text(), Asked::Text(text) => text })
 }

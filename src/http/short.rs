@@ -436,6 +436,20 @@ impl Direct {
         Some(answer.len() - body)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn answered_h2<'a>(&self, answer: &'a [u8], to: &mut Vec<u8>) -> Option<(&'a [u8], Size)> {
+        let mut text = crate::stream::buffer();
+        let made = self.answered(answer, &mut text).and_then(|rest| {
+            let body = &answer[rest..];
+            let size = Size { status: 200, head: text.len() - self.after.len() + CLOSE.len(), body: body.len() };
+            Some((crate::h2::fixed_block(&text[..text.len() - 4])?, body, size))
+        });
+        recycle(text);
+        let (block, body, size) = made?;
+        join(to, &[&block]);
+        Some((body, size))
+    }
+
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], &str, &SocketAddr), stream: &'f mut Stream, stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let up = &self.up;
         if !up.uncounted() { return None }
@@ -1497,6 +1511,74 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn a_client_gets_the_block_of_an_answer_as_on_the_usual_path_over_h2() {
+        let _busy = super::super::tests::serving_on();
+        let log = std::env::temp_dir().join(format!("twinx-short-answer-h2-{}", std::process::id()));
+        let answer = |more: &[u8]| [b"HTTP/1.1 200 OK\r\nServer: b\r\nContent-Type: text/plain\r\nDate: x\r\n", more, b"Content-Length: 2\r\n\r\nok"].concat();
+        let answers = [
+            &b""[..],
+            b"Set-Cookie: a=b; Path=/\r\nX-One: 1\r\nset-cookie: c=d\r\nSET-COOKIE: a=b; Path=/\r\n",
+            b"X-Empty:\r\nX-Spaces:    \r\nX-One:  a  b  \r\nx-one: \r\n",
+            b"X-UPPER: Value\r\nETAG: \"A\"\r\nLAST-MODIFIED: Fri, 01 Jan 2027 00:00:00 GMT\r\nX_Under!: 1\r\n",
+            b"X-Latin: caf\xe9\r\nX-Utf: caf\xc3\xa9\r\nX-Last: \xf4\x8f\xbc\x8a\xf4\x8f\xbf\xbf\r\nX-Cut: \xc3\r\nX-N\xe9: 1\r\nX-N\xc3\x89: 2\r\n",
+            b"X-Tab: \t a\tb\t \r\nX-Form: \x0ca\x0c\r\nX-Low: \x01a\x0b\x1b\x7f\r\nX-Only: \t\r\n",
+            b"Cache-Control: no-cache\r\ncache-control: private\r\nExpires: 0\r\nVary: Accept\r\n",
+            b"Connection: Keep-Alive\r\nKeep-Alive: timeout=3\r\nProxy-Connection: keep-alive\r\nUpgrade: h2c\r\nTE: trailers\r\nTrailer: x\r\nX-Pad: 1\r\n",
+        ];
+        let client = [crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(&[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "h")])].concat();
+        let fields = |block: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+            crate::h2::block_fields(block).into_iter().map(|(name, value)| if name == b"date" { (name, vec![b'x'; value.len()]) } else { (name, value) }).collect()
+        };
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = backend.local_addr().unwrap().to_string();
+            for lines in ["", "proxy_hide_header X-One; proxy_hide_header Etag; proxy_hide_header set-cookie;", "server_tokens off;", "keepalive_timeout 5 9;", "server_tokens off; keepalive_timeout 5 9; proxy_hide_header Cache-Control;"] {
+                let http = |more: &str| built(&format!("log_format s '$status $bytes_sent $body_bytes_sent'; {}", PASSES.replace("server {", "server { http2 on;").replace("127.0.0.1:9", &up).replace("LINES", &format!("{more} {lines}"))));
+                let short = http("");
+                for more in answers {
+                    let (answer, told) = (answer(more), format!("{lines} {}", more.escape_ascii()));
+                    let mut ours = Vec::new();
+                    let (body, size) = direct(&short).answered_h2(&answer, &mut ours).expect(&told);
+                    let _ = std::fs::remove_file(&log);
+                    let usual = Arc::new(http(&format!("allow all; access_log {} s;", log.display())));
+                    assert!(usual.servers[0].locations[0].level.short.is_none());
+                    let (server, mut asks) = tokio::io::duplex(1 << 16);
+                    asks.write_all(&client).await.unwrap();
+                    let task = crate::clock::spawn_local(crate::h2::serve(usual, Stream::Pipe(server.into()), Vec::new(), (address(), address(), ("1.2.3.4:5".parse().unwrap(), 0), None), None));
+                    let wait = Duration::from_secs(5);
+                    let mut other = tokio::time::timeout(wait, backend.accept()).await.expect("no request").unwrap().0;
+                    let mut asked = Vec::new();
+                    while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
+                    other.write_all(&answer).await.unwrap();
+                    let (mut theirs, mut data) = (Vec::new(), Vec::new());
+                    loop {
+                        let mut head = [0; 9];
+                        tokio::time::timeout(wait, asks.read_exact(&mut head)).await.expect("no answer").unwrap();
+                        let mut frame = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+                        asks.read_exact(&mut frame).await.unwrap();
+                        match head[3] { 0 => data.extend(frame), 1 => theirs.extend(frame), 3 | 7 => panic!("{told}"), _ => continue }
+                        if head[4] & 1 != 0 { break }
+                    }
+                    assert_eq!(fields(&ours), fields(&theirs), "{told}");
+                    assert_eq!(body, data, "{told}");
+                    let line = tokio::time::timeout(wait, async { loop {
+                        let line = std::fs::read_to_string(&log).unwrap_or_default();
+                        if line.ends_with('\n') { break line }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    } }).await.expect("no line");
+                    assert_eq!(format!("{} {} {}\n", size.status, size.head + size.body, size.body), line, "{told}");
+                    task.abort();
+                }
+                for more in ["Location: /a\r\n", "Refresh: 1\r\n", "X-Accel-Expires: 1\r\n", "Transfer-Encoding: chunked\r\n", "Connection: close\r\n", "Connection: upgrade\r\n", "Etag: a\r\nETag: b\r\n", "X-A: a\0b\r\n", "X-A: a\rb\r\n", "X-A: a\nX-B: b\r\n", "X A: 1\r\n", "X-A\r\n"] {
+                    let mut to = Vec::new();
+                    assert!(direct(&short).answered_h2(&answer(more.as_bytes()), &mut to).is_none() && to.is_empty(), "{more}");
+                }
+            }
+        });
+        std::fs::remove_file(&log).unwrap();
     }
 
     #[test]
