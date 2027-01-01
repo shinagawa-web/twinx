@@ -1,0 +1,35 @@
+http:
+  routers:
+    proxy:
+      entryPoints:
+      - main
+      rule: PathPrefix(`/`)
+      middlewares:
+      - headers
+      service: backend
+      tls: {}
+  middlewares:
+    headers:
+      headers:
+        customRequestHeaders:
+          Host: greeter
+          X-Forwarded-Host: ""
+          X-Forwarded-Port: ""
+          X-Forwarded-Proto: ""
+          X-Forwarded-Server: ""
+          X-Real-Ip: ""
+  services:
+    backend:
+      loadBalancer:
+        serversTransport: backend
+        servers:
+        - url: h2c://127.0.0.1:8193
+  serversTransports:
+    backend:
+      maxIdleConnsPerHost: 64
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: /work/c.pem
+        keyFile: /work/k.pem
