@@ -1100,7 +1100,8 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
     let short::Answered { server, level, asked, left, size } = match found {
         short::Found::Answered(answered) => answered,
         short::Found::Scripted(server, level, records, asked) => {
-            let named = (asked.path, asked.host, &server.name[..]);
+            let Cow::Borrowed(path) = asked.path else { return None };
+            let named = (path, asked.host, &server.name[..]);
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
             return Some((level, true, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
