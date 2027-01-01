@@ -1,0 +1,3 @@
+{
+  "x-peer": "h2o chooses a server only when it makes a connection: a request on a kept connection goes to the same server again"
+}
