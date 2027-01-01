@@ -1,0 +1,18 @@
+version: 1
+threads: @workers@
+pid_file: @prefix@/pingora.pid
+upgrade_sock: @prefix@/pingora_upgrade.sock
+upstream_keepalive_pool_size: 256
+
+listen: 127.0.0.1:@port@
+upstreams:
+  - 127.0.0.1:8101
+  - 127.0.0.1:8102
+  - 127.0.0.1:8103
+  - 127.0.0.1:8104
+  - 127.0.0.1:8105
+  - 127.0.0.1:8106
+  - 127.0.0.1:8107
+  - 127.0.0.1:8108
+hash_uri: true
+host: backend
