@@ -2,15 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
-use rustix::pipe::{PipeFlags, SpliceFlags};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
@@ -22,6 +20,7 @@ pub use twinx_engine::piece::template_with;
 use twinx_engine::server_name::ServerName;
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, missing_points, points};
 
+use crate::conduit::{Conduit, PIPE_SIZE, TURN, again};
 use crate::http::Module;
 use crate::resolved::{Name, Resolved};
 use crate::upstream::{Placed, Shared, State, now};
@@ -29,9 +28,6 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 const THRESHOLD: u64 = 256 * 1024;
-const PIPE_SIZE: usize = 256 * 1024;
-const PIPE_LEAST: usize = 64 * 1024;
-const TURN: usize = 1024 * 1024;
 const RETURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -1700,44 +1696,10 @@ enum Reading {
     Done,
 }
 
-struct Conduit {
-    out: OwnedFd,
-    into: OwnedFd,
-    held: usize,
-}
-
-impl Conduit {
-    fn new() -> Option<Conduit> {
-        let (out, into) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).ok()?;
-        let _ = rustix::pipe::fcntl_setpipe_size(&into, PIPE_SIZE);
-        Conduit::of(out, into)
-    }
-
-    fn of(out: OwnedFd, into: OwnedFd) -> Option<Conduit> {
-        rustix::pipe::fcntl_getpipe_size(&into).is_ok_and(|size| size >= PIPE_LEAST).then_some(Conduit { out, into, held: 0 })
-    }
-
-    fn fill(&mut self, from: &TcpStream) -> Result<usize, Errno> {
-        let n = rustix::pipe::splice(from, None, &self.into, None, PIPE_SIZE, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?;
-        self.held += n;
-        Ok(n)
-    }
-
-    fn drain(&mut self, to: &TcpStream) -> std::io::Result<usize> {
-        let n = to.try_io(Interest::WRITABLE, || Ok(rustix::pipe::splice(&self.out, None, to, None, self.held, SpliceFlags::MOVE | SpliceFlags::NONBLOCK)?))?;
-        self.held -= n;
-        Ok(n)
-    }
-}
-
 enum Road {
     Copy,
     Undecided,
     Splice(Conduit),
-}
-
-fn again(e: &std::io::Error) -> bool {
-    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted)
 }
 
 struct Way {
@@ -1767,7 +1729,7 @@ impl Way {
         let (Road::Splice(conduit), Some(tcp)) = (&mut self.road, plain(from)) else { return self.poll_read(cx, from) };
         if !matches!(self.end, Reading::Open) || self.flush { return None }
         let Poll::Ready(ready) = tcp.poll_read_ready(cx) else { return None };
-        match ready.map_or(Err(Errno::AGAIN), |()| conduit.fill(tcp)) {
+        match ready.map_or(Err(Errno::AGAIN), |()| conduit.fill(tcp, PIPE_SIZE)) {
             Ok(0) | Err(Errno::AGAIN | Errno::INTR) => return self.poll_read(cx, from),
             Err(Errno::INVAL | Errno::NOSYS | Errno::PERM) => {
                 self.road = Road::Copy;
@@ -1953,6 +1915,8 @@ async fn pipe_by<C: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + AsyncWrite + 
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::OwnedFd;
+
     use tokio::io::AsyncReadExt;
 
     use super::*;
@@ -3081,16 +3045,6 @@ mod tests {
             assert_eq!(passed(&mut way, &mut from, &mut to, &sent).await, 0);
             assert!(matches!((&way.road, &way.end), (Road::Splice(_), Reading::Failed)));
         });
-    }
-
-    #[test]
-    fn a_pipe_under_64_kb_is_not_used_and_is_closed() {
-        let (out, into) = rustix::pipe::pipe().unwrap();
-        let far = out.try_clone().unwrap();
-        rustix::pipe::fcntl_setpipe_size(&into, 4096).unwrap();
-        assert!(Conduit::of(out, into).is_none());
-        assert_eq!(rustix::io::read(&far, &mut [0; 1]).unwrap(), 0);
-        assert!(Conduit::new().is_some());
     }
 
     #[test]

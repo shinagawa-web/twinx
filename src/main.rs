@@ -12,6 +12,8 @@ mod bpf;
 mod cache;
 mod clock;
 mod coding;
+#[allow(dead_code)]
+mod conduit;
 mod config;
 mod conf;
 mod dav;
