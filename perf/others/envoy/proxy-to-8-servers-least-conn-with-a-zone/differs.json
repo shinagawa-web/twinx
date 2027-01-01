@@ -1,0 +1,3 @@
+{
+  "x-peer": "Envoy takes any of the servers with the fewest requests, nginx the next of them in turn"
+}
