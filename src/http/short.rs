@@ -328,9 +328,7 @@ impl Direct {
         Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
     }
 
-    fn asking(&self, buf: &[u8], (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
-        let first = stop(buf)? + 2;
-        join(to, &[&buf[..first]]);
+    fn given(&self, (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
         for bit in &self.set {
             match bit {
                 Bit::Text(text) => join(to, &[text]),
@@ -338,16 +336,60 @@ impl Direct {
                 Bit::Host => join(to, &[host.as_bytes()]),
                 Bit::Addr => { let _ = write!(to, "{}", peer.ip()); }
                 Bit::Forwarded => {
-                    lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| join(to, &[value, b", "]));
+                    before(to);
                     let _ = write!(to, "{}", peer.ip());
                 }
             }
         }
+    }
+
+    fn leaves(&self, name: &[u8]) -> bool {
+        self.own_lengths & length_bit(name.len()) != 0 && among(&self.own, name)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn asking_h2(&self, fields: &crate::h2::Block, client: (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
+        let (mut own, mut seen, mut count, mut cookies) = ([None; 4], 0u32, 0, 0);
+        for (name, value) in fields.fields() {
+            count += 1;
+            if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
+            if let Some(name) = name.strip_prefix(b":") {
+                if own[pseudo(name)?].replace(value).is_some() { return None }
+                continue;
+            }
+            let Plain::Known(known) = plain_name(name)? else { continue };
+            if name == b"cookie" { cookies += 1 } else if seen & 1 << known != 0 { return None }
+            seen |= 1 << known;
+        }
+        let [Some(b"GET"), Some(b"http" | b"https"), Some(path), Some(authority)] = own else { return None };
+        if !target(path)?.2.is_empty() || plain_host(authority)? != client.0 { return None }
+        join(to, &[b"GET ", path, b" HTTP/1.1\r\n"]);
+        self.given(client, to, |_| {});
+        for (name, value) in fields.fields().filter(|(name, _)| !name.starts_with(b":") && *name != b"cookie" && !self.leaves(name)) {
+            join(to, &[name, b": ", spaces_off(value), b"\r\n"]);
+        }
+        if cookies > 0 && !self.leaves(b"cookie") {
+            join(to, &[b"cookie: "]);
+            let from = to.len();
+            for (i, (_, value)) in fields.fields().filter(|(name, _)| *name == b"cookie").enumerate() {
+                if i > 0 { join(to, &[b"; ", value]) } else { join(to, &[value.trim_ascii_start()]) }
+            }
+            to.truncate(from + to[from..].trim_ascii_end().len());
+            join(to, &[b"\r\n"]);
+        }
+        join(to, &[b"\r\n"]);
+        Some(())
+    }
+
+    fn asking(&self, buf: &[u8], (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
+        let first = stop(buf)? + 2;
+        join(to, &[&buf[..first]]);
+        self.given((host, peer, tls), to, |to| lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| join(to, &[value, b", "])));
         let (mut same, mut at) = (first, first);
         for line in lines(&buf[first..]) {
             let colon = line.iter().position(|&c| c == b':')?;
             let (name, value, after) = (&line[..colon], &line[colon + 1..], at + line.len() + 2);
-            let leaves = self.own_lengths & length_bit(colon) != 0 && among(&self.own, name);
+            let leaves = self.leaves(name);
             if leaves || !matches!(value, [b' ', from, ..] if *from != b' ' && !value.ends_with(b" ")) {
                 join(to, &[&buf[same..at]]);
                 if !leaves { join(to, &[name, b": ", spaces_off(value), b"\r\n"]); }
@@ -943,6 +985,17 @@ fn found_h3<'a, 'b>(config: &'a Config, listen: SocketAddr, header_buffer: usize
     short.over_h3().then_some((server, level, short, asked))
 }
 
+enum Plain { Sec, Known(usize) }
+
+fn plain_name(name: &[u8]) -> Option<Plain> {
+    if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { return Some(Plain::Sec) }
+    NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1).map(Plain::Known)
+}
+
+fn pseudo(name: &[u8]) -> Option<usize> {
+    [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)
+}
+
 fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     if size > first.max(large) { return None }
     let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 0);
@@ -950,13 +1003,11 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
         count += 1;
         if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
         if let Some(name) = name.strip_prefix(b":") {
-            let at = [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)?;
-            if own[at].replace(value).is_some() { return None }
+            if own[pseudo(name)?].replace(value).is_some() { return None }
             continue;
         }
         if own.contains(&None) { return None }
-        if name.starts_with(b"sec-") && !name.starts_with(b"sec-websocket") && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') { continue }
-        let known = NAMES.iter().position(|n| n.as_bytes() == name).filter(|&at| at > 1)?;
+        let Plain::Known(known) = plain_name(name)? else { continue };
         if seen & 1 << known != 0 && name != b"cookie" { return None }
         seen |= 1 << known;
         match known { 2 => agent = Some(value.trim_ascii()), 8 => referer = Some(value.trim_ascii()), _ => {} }
@@ -1377,6 +1428,100 @@ mod tests {
         direct(&config).answered(ANSWER.replace("X-One: 1\r\n", more).as_bytes(), &mut to).unwrap();
         let got = String::from_utf8(to).unwrap();
         assert!(got.ends_with(&format!("Connection: keep-alive\r\n{}\r\n", more.replace("X-Pad: c\r\n", ""))), "{got}");
+    }
+
+    fn block(fields: &[(&str, &str)]) -> crate::h2::Block {
+        let mut block = crate::h2::Block::default();
+        for (name, value) in fields {
+            block.bytes.extend_from_slice(name.as_bytes());
+            let named = block.bytes.len();
+            block.bytes.extend_from_slice(value.as_bytes());
+            block.ends.push((named, block.bytes.len()));
+        }
+        block
+    }
+
+    fn headers_frame(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut coded = Vec::new();
+        for (name, value) in fields {
+            coded.push(0);
+            for text in [name, value] {
+                assert!(text.len() < 127);
+                coded.push(text.len() as u8);
+                coded.extend_from_slice(text.as_bytes());
+            }
+        }
+        [&(coded.len() as u32).to_be_bytes()[1..], &[1, 5, 0, 0, 0, 1], &coded].concat()
+    }
+
+    #[test]
+    fn a_backend_gets_the_request_of_a_block_as_on_the_usual_path_over_h2() {
+        let _busy = super::super::tests::serving_on();
+        let pseudo = |path: &'static str, host: &'static str| vec![(":method", "GET"), (":scheme", "http"), (":path", path), (":authority", host)];
+        let blocks: Vec<Vec<(&str, &str)>> = [
+            ("/", "h", vec![]),
+            ("/a/b?", "h:81", vec![("user-agent", "Mozilla/5.0 (X; Y)"), ("accept", "text/html, */*;q=0.8"), ("referer", "http://H/Path?Q=1")]),
+            ("/a?B=c%20d&e", "h.example", vec![("cookie", "a=b"), ("accept", "X/y"), ("cookie", "C=D; e=f"), ("user-agent", "x"), ("cookie", "g=h")]),
+            ("/", "h", vec![("sec-fetch-mode", "cors"), ("sec-ch-ua", "\"A\";v=\"1\""), ("sec-fetch-mode", "twice"), ("upgrade-insecure-requests", "1"), ("priority", "u=0, i")]),
+            ("/", "h", vec![("accept", ""), ("cookie", ""), ("pragma", "  "), ("dnt", " 1 "), ("origin", "a  b")]),
+            ("/", "h", vec![("cookie", ""), ("cookie", " a=b "), ("cookie", "")]),
+            ("/", "h", vec![("cookie", "  a=b "), ("cookie", " c=d  "), ("accept-encoding", "gzip, BR"), ("accept-language", "EN"), ("cache-control", "no-cache")]),
+        ].into_iter().map(|(path, host, more)| [pseudo(path, host), more].concat()).collect();
+        let configs = [
+            "", "proxy_set_header Host $host;", "proxy_set_header Host x; proxy_set_header Connection '';", "proxy_set_header Host '';", "proxy_set_header Accept '';", "proxy_set_header Cookie ''; proxy_set_header Sec-Fetch-Mode '';",
+            "proxy_set_header cookie 'o=p'; proxy_set_header User-Agent me;", "proxy_set_header X-S $scheme;", "proxy_set_header X-R $remote_addr;", "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+            "proxy_set_header X-A 'a $scheme://$host $remote_addr, $proxy_add_x_forwarded_for z'; proxy_set_header Referer $host;",
+        ];
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = backend.local_addr().unwrap().to_string();
+            let peer: SocketAddr = "1.2.3.4:5".parse().unwrap();
+            for lines in configs {
+                let http = |more: &str| built(&PASSES.replace("server {", "server { http2 on;").replace("127.0.0.1:9", &up).replace("LINES", &format!("{more} {lines}")));
+                let (short, usual) = (http(""), Arc::new(http("allow all;")));
+                assert!(usual.servers[0].locations[0].level.short.is_none());
+                for (fields, tls) in blocks.iter().flat_map(|fields| [(fields, false), (fields, true)]) {
+                    let block = block(fields);
+                    let (.., asked) = found_fields(&short, (address(), false), (1024, 8192), (block.fields(), block.bytes.len())).unwrap();
+                    let mut ours = Vec::new();
+                    direct(&short).asking_h2(&block, (asked.host, &peer, tls), &mut ours).unwrap();
+                    let session = tls.then(|| Arc::new(crate::tls::Session { alpn: "h2".into(), ..Default::default() }));
+                    let (server, mut client) = tokio::io::duplex(1 << 16);
+                    client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(fields)].concat()).await.unwrap();
+                    let task = crate::clock::spawn_local(crate::h2::serve(usual.clone(), Stream::Pipe(server.into()), Vec::new(), (address(), address(), (peer, 0), session), None));
+                    let mut other = tokio::time::timeout(Duration::from_secs(5), backend.accept()).await.expect("no request").unwrap().0;
+                    let mut theirs = Vec::new();
+                    while !theirs.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut theirs).await.unwrap() > 0); }
+                    assert_eq!(String::from_utf8(ours).unwrap(), String::from_utf8(theirs).unwrap(), "{lines} {fields:?} {tls}");
+                    task.abort();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_block_that_needs_care_is_not_asked_for() {
+        let config = built(&PASSES.replace("LINES", ""));
+        let asks = |fields: &[(&str, &str)], host: &str| {
+            let mut to = Vec::new();
+            direct(&config).asking_h2(&block(fields), (host, &"1.2.3.4:5".parse().unwrap(), false), &mut to).is_some()
+        };
+        let plain = [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "h")];
+        assert!(asks(&plain, "h") && !asks(&plain, "x"));
+        for at in 0..4 { assert!(!asks(&[&plain[..at], &plain[at + 1..]].concat(), "h"), "{at}"); }
+        for (at, value) in [(0, "HEAD"), (0, "POST"), (1, "ftp"), (2, "*"), (2, "/a#b"), (2, "//a"), (2, "/a b"), (3, "H")] {
+            let mut fields = plain;
+            fields[at].1 = value;
+            assert!(!asks(&fields, "h"), "{value}");
+        }
+        for more in [
+            (":path", "/"), (":x", "1"), ("host", "h"), ("connection", "close"), ("te", "trailers"), ("content-length", "0"), ("transfer-encoding", "chunked"), ("expect", "100-continue"), ("upgrade", "x"),
+            ("x-forwarded-for", "a"), ("x_forwarded_for", "a"), ("x-any", "1"), ("sec_a", "1"), ("sec-websocket-key", "x"), ("Accept", "x"), ("range", "bytes=0-0"), ("accept", "a\tb"), ("accept", "\u{e9}"), ("cookie", "a\nb"),
+        ] {
+            assert!(!asks(&[&plain[..], &[more]].concat(), "h"), "{more:?}");
+        }
+        assert!(!asks(&[&plain[..], &[("accept", "x"); 2]].concat(), "h"));
+        assert!(!asks(&[&plain[..], &[("sec-a", "1"); MOST_HEADERS - 3]].concat(), "h"));
     }
 
     #[test]
