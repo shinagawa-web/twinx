@@ -148,7 +148,7 @@ impl Short {
     }
 
     fn over_h2(&self) -> bool {
-        match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(_) | Short::Fastcgi(_) => false }
+        match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(_) => true, Short::Fastcgi(_) => false }
     }
 
     fn over_h3(&self) -> bool {
@@ -961,14 +961,17 @@ pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
     any(config, (listen, true), Short::over_h3)
 }
 
-pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<(usize, (Vec<u8>, Vec<u8>))> {
+pub(crate) enum Framed { Whole(usize, (Vec<u8>, Vec<u8>)), Proxied(usize) }
+
+pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<Framed> {
     let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
+    if let Short::Proxy(_) = short { return addrs.3.as_ref().is_none_or(|s| !s.early).then_some(Framed::Proxied(level.http2_chunk_size)) }
     let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
     let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
     let (level, (answer, size)) = short.part((server, level), &mut asked, crate::h2::PIPE as u64, Short::over_h2, (Text::block_and_text, file))?;
     asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, None)));
-    Some((level.http2_chunk_size, answer))
+    Some(Framed::Whole(level.http2_chunk_size, answer))
 }
 
 pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize), gone: impl Future<Output = ()>) -> Result<(Vec<u8>, Vec<u8>), Option<(Box<Ahead>, crate::clock::Stamp)>> {
@@ -1320,8 +1323,8 @@ mod tests {
         ] {
             assert_eq!(taken_over_h2(&format!("server {{ http2 on; location / {{ {lines} return 200 ok; }} }}"), &[], &[]), short, "{lines}");
         }
-        for (location, short) in [("return 200 ok;", true), ("", true), ("gzip on;", false), ("add_header X_A 1;", false), ("add_header X_A 1; return 200 ok;", false)] {
-            let http = format!("server {{ listen 80; http2 on; location / {{ {location} }} }} server {{ listen 81; location / {{ return 200 ok; }} }}");
+        for (location, short) in [("return 200 ok;", true), ("", true), ("gzip on;", false), ("add_header X_A 1;", false), ("add_header X_A 1; return 200 ok;", false), ("proxy_pass http://b;", true)] {
+            let http = format!("upstream b {{ server 127.0.0.1:9; keepalive 2; }} server {{ listen 80; http2 on; location / {{ {location} }} }} server {{ listen 81; location / {{ return 200 ok; }} }}");
             assert_eq!(over_h2(&built(&http), address()), short, "{location}");
         }
         let mixed = "server { http2 on; location / { } location /t { return 200 ok; } }";
@@ -1344,9 +1347,11 @@ mod tests {
             ("log_format p '$http3 $ssl_protocol'; server { listen 80 quic; location / { access_log /dev/null p; } }", false, false),
             ("server { listen 80 quic; location / { access_log /dev/null; return 200 ok; } }", true, true), ("server { listen 80 quic; location / { access_log /dev/null; } }", true, true),
             ("server { listen 80; location / { return 200 ok; } }", false, false), ("server { listen 80 quic; location / { add_header X-A $uri; } } server { listen 81 quic; listen 80; location / { return 200 ok; } }", false, false),
+            ("upstream b { server 127.0.0.1:9; keepalive 2; } server { listen 80 quic; location / { proxy_pass http://b; } }", false, false), ("upstream b { server 127.0.0.1:9; keepalive 2; } server { listen 80 quic; location / { proxy_pass http://b; } location /t { return 200 ok; } }", true, false),
         ] {
             let config = built(&format!("ssl_reject_handshake on; {http}"));
             assert_eq!(over_h3(&config, address()), any, "{http}");
+            if http.contains("proxy_pass") { assert!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), "{http}"); }
             let fields = [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "a")];
             let fields = fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes()));
             assert_eq!(over_h3(&config, address()) && found_h3(&config, address(), 1024, (fields, 42)).is_some(), taken, "{http}");
