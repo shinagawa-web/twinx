@@ -4585,6 +4585,162 @@ mod tests {
         std::fs::remove_file(&log).unwrap();
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does { Answers, Holds, Closes }
+
+    #[test]
+    fn the_edges_of_proxied_streams_are_the_same_on_the_short_and_the_usual_path() {
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        let _alone = crate::http::tests::alone();
+        std::fs::create_dir_all(std::env::temp_dir().join("proxy_temp")).unwrap();
+        let log = std::env::temp_dir().join(format!("twinx-h2-edges-{}", std::process::id()));
+        let times = format!("{}.times", log.display());
+        crate::stream::block_on(async {
+            let addr: SocketAddr = "0.0.0.0:80".parse().unwrap();
+            let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+            let get = |sid: u32| framed(HEADERS, END_HEADERS | END_STREAM, sid, &[&[0x82, 0x86, 4][..], &text(&format!("/s{sid}")), &[1], &text("h:81")].concat());
+            let reset = |sid| framed(RST_STREAM, 0, sid, &8u32.to_be_bytes());
+            let window = |sid, more: u32| framed(WINDOW_UPDATE, 0, sid, &more.to_be_bytes());
+            let turn_of = |name: &str| name.starts_with("reset in its turn");
+            let pause = || tokio::time::sleep(Duration::from_millis(1));
+            for (name, keepalive, warm, streams, least) in [
+                ("many", 2, 2, 32, 2), ("many, crowded", 2, 32, 32, 2), ("window", 2, 1, 1, 1), ("reset", 2, 1, 1, 0), ("reset in its turn", 1, 2, 1, 0), ("reset in its turn, handed", 1, 2, 1, 0),
+                ("closed", 2, 2, 2, 0), ("goaway", 4, 3, 3, 3), ("upstream closes", 2, 1, 1, 0), ("upstream closes, two servers", 2, 2, 1, 0),
+            ] {
+                let mut all = Vec::new();
+                for usual in [true, false] {
+                    let told = format!("{name}, usual {usual}");
+                    let (does, asked, served, opened) = (Rc::new(Cell::new(Does::Holds)), Rc::new(RefCell::new(Vec::<String>::new())), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+                    let (bell, two) = (Rc::new(tokio::sync::Notify::new()), name.ends_with("two servers"));
+                    let (mut servers, mut accepts) = (String::new(), Vec::new());
+                    for _ in 0..1 + two as usize {
+                        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        servers += &format!("server {}; ", backend.local_addr().unwrap());
+                        let (does, asked, served, bell, opened) = (does.clone(), asked.clone(), served.clone(), bell.clone(), opened.clone());
+                        accepts.push(crate::clock::spawn_local(async move {
+                            loop {
+                                let (mut conn, _) = backend.accept().await.unwrap();
+                                opened.set(opened.get() + 1);
+                                let (does, asked, served, bell) = (does.clone(), asked.clone(), served.clone(), bell.clone());
+                                crate::clock::spawn_local(async move {
+                                    for turn in 0.. {
+                                        let mut head = Vec::new();
+                                        while !head.ends_with(b"\r\n\r\n") { if !matches!(conn.read_buf(&mut head).await, Ok(1..)) { return } }
+                                        let body = String::from_utf8(head).unwrap().split(" HTTP/").next().unwrap().to_string();
+                                        asked.borrow_mut().push(body.clone());
+                                        if does.get() == Does::Closes && turn > 0 { does.set(Does::Answers); return }
+                                        while does.get() == Does::Holds {
+                                            tokio::select! {
+                                                () = bell.notified() => {}
+                                                n = conn.read_u8() => { assert!(n.is_err()); asked.borrow_mut().push(format!("{body} left")); return }
+                                            }
+                                        }
+                                        conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                                        served.set(served.get() + 1);
+                                    }
+                                });
+                            }
+                        }));
+                    }
+                    let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $request_length $connection_requests $http_host'; log_format t '$request_time'; access_log {0} f; access_log {times} t; error_log /dev/null; upstream b {{ {servers} keepalive {keepalive}; }} server {{ listen 80; http2 on; {1} location / {{ {2} proxy_next_upstream error timeout; proxy_pass http://b; }} }} }}", log.display(), if name == "goaway" { "keepalive_requests 3;" } else { "" }, if usual { "allow all;" } else { "" });
+                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+                    assert_eq!(config.servers[0].locations[0].level.short.is_some(), !usual && !two);
+                    let lines = || std::fs::read_to_string(&log).unwrap();
+                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::stat);
+                    let begin = |sent: Vec<u8>| {
+                        let (ours, client) = tokio::io::duplex(1 << 18);
+                        (crate::clock::spawn_local(serve(config.clone(), Stream::Pipe(ours.into()), sent, (addr, addr, ("192.0.2.7:9".parse().unwrap(), 5), None), None)), client)
+                    };
+                    let opening = |size: u32| [PREFACE, &framed(SETTINGS, 0, 0, &[&[0, 4][..], &size.to_be_bytes()].concat())].concat();
+                    let ends = |got: &[u8]| frames_in(got).iter().filter(|f| f.2 > 0 && f.1 & END_STREAM != 0 && f.0 < 2).count();
+                    let free = counts()[1];
+                    let body = async {
+                        std::fs::write(&log, "").unwrap();
+                        let (task, mut client) = begin([opening(65535), (0..warm).filter(|_| name != "goaway").flat_map(|i| get(2 * i + 1)).collect()].concat());
+                        let mut others = Vec::new();
+                        if name == "goaway" { for _ in 0..warm { others.push(begin([opening(65535), get(1)].concat())); } }
+                        while asked.borrow().len() < warm as usize { pause().await; }
+                        does.set(Does::Answers);
+                        bell.notify_waiters();
+                        while served.get() < warm as usize || lines().lines().count() < warm as usize || counts()[1] != free { pause().await; }
+                        let mut got = Vec::new();
+                        while name != "goaway" && ends(&got) < warm as usize { client.read_buf(&mut got).await.unwrap(); }
+                        drop((client, others));
+                        task.await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+
+                        for file in [&log, std::path::Path::new(&times)] { std::fs::write(file, "").unwrap(); }
+                        asked.borrow_mut().clear();
+                        served.set(0);
+                        opened.set(0);
+                        crate::http::short::PASSED.set((0, 0));
+                        let requests = counts()[0];
+                        does.set(if name.starts_with("upstream closes") { Does::Closes } else if name == "window" { Does::Answers } else { Does::Holds });
+                        let turn = turn_of(name);
+                        let up = config.upstreams.iter().find(|u| u.name == "b").unwrap().clone();
+                        let (other, taken) = (turn.then(|| up.held(0)), if turn { up.take_for(&up.peers[0].addr, 0, false) } else { None });
+                        assert!(!turn || taken.is_some(), "{told}");
+                        let asks = [opening(if name == "window" { 3 } else { 65535 }), (0..streams).flat_map(|i| get(2 * i + 1)).collect()].concat();
+                        let (task, mut client) = begin(asks);
+                        let (mut got, mut early) = (Vec::new(), None);
+                        if turn {
+                            client.write_all(&reset(1)).await.unwrap();
+                            if name.ends_with("handed") { crate::clock::spawn_local(async move { up.put(taken.unwrap(), up.peers[0].addr.clone(), 0) }); }
+                        } else if does.get() == Does::Holds {
+                            while asked.borrow().len() < streams as usize { pause().await; }
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            match name {
+                                "reset" => client.write_all(&reset(1)).await.unwrap(),
+                                "closed" => {}
+                                _ => { does.set(Does::Answers); bell.notify_waiters(); }
+                            }
+                        } else if name == "window" {
+                            while lines().is_empty() { pause().await; }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            early = Some(lines());
+                            while !frames_in(&got).iter().any(|f| f.0 == DATA) { client.read_buf(&mut got).await.unwrap(); }
+                            client.write_all(&window(1, 2)).await.unwrap();
+                            while frames_in(&got).iter().filter(|f| f.0 == DATA).count() < 2 { client.read_buf(&mut got).await.unwrap(); }
+                            client.write_all(&window(1, 100)).await.unwrap();
+                        }
+                        let mut client = if name == "closed" { drop(client); None } else { Some(client) };
+                        if let Some(client) = client.as_mut().filter(|_| !turn && name != "reset") {
+                            while ends(&got) < streams as usize { assert!(client.read_buf(&mut got).await.unwrap() > 0, "{told}"); }
+                            if name == "goaway" { client.read_to_end(&mut got).await.unwrap(); }
+                        }
+                        while lines().lines().count() < streams as usize || counts()[1] != free { pause().await; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop((client, other));
+                        task.await.unwrap();
+                        assert_eq!(counts(), [requests + streams as u64, free], "{told}");
+                        (got, early)
+                    };
+                    let (got, early) = tokio::time::timeout(Duration::from_secs(5), body).await.unwrap_or_else(|_| panic!("{told}: {:?} {}", asked.borrow(), lines()));
+                    let passed = crate::http::short::PASSED.get();
+                    if turn_of(name) { assert_eq!(opened.get(), !name.ends_with("handed") as usize, "{told}"); }
+                    assert!(if usual { passed == (0, 0) } else { passed.0 >= least }, "{told} {passed:?}");
+                    if name.starts_with("upstream closes") { assert!(lines().contains(" 200 149 7 502, 200 ") && asked.borrow()[..] == ["GET /s1", "GET /s1"], "{told} {}", lines()); }
+                    let (mut log, mut asked) = (lines().lines().map(str::to_string).collect::<Vec<_>>(), asked.borrow().clone());
+                    assert_eq!(log.len(), streams as usize, "{told}");
+                    log.sort();
+                    asked.sort();
+                    let waited: Vec<bool> = std::fs::read_to_string(&times).unwrap().lines().map(|t| t.parse::<f64>().unwrap() >= 0.03).collect();
+                    let frames: Vec<Vec<_>> = (0..streams).map(|i| frames_in(&got).into_iter().filter(|f| f.2 == 2 * i + 1).map(|f| match f.0 {
+                        HEADERS => (f.0, f.1, block_fields(&f.3).into_iter().filter(|f| f.0 != b"date").collect(), Vec::new()),
+                        _ => (f.0, f.1, Vec::new(), f.3),
+                    }).collect()).collect();
+                    let goaway: Vec<_> = frames_in(&got).into_iter().filter(|f| f.0 == GOAWAY).collect();
+                    assert_eq!(goaway.len(), (name == "goaway") as usize, "{told}");
+                    accepts.iter().for_each(|a| a.abort());
+                    all.push((frames, goaway, log, asked, waited, early, opened.get()));
+                }
+                assert_eq!(all[1], all[0], "{name}");
+            }
+        });
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&times).unwrap();
+    }
+
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
         let _busy = serving_on();
