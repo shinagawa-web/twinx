@@ -1,0 +1,14 @@
+[package]
+name = "quic-drive"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytes = "1"
+quinn-proto = { version = "0.11", default-features = false }
+quinn-udp = { version = "0.5", default-features = false }
+
+[dev-dependencies]
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }

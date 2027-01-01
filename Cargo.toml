@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/engine", "crates/engine-wasm"]
+members = ["crates/engine", "crates/engine-wasm", "crates/quic-drive"]
 default-members = [".", "crates/engine"]
 
 [workspace.package]

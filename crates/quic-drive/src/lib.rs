@@ -1,0 +1,28 @@
+mod connection;
+mod driver;
+mod endpoint;
+mod limiter;
+mod shared;
+
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+pub use connection::{Connecting, Connection};
+pub use driver::{Driver, serve};
+pub use endpoint::{Endpoint, Incoming};
+pub use quinn_proto::{ConnectionError, EndpointConfig, ServerConfig, VarInt};
+pub use quinn_udp::{BATCH_SIZE, EcnCodepoint, RecvMeta, Transmit};
+
+pub trait Socket {
+    fn poll_recv(&mut self, cx: &mut Context, bufs: &mut [IoSliceMut], meta: &mut [RecvMeta]) -> Poll<io::Result<usize>>;
+    fn poll_send(&mut self, cx: &mut Context, batch: &Transmit) -> Poll<io::Result<()>>;
+    fn segments(&self) -> usize;
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+}
+
+pub trait Clock {
+    fn now(&self) -> Instant;
+    fn poll_until(&mut self, at: Option<Instant>, cx: &mut Context) -> Poll<()>;
+}
