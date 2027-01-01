@@ -654,6 +654,10 @@ fn more_than_the_windows_is_read_to_its_end() {
     assert_eq!(world.clients[0].write(id, &body[sent..]), 0);
     let (_, mut recv) = ready(connection.accept_bi()).unwrap();
     let mut read = Vec::new();
+    assert!(!world.woken());
+    assert!(!read_ready(&mut recv, &mut read));
+    assert_eq!(read.len(), 10_000);
+    assert!(world.woken());
     let mut ended = false;
     for _ in 0..200 {
         ended = read_ready(&mut recv, &mut read);
