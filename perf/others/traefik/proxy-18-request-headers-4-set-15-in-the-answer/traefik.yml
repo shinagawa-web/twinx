@@ -1,0 +1,15 @@
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  main:
+    address: 127.0.0.1:@port@
+    forwardedHeaders:
+      insecure: true
+    http:
+      aliasHeadersStrategy: delete
+
+providers:
+  file:
+    filename: @prefix@/conf/dynamic.yml
