@@ -282,19 +282,22 @@ mod tests {
             at += word.len();
         }
         for start in [WINDOW - 6, WINDOW, 2 * WINDOW - 3] { body[start..start + 12].copy_from_slice(b"needleNEEDLE"); }
-        for patterns in [vec![b"needle".to_vec()], vec![long.clone()], vec![b"needle".to_vec(), long.clone()], vec![b"needle".to_vec(), b"lm".to_vec()]] {
+        std::thread::scope(|scope| for patterns in [vec![b"needle".to_vec()], vec![long.clone()], vec![b"needle".to_vec(), long.clone()], vec![b"needle".to_vec(), b"lm".to_vec()]] {
             let pairs: Vec<_> = patterns.into_iter().enumerate().map(|(i, p)| (p, i)).collect();
             for once in [false, true] {
-                let want = plain(&pairs, &body, once);
-                for size in [1, 5, 299, 300, 4096, WINDOW + 1, body.len()] {
-                    let values = (0..pairs.len()).map(|i| format!("<{i}>").into_bytes()).collect();
-                    let (mut s, mut out) = (Streaming::new(Box::new(Matches::new(pairs.clone()).unwrap()), values, once), Vec::new());
-                    for piece in body.chunks(size) { s.push(piece, &mut out); }
-                    s.end(&mut out);
-                    assert!(out == want, "{} patterns, once {once}, pieces of {size}", pairs.len());
-                }
+                let (pairs, body) = (pairs.clone(), &body);
+                scope.spawn(move || {
+                    let want = plain(&pairs, body, once);
+                    for size in [1, 5, 299, 300, 4096, WINDOW + 1, body.len()] {
+                        let values = (0..pairs.len()).map(|i| format!("<{i}>").into_bytes()).collect();
+                        let (mut s, mut out) = (Streaming::new(Box::new(Matches::new(pairs.clone()).unwrap()), values, once), Vec::new());
+                        for piece in body.chunks(size) { s.push(piece, &mut out); }
+                        s.end(&mut out);
+                        assert!(out == want, "{} patterns, once {once}, pieces of {size}", pairs.len());
+                    }
+                });
             }
-        }
+        });
     }
 
     #[test]

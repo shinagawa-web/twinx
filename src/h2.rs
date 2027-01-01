@@ -1026,7 +1026,7 @@ impl Connection {
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
         self.header([kind, flags], sid, len)?;
         let skip = Self::skip(flags);
-        if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
+        if kind != HEADERS || self.goaway || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
         let whole = if flags & END_HEADERS != 0 { length } else { usize::MAX };
         let (mut table, mut decoder) = self.partial.take().unwrap_or_else(|| (self.table.clone(), Decoder::new(self.limits, Some(false))));
@@ -1247,12 +1247,14 @@ impl Connection {
         for mut hint in part.hints {
             if std::mem::take(&mut self.table_update) { hint.insert(0, 0x20); }
             header_frames(&mut self.out, sid, &hint, self.frame_size, false);
+            self.payload += hint.len() as u64;
         }
         if part.head.is_none() && s.answer.is_none() && part.data.is_empty() && part.ended.is_none() { return }
         if let Some((mut block, chunked)) = part.head {
             if std::mem::take(&mut self.table_update) { block.insert(0, 0x20); }
             s.closed = !chunked && part.plain.is_none() && part.data.is_empty() && part.ended == Some(Ended::Whole(Vec::new()));
             header_frames(&mut self.out, sid, &block, self.frame_size, s.closed);
+            self.payload += block.len() as u64;
             s.answer = Some(Vec::new());
         }
         let Some(body) = &mut s.answer else { return self.rst(sid, INTERNAL_ERROR) };
@@ -1330,6 +1332,7 @@ impl Connection {
                 s.closed = s.sent + n == body.len() && s.plain.is_none() && s.end == Some(Ended::Whole(Vec::new()));
                 frame(&mut self.out, DATA, if s.closed { END_STREAM } else { 0 }, sid, &body[s.sent..s.sent + n]);
                 (s.sent, s.send, self.send, s.untold) = (s.sent + n, s.send - n as i64, self.send - n as i64, s.untold + n);
+                self.payload += n as u64;
             }
             let (rest, room) = (body.len() - s.sent, s.send.min(self.send - claimed).max(0) as usize);
             if rest >= whole.min(WAITING) || room <= rest || self.budget == 0 || s.fed >= WAITING { break }
@@ -1343,7 +1346,7 @@ impl Connection {
             (self.budget, s.fed) = (self.budget.saturating_sub(n), s.fed + n);
             plain.sent(n, 0);
             if n == 0 { s.end = Some(Ended::Cut); }
-            if straight { (s.send, self.send) = (s.send - n as i64, self.send - n as i64); }
+            if straight { (s.send, self.send, self.payload) = (s.send - n as i64, self.send - n as i64, self.payload + n as u64); }
             if n > 0 && plain.left() > 0 { continue }
             s.plain = None;
             if straight && n > 0 && s.end == Some(Ended::Whole(Vec::new())) {
@@ -1364,6 +1367,7 @@ impl Connection {
                 let mut block = Vec::new();
                 literals(&mut block, trailers.iter());
                 if block.is_empty() { frame(&mut self.out, DATA, END_STREAM, sid, &[]); } else { header_frames(&mut self.out, sid, &block, self.frame_size, true); }
+                self.payload += block.len() as u64;
                 s.closed = true;
             }
             _ => {}
@@ -4329,7 +4333,7 @@ mod tests {
 
     #[test]
     fn a_file_and_its_log_line_are_the_same_on_the_short_and_the_usual_path() {
-        let _busy = serving_on();
+        let (_busy, _stopped) = (serving_on(), crate::clock::stop());
         let dir = std::env::temp_dir().join(format!("twinx-h2-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("dir")).unwrap();
         for (name, len) in [("empty", 0), ("a.html", 5), ("b", PIPE), ("c", PIPE + 1), ("moved.css", 9), ("dir/index.html", 6)] { std::fs::write(dir.join(name), vec![b'x'; len]).unwrap(); }
@@ -4850,6 +4854,31 @@ mod tests {
         assert!(!c.flooded());
         assert_eq!(c.frame(77, 0, 0, &[0; 1000]), Ok(()));
         assert_eq!(c.payload, 1006);
+    }
+
+    #[test]
+    fn headers_and_data_sent_count_for_the_connection() {
+        let trailers = vec![(b"x-t".to_vec(), b"v".to_vec())];
+        let mut c = connection();
+        c.streams.insert(1, Open { send: 65535, ended: true, chunk: 300, ..Open::default() });
+        let hint = header_block(103, &[(b"link".to_vec(), b"<a>".to_vec())], false);
+        c.answer(1, Part { hints: vec![hint], head: Some((header_block(200, &[], false), true)), data: vec![b'x'; 1000], ended: Some(Ended::Whole(trailers)), plain: None, more: false });
+        c.send_data();
+        let sent: Vec<_> = frames_in(&c.out).into_iter().map(|f| (f.0, f.3.len())).collect();
+        assert_eq!(sent.iter().map(|f| f.0).collect::<Vec<_>>(), [HEADERS, HEADERS, DATA, DATA, DATA, DATA, HEADERS]);
+        assert_eq!(c.payload, sent.iter().map(|f| f.1 as u64).sum::<u64>());
+
+        for (name, len, chunk) in [("sent-whole", 20000, 8192), ("sent-odd", 20000, 300)] {
+            let (plain, _following, _, path) = plain_file(name, len);
+            let mut c = connection();
+            opened_with(&mut c, 1, plain, Open { send: 65535, ended: true, chunk, ..Open::default() });
+            let before = c.payload;
+            c.send_data();
+            std::fs::remove_file(path).unwrap();
+            let sent: Vec<_> = frames_in(&c.out).into_iter().map(|f| (f.0, f.3.len())).collect();
+            assert_eq!(sent.iter().filter(|f| f.0 == DATA).map(|f| f.1).sum::<usize>(), len);
+            assert_eq!(c.payload - before, sent.iter().map(|f| f.1 as u64).sum::<u64>());
+        }
     }
 
     #[test]

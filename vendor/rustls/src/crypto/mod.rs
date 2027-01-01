@@ -327,6 +327,14 @@ See the documentation of the CryptoProvider type for more information.
             }
         }
 
+        #[cfg(feature = "ring")]
+        if let Some(quic_suite) = ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|cs| cs.quic_suite())
+        {
+            return Ok(quic_suite);
+        }
+
         Err(Error::General(
             "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into(),
         ))
