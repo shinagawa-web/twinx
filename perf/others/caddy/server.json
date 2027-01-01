@@ -1,5 +1,5 @@
 {
   "name": "Caddy",
-  "command": ["sh", "-c", "GOMAXPROCS=\"$(cat conf/gomaxprocs)\" XDG_CONFIG_HOME=\"$0/config\" XDG_DATA_HOME=\"$0/data\" exec caddy run --config \"$0/conf/Caddyfile\"", "@prefix@"],
+  "command": ["sh", "-c", "GOMAXPROCS=\"$(cat conf/gomaxprocs)\" XDG_CONFIG_HOME=\"$0/config\" XDG_DATA_HOME=\"$0/data\" exec caddy run --config \"$(ls \"$0\"/conf/Caddyfile \"$0\"/conf/caddy.json 2>/dev/null)\"", "@prefix@"],
   "version": ["caddy", "version"]
 }
