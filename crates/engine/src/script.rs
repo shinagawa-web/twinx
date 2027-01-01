@@ -570,6 +570,11 @@ impl Env for Asked {
         self.uri = uri;
     }
 
+    fn picked(&mut self, uri: String, target: String) {
+        if self.rewritten() { self.target = target }
+        self.uri = uri;
+    }
+
     fn set_method(&mut self, method: &str) {
         self.method = method.to_string();
     }
