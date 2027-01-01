@@ -202,7 +202,7 @@ if [ -n "$PERF_MTU" ]; then
   grep -q " mtu $PERF_MTU " "$work/out/loopback.txt"
 fi
 if [ -n "$PERF_PACKETS" ]; then
-  docker run -d --name twinx-perf-packets "${network[@]}" --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW "$image" \
+  docker run -d --name twinx-perf-packets --stop-signal SIGTERM "${network[@]}" --user 0 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW "$image" \
     taskset -c "$(($(nproc) - 1))" python3 /perf/packets.py nginx=8080 twinx=8082 h2o=8140 >/dev/null
   for _ in $(seq 50); do docker logs twinx-perf-packets 2>&1 | grep -q listening && break; sleep 0.1; done
 fi
