@@ -1,0 +1,1 @@
+{"x-requests": "Caddy makes a new FastCGI connection for each request and cannot keep one"}

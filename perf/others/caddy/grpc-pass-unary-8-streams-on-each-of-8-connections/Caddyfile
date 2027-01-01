@@ -1,0 +1,31 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	default_sni localhost
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://:@port@ {
+	bind 127.0.0.1
+	tls /work/c.pem /work/k.pem
+	handle {
+		header -Via
+		request_body {
+			max_size 1MiB
+		}
+		reverse_proxy h2c://127.0.0.1:8193 {
+			header_up Host greeter
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}

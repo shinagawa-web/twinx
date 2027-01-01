@@ -1,0 +1,27 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+
+http://:@port@ {
+	bind 127.0.0.1
+	handle {
+		header -Via
+		request_body {
+			max_size 1MiB
+		}
+		reverse_proxy 127.0.0.1:8093 {
+			request_buffers 1MiB
+			header_up -Via
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			transport fastcgi {
+				root /srv/www
+				split .php
+				env REDIRECT_STATUS 200
+			}
+		}
+	}
+}
