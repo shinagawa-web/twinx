@@ -49,6 +49,8 @@ foreach my $module ('http', 'stream') {
 		"$module, file below an empty file");
 }
 
+undef $t;
+
 sub check {
 	my ($module, $outer, $inner) = @_;
 
