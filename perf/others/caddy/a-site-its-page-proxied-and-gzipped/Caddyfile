@@ -1,0 +1,72 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	default_sni localhost
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://:@port@ {
+	bind 127.0.0.1
+	tls /work/c.pem /work/k.pem
+	log {
+		output file @prefix@/logs/access.log {
+			roll_disabled
+		}
+		format filter {
+			request>remote_port delete
+			request>client_ip delete
+			request>tls delete
+			request>headers delete
+			request>host delete
+			bytes_read delete
+			duration delete
+			resp_headers delete
+			wrap json {
+				time_format "02/Jan/2006:15:04:05 -0700"
+			}
+		}
+	}
+	log_append referer {header.Referer}
+	log_append user_agent {header.User-Agent}
+	header Strict-Transport-Security max-age=31536000
+	header X-Content-Type-Options nosniff
+	encode {
+		gzip 1
+		minimum_length 1024
+		match {
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type application/javascript*
+			header Content-Type application/json*
+			header Content-Type image/svg+xml*
+		}
+	}
+	request_body {
+		max_size 20MiB
+	}
+	handle /assets/* {
+		root @prefix@/html
+		@found file
+		header @found Cache-Control max-age=2592000
+		@css path *.css
+		header @css Content-Type text/css
+		file_server
+	}
+	handle {
+		header -Via
+		reverse_proxy 127.0.0.1:8095 {
+			request_buffers 20MiB
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up -Via
+			header_up -X-Forwarded-Host
+			transport http {
+				compression off
+				keepalive_idle_conns_per_host 64
+			}
+		}
+	}
+}
