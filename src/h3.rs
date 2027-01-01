@@ -584,10 +584,6 @@ type Client = ((SocketAddr, SocketAddr), SocketAddr, u64);
 
 thread_local! { static ACCEPTING: Cell<Option<Client>> = const { Cell::new(None) } }
 
-fn asked_name(hello: &[u8]) -> Option<String> {
-    crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase())
-}
-
 impl Crypto {
     fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
         let Some(fallback) = &self.fallback else { return Ok(&self.default) };
@@ -603,7 +599,7 @@ impl Crypto {
 
     fn loaded(&self, chosen: &Quic, hello: &[u8], client: Option<Client>) -> Result<Quic, quinn_proto::TransportError> {
         let Some((loads, (addrs, listen, number))) = chosen.3.as_ref().zip(client) else { return Ok(chosen.clone()) };
-        match loads.0.load(&chosen.2, addrs, &asked_name(hello).unwrap_or_default()) {
+        match loads.0.load(&chosen.2, addrs, &crate::tls::hello_name(hello).unwrap_or_default()) {
             Some(Ok(tls)) => return Ok((chosen.0.clone(), chosen.1, tls, None)),
             Some(Err(crate::tls::Unloaded::File(e))) => crate::http::log_connection(&loads.1, "error", &format!("{e} while handling frames"), (addrs.0, number), listen),
             Some(Err(crate::tls::Unloaded::OtherKey(e))) => {
