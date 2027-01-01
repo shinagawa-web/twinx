@@ -19,6 +19,9 @@ thread_local! { static EMPTY: RefCell<Vec<Conduit>> = const { RefCell::new(Vec::
 #[cfg(test)]
 thread_local! { pub static SPLICED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) } }
 
+#[cfg(test)]
+thread_local! { pub static BARRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+
 pub struct Conduit {
     pub out: OwnedFd,
     pub into: OwnedFd,

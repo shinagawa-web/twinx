@@ -6313,6 +6313,8 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     let long = !chunked && !from.chunked && from.framed().is_some_and(|n| n as u64 >= SPLICED);
     let plain = resp.proxied && !resp.fastcgi && !level.scgi && !level.uwsgi && from.slot.is_none() && from.raw.is_none();
     let splices = long && plain && !looked_at && !paced && over_ip(stream) && from.conn.as_ref().is_some_and(|c| over_ip(&c.stream));
+    #[cfg(test)]
+    let splices = splices && !crate::conduit::BARRED.get();
     let mut buffers = Buffers::new(body, from.slot.is_some(), from.sizes.ok(), from.end, if wide { buffer() } else { body_buffer() });
     if let Some(((start, _), length)) = from.part.zip(from.length) { buffers.only(start, length); }
     let (mut coder, unbuffered, rate) = (from.coder.take(), from.sizes.is_err(), from.rate);
@@ -12919,6 +12921,154 @@ pub(crate) mod tests {
                 (got[head_end(&got).unwrap()..].to_vec(), logged(&access), told)
             });
             assert!(spliced.0 == data && spliced == usual, "{off} {} {} {:?} {:?}", spliced.0.len(), usual.0.len(), (&spliced.1, &spliced.2), (&usual.1, &usual.2));
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Edge { got: Vec<u8>, line: String, told: Vec<String>, up: String }
+
+    async fn until_quiet(client: &mut tokio::net::TcpStream, got: &mut Vec<u8>) {
+        while let Some(n) = within(Some(Duration::from_millis(300)), client.read_buf(got)).await { assert!(n.unwrap() > 0); }
+    }
+
+    fn without_dates(mut got: Vec<u8>) -> Vec<u8> {
+        while let Some(at) = got.windows(8).position(|w| w == b"\r\nDate: ") {
+            let end = at + 2 + got[at + 2..].windows(2).position(|w| w == b"\r\n").unwrap();
+            got.drain(at..end);
+        }
+        got
+    }
+
+    fn cuts_when_dropped(socket: &tokio::net::TcpStream) {
+        socket2::SockRef::from(socket).set_linger(Some(Duration::ZERO)).unwrap();
+    }
+
+    fn told(errors: &std::path::Path) -> Vec<String> {
+        let port = |line: &str| match line.split_once("upstream: \"http://127.0.0.1:") {
+            Some((before, after)) => format!("{before}upstream: {}", after.trim_start_matches(|c: char| c.is_ascii_digit())),
+            None => line.to_string(),
+        };
+        logged(errors).lines().map(|l| port(l.split_once(" [").and_then(|(_, l)| l.split_once("#0: ")).map_or(l, |(_, l)| l))).collect()
+    }
+
+    fn edges<F: Future<Output = (Vec<u8>, String)>>(directives: &str, request: &str, run: impl Fn(tokio::net::TcpStream, JoinHandle<()>, tokio::net::TcpStream) -> F) -> [Edge; 2] {
+        [false, true].map(|barred| {
+            crate::conduit::BARRED.set(barred);
+            let (access, errors) = (log_path("edge"), log_path("edge-errors"));
+            let logs = format!("{directives} access_log {} f; error_log {} info;", access.display(), errors.display());
+            let before = crate::conduit::SPLICED.get();
+            let (got, up) = block_on(async {
+                let (client, task, server) = asked_through(&logs, request).await;
+                run(client, task, server).await
+            });
+            crate::conduit::BARRED.set(false);
+            assert_eq!(crate::conduit::SPLICED.get() > before, !barred, "{directives}");
+            Edge { got: without_dates(got), line: logged(&access), told: told(&errors), up }
+        })
+    }
+
+    fn same([spliced, usual]: [Edge; 2], name: &str) -> Edge {
+        let brief = |e: &Edge| format!("{} bytes, {:?}, {:?}, {}", e.got.len(), e.line, e.told, e.up);
+        assert!(spliced == usual, "{name}\nspliced: {}\nusual:   {}", brief(&spliced), brief(&usual));
+        spliced
+    }
+
+    fn half_in_whole_buffers() -> Vec<u8> {
+        let mut answer = [LENGTH.replace("30000", "1000000").as_bytes(), &numbered(500_000)].concat();
+        answer.truncate(answer.len() / 4096 * 4096);
+        answer
+    }
+
+    fn a_stop_while_splicing(reset: bool, want: &str) {
+        let _busy = serving_on();
+        let answer = &half_in_whole_buffers();
+        for directives in ["proxy_read_timeout 1s;", "proxy_read_timeout 1s; proxy_buffering off;"] {
+            let edge = same(edges(directives, HTTP11, |mut client, task, mut server| async move {
+                let mut got = Vec::new();
+                tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                if reset {
+                    cuts_when_dropped(&server);
+                    drop(server);
+                    within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                } else {
+                    within(Some(Duration::from_secs(5)), client.read_to_end(&mut got)).await.unwrap().unwrap();
+                    assert_eq!(within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
+                }
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+                (got, String::new())
+            }), directives);
+            assert!(edge.told.iter().any(|l| l.contains(want)), "{:?}", edge.told);
+        }
+    }
+
+    #[test]
+    fn an_upstream_that_stops_while_splicing_times_out_as_on_the_usual_path() {
+        a_stop_while_splicing(false, "timed out");
+    }
+
+    #[test]
+    fn an_upstream_that_resets_while_splicing_ends_as_on_the_usual_path() {
+        a_stop_while_splicing(true, "reset by peer");
+    }
+
+    #[test]
+    fn a_client_that_goes_while_splicing_is_noticed_as_on_the_usual_path() {
+        let _busy = serving_on();
+        let answer = &half_in_whole_buffers();
+        for ignores in ["", "proxy_ignore_client_abort on;"] {
+            for off in ["", OFF] {
+                for reset in [false, true] {
+                    let directives = format!("{ignores} {off}");
+                    let edge = same(edges(&directives, HTTP11, |mut client, task, mut server| async move {
+                        let mut got = Vec::new();
+                        tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                        if reset { cuts_when_dropped(&client); }
+                        drop(client);
+                        let (mut pieces, mut end) = (0, None);
+                        while end.is_none() && pieces < 10 {
+                            end = within(Some(Duration::from_millis(50)), server.read(&mut [0; 1])).await;
+                            if end.is_none() && server.write_all(&[b'x'; 4096]).await.is_ok() { pieces += 1; }
+                        }
+                        if end.is_none() { end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await; }
+                        drop(server);
+                        within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                        (got, format!("{pieces} pieces, {:?}", end.map(|e| e.map_err(|e| e.kind()))))
+                    }), &format!("{directives} {reset}"));
+                    assert_eq!(edge.told.iter().any(|l| l.contains("client prematurely closed connection")), ignores.is_empty(), "{:?}", edge.told);
+                    assert!(edge.up.ends_with("Some(Ok(0))"), "{}", edge.up);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_connections_are_used_again_after_a_spliced_answer() {
+        let _busy = serving_on();
+        let data = &numbered(1 << 20);
+        for directives in ["", OFF] {
+            let edge = same(edges(directives, "GET /one HTTP/1.1\r\nHost: a\r\n\r\n", |mut client, task, mut server| async move {
+                let mut all = Vec::new();
+                for (i, length) in [data.len(), 11, data.len() - 1].into_iter().enumerate() {
+                    if i > 0 {
+                        client.write_all(format!("GET /{i} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes()).await.unwrap();
+                        let mut asked = Vec::new();
+                        while head_end(&asked).is_none() { assert!(within(Some(Duration::from_secs(5)), server.read_buf(&mut asked)).await.unwrap().unwrap() > 0); }
+                        assert!(asked.starts_with(format!("GET /{i} ").as_bytes()));
+                    }
+                    let (body, mut got) = (&data[data.len() - length..], Vec::new());
+                    let answer = [LENGTH.replace("30000", &length.to_string()).as_bytes(), body].concat();
+                    tokio::join!(async { server.write_all(&answer).await.unwrap() }, async {
+                        while head_end(&got).is_none_or(|end| got.len() < end + length) { assert!(within(Some(Duration::from_secs(5)), client.read_buf(&mut got)).await.unwrap().unwrap() > 0); }
+                    });
+                    assert!(&got[head_end(&got).unwrap()..] == body, "{directives} {i}");
+                    all.extend(got);
+                }
+                drop(client);
+                within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                (all, String::new())
+            }), directives);
+            assert_eq!(edge.line.lines().count(), 3, "{}", edge.line);
         }
     }
 
