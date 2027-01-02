@@ -7829,11 +7829,14 @@ fn kept_as(r: &Request, level: &Level, resp: &Response) -> Option<crate::kept::K
     Some(crate::kept::Key { state, deflate: level.gzip_deflate(), shape: (level.postpone_gzipping, level.gzip_no_buffer, level.gzip_buffers) })
 }
 
+fn gzip_typed(level: &Level, ctype: &str) -> bool {
+    let ctype = ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    ctype == "text/html" || level.gzip_types.iter().any(|t| t == "*" || *t == ctype)
+}
+
 fn gzips(level: &Level, resp: &Response) -> bool {
     if !level.gzip || ![200, 403, 404].contains(&resp.status) { return false; }
-    let ctype = resp.ctype.as_deref().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let typed = ctype == "text/html" || level.gzip_types.iter().any(|t| t == "*" || *t == ctype);
-    typed && !resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty())
+    gzip_typed(level, resp.ctype.as_deref().unwrap_or_default()) && !resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty())
 }
 
 fn gunzip(resp: &mut Response) -> Result<(), String> {
