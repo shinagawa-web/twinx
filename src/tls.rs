@@ -1854,6 +1854,8 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, failed: i
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
 
+const ONE_WRITE: usize = 2 * crate::h2::WAITING + 16384;
+
 async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client): (SocketAddr, (SocketAddr, u64)), addrs: (SocketAddr, SocketAddr), named: &std::cell::Cell<Option<&'a crate::conf::Server>>) -> Option<(tokio_rustls::server::TlsStream<Wire>, &'a ServerTls, Session, Option<usize>)> {
     let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
     let mut came = Vec::new();
@@ -1936,6 +1938,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client):
     let mut stream = stream;
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
+    stream.get_mut().1.set_buffer_limit(Some(ONE_WRITE));
     let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < 16384).map(|b| b as usize);
     Some((stream, tls, Session { protocol, server_name: name, resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
 }
@@ -3423,6 +3426,32 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(client.read(&mut buf).await.unwrap(), 0);
             drop(client);
             assert_eq!(crate::stream::read_into(&mut server, &mut Vec::new(), None).await, 0);
+        });
+    }
+
+    #[test]
+    fn takes_what_one_pass_gathers_for_one_write() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            for h2 in [false, true] {
+                let (mut server, _client) = late_pair(&dir, "TLSv1.3", "", (h2, false)).await;
+                let Stream::Server(s, _) = &mut server else { panic!() };
+                let conn = s.get_mut().1;
+                assert!(!conn.wants_write());
+                let pass = vec![b'x'; 2 * crate::h2::WAITING + 16 * 9 + 1000];
+                assert_eq!(std::io::Write::write(&mut conn.writer(), &pass).unwrap(), pass.len());
+                let mut sizes = Vec::new();
+                struct Once<'a>(&'a mut Vec<usize>);
+                impl std::io::Write for Once<'_> {
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.push(buf.len()); Ok(buf.len()) }
+                    fn write_vectored(&mut self, bufs: &[std::io::IoSlice]) -> std::io::Result<usize> { self.0.extend(bufs.iter().map(|b| b.len())); Ok(bufs.iter().map(|b| b.len()).sum()) }
+                    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+                }
+                conn.write_tls(&mut Once(&mut sizes)).unwrap();
+                assert!(!conn.wants_write());
+                assert_eq!(sizes, [vec![16384 + 22; 8], vec![16 * 9 + 1000 + 22]].concat());
+                assert_eq!(std::io::Write::write(&mut conn.writer(), &vec![b'x'; 1 << 20]).unwrap(), ONE_WRITE);
+            }
         });
     }
 
