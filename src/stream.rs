@@ -692,6 +692,16 @@ pub async fn read_into<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, time:
     until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf, usize::MAX)).await.and_then(Result::ok).unwrap_or(0)
 }
 
+thread_local! { static DROPPED: RefCell<Box<[std::mem::MaybeUninit<u8>]>> = RefCell::new(Box::new_uninit_slice(65536)); }
+
+pub fn poll_past<S: AsyncRead + Unpin, T>(s: &mut S, cx: &mut Context<'_>, max: usize, take: impl FnOnce(&[u8]) -> T) -> Poll<Option<T>> {
+    DROPPED.with_borrow_mut(|buf| {
+        let room = buf.len().min(max.max(1));
+        let mut buf = ReadBuf::uninit(&mut buf[..room]);
+        Pin::new(s).poll_read(cx, &mut buf).map(|got| got.ok().filter(|()| !buf.filled().is_empty()).map(|()| take(buf.filled())))
+    })
+}
+
 pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> std::io::Result<usize> {
     reset_until(timer, deadline, lend(s, buf, max.max(1))).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
 }

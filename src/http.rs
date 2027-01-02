@@ -1464,22 +1464,22 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                     u32::try_from(in_memory(level.body_buffer, length.is_none(), buf.len().min(room), room)).unwrap_or(u32::MAX)
                 };
                 let spills = length.filter(|&n| n > 0 && !unbuffered(level, false) && (level.body_in_file_only || n > room as u64 || (origin.is_some() && n > level.body_buffer)));
-                let mut spill: Option<Spill> = None;
+                let (mut spill, mut passed): (Option<Spill>, Option<Result<bool, u16>>) = (None, None);
                 let mut decoded = Decoded::default();
                 loop {
                     if let Some(s) = spill.as_mut() {
-                        match s.write(&r, level, &mut buf) {
+                        match passed.take().unwrap_or_else(|| s.write(&r, level, &mut buf)) {
                             Ok(false) => {}
                             Ok(true) => if let Some(s) = spill.take() { if origin.is_none() { r.length += s.length as usize; } break s.done(&mut r); },
                             Err(status) => { if let Some(s) = spill.take() { s.remove(level); } break Err(status); }
                         }
-                    } else if let Some(n) = spills.filter(|&n| buf.len() as u64 > level.body_buffer && (buf.len() as u64) < n) {
-                        spill = Some(Spill::open(&r, level, Some(n)));
+                    } else if let Some(n) = spills.filter(|&n| (server.level.unused_body || buf.len() as u64 > level.body_buffer) && (buf.len() as u64) < n) {
+                        spill = Some(if server.level.unused_body { Spill::nowhere(Some(n)) } else { Spill::open(&r, level, Some(n)) });
                         continue;
                     } else { match if length.is_none() { decoded.take(&buf, level.max_body) } else { take_body(&buf, length, level.max_body) } {
-                        Ok(None) if length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
+                        Ok(None) if length.is_none() && server.level.unused_body || length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
                             || (origin.is_some() && decoded.body.len() as u64 > level.body_buffer)) => {
-                            let mut s = Spill::open(&r, level, None);
+                            let mut s = if server.level.unused_body { Spill::nowhere(None) } else { Spill::open(&r, level, None) };
                             s.resume(&r, level, &mut buf, std::mem::take(&mut decoded));
                             spill = Some(s);
                             continue;
@@ -1489,14 +1489,14 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                             if origin.is_none() { r.length += used; }
                             let raw = if length.is_none() && origin.is_none() { &buf[..used] } else { &[] };
                             let fits = used as u64 <= room as u64 && (origin.is_none() || body.len() as u64 <= level.body_buffer);
-                            let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
+                            let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else if server.level.unused_body && !fits { r.body_file = Some(crate::vars::BodyFile::dropped(body.len() as u64)); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
                             buf.drain(..used);
                             break kept;
                         }
                         Err(status) => break Err(status),
                     } }
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
-                    if read_into(&mut stream, &mut buf, wait).await == 0 {
+                    passed = match read_on(&mut stream, &mut buf, level, &mut spill).await.flatten() { Some(step) => step, None => {
                         let spilled = spill.as_ref().map_or(0, |s| s.length - s.left);
                         if let Some(s) = spill.take() { s.remove(level); }
                         if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) {
@@ -1508,7 +1508,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         }
                         r.shared.timedout.set(true);
                         break Err(408);
-                    }
+                    } };
                     if !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut r.ssl); }
                 }
             }
@@ -1660,12 +1660,27 @@ fn chunks(buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(Vec<u8>, u
     chunks_onto(&mut body, buf, d, had, max).map(|(used, ended)| (body, used, ended))
 }
 
-fn chunks_onto(body: &mut Vec<u8>, buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(usize, bool), u16> {
+trait Sink {
+    fn put(&mut self, data: &[u8]);
+    fn count(&self) -> u64;
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, data: &[u8]) { self.extend_from_slice(data) }
+    fn count(&self) -> u64 { self.len() as u64 }
+}
+
+impl Sink for u64 {
+    fn put(&mut self, data: &[u8]) { *self += data.len() as u64 }
+    fn count(&self) -> u64 { *self }
+}
+
+fn chunks_onto(body: &mut impl Sink, buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(usize, bool), u16> {
     let mut at = 0;
     while at < buf.len() {
         if d.part == ChunkPart::Data {
             let n = d.size.min((buf.len() - at) as u64) as usize;
-            body.extend_from_slice(&buf[at..at + n]);
+            body.put(&buf[at..at + n]);
             (at, d.size) = (at + n, d.size - n as u64);
             if d.size == 0 { d.part = ChunkPart::AfterData; }
             continue;
@@ -1687,7 +1702,7 @@ fn chunks_onto(body: &mut Vec<u8>, buf: &[u8], d: &mut Dechunk, had: u64, max: u
             (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::Trailer | ChunkPart::TrailerHeader, b'\n') => return Err(400),
             (p @ (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::TrailerHeader), _) => p,
             (ChunkPart::ExtensionLf, b'\n') => {
-                if (had + body.len() as u64).saturating_add(d.size) > max { return Err(413); }
+                if (had + body.count()).saturating_add(d.size) > max { return Err(413); }
                 ChunkPart::Data
             }
             (ChunkPart::AfterData, b'\r') => ChunkPart::AfterDataLf,
@@ -1797,16 +1812,38 @@ struct Spill {
     left: u64,
     chunked: Option<u64>,
     dechunk: Dechunk,
+    dropped: bool,
 }
 
 impl Spill {
+    fn nowhere(length: Option<u64>) -> Spill {
+        let n = length.unwrap_or(0);
+        Spill { path: PathBuf::new(), file: None, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default(), dropped: true }
+    }
+
+    fn wants(&self) -> usize {
+        if self.chunked.is_some() { usize::MAX } else { usize::try_from(self.left).unwrap_or(usize::MAX) }
+    }
+
+    fn pass_over(&mut self, data: &[u8], max: u64, rest: &mut Vec<u8>) -> Result<bool, u16> {
+        let Some(had) = self.chunked else {
+            self.left -= data.len() as u64;
+            return Ok(self.left == 0);
+        };
+        let mut count = 0;
+        let (used, ended) = chunks_onto(&mut count, data, &mut self.dechunk, had, max).inspect_err(|_| rest.extend_from_slice(data))?;
+        rest.extend_from_slice(&data[used..]);
+        (self.length, self.chunked) = (self.length + used as u64, Some(had + count));
+        Ok(ended)
+    }
+
     fn open(r: &Request, level: &Level, length: Option<u64>) -> Spill {
         let (file, path) = match open_new(&level.body_temp_path, &level.body_temp_levels) {
             Ok((file, path)) => (Some(file), path),
             Err(e) => { error_log(level, r, &e); (None, PathBuf::new()) }
         };
         let n = length.unwrap_or(0);
-        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default() }
+        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default(), dropped: false }
     }
 
     fn resume(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>, decoded: Decoded) {
@@ -1838,14 +1875,26 @@ impl Spill {
     }
 
     fn done(self, r: &mut Request) -> Result<(), u16> {
+        if self.dropped {
+            r.body_file = Some(crate::vars::BodyFile::dropped(self.chunked.unwrap_or(self.length)));
+            return Ok(());
+        }
         let Some(file) = self.file else { let _ = std::fs::remove_file(&self.path); return Err(500) };
         r.body_file = Some((self.path, file).into());
         Ok(())
     }
 
     fn remove(self, level: &Level) {
-        if !level.body_in_file_only || level.body_clean { let _ = std::fs::remove_file(&self.path); }
+        if !self.dropped && (!level.body_in_file_only || level.body_clean) { let _ = std::fs::remove_file(&self.path); }
     }
+}
+
+fn read_on<'a>(stream: &'a mut Stream, buf: &'a mut Vec<u8>, level: &'a Level, spill: &'a mut Option<Spill>) -> impl Future<Output = Option<Option<Option<Result<bool, u16>>>>> + 'a {
+    let wait = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
+    crate::stream::until(move || wait.and_then(|w| Instant::now().checked_add(w)), std::future::poll_fn(move |cx| match spill.as_mut().filter(|s| s.dropped) {
+        Some(s) => crate::stream::poll_past(stream, cx, s.wants(), |data| s.pass_over(data, level.max_body, buf)).map(|step| step.map(Some)),
+        None => std::pin::pin!(crate::stream::lend(stream, buf, usize::MAX)).poll(cx).map(|got| got.is_ok_and(|n| n > 0).then_some(None)),
+    }))
 }
 
 fn in_memory(buffer: u64, chunked: bool, preread: usize, room: usize) -> u64 {
@@ -1853,6 +1902,17 @@ fn in_memory(buffer: u64, chunked: bool, preread: usize, room: usize) -> u64 {
     if chunked { return preread + buffer }
     let head = if preread > 0 { room as u64 } else { 0 };
     (preread + (buffer + buffer / 4).saturating_sub(1)).max(head)
+}
+
+pub(crate) fn no_level_uses_the_body(server: &Server) -> bool {
+    std::iter::once(&server.level).chain(server.locations.iter().map(|l| &l.level)).all(|level| !uses_body(level))
+}
+
+fn uses_body(level: &Level) -> bool {
+    let proxied = level.proxy.is_some() && (level.grpc || if level.scgi { level.scgi_pass_request_body } else if level.uwsgi { level.uwsgi_pass_request_body } else { level.proxy_pass_request_body });
+    proxied || level.fastcgi.is_some() && level.fastcgi_pass_request_body || mirrored(level) || level.dav_methods & 1 != 0 || level.body_in_file_only || level.ssi
+        || level.script.iter().any(|op| matches!(op, Op::If(_, _, inner, _) if uses_body(inner)))
+        || level.limit_except.as_ref().is_some_and(|(_, inner, _)| uses_body(inner))
 }
 
 fn mirrored(level: &Level) -> bool {
@@ -15766,6 +15826,51 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, true), (true, false), (false, false), (false, false), (false, false), (false, false)]);
+    }
+
+    #[test]
+    fn a_body_nothing_can_use_is_dropped_and_any_other_is_kept() {
+        let unused = |directives: &str| {
+            let text = format!("events {{ }} http {{ map $uri $plain {{ default a; }} log_format f '$request_length'; {directives} }}");
+            crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap().servers[0].level.unused_body
+        };
+        const OFF: &str = "location / { proxy_pass http://127.0.0.1:1; proxy_pass_request_body off; }";
+        let server = |more: &str| unused(&format!("server {{ {OFF} {more} }}"));
+        for more in ["", "location /r { return 200 a; }", "error_page 502 /r; location /r { return 200 a; }", "client_body_in_file_only off;",
+            "location /m { mirror /x; mirror_request_body off; }", "location /s { scgi_pass 127.0.0.1:1; scgi_pass_request_body off; }",
+            "location /u { uwsgi_pass 127.0.0.1:1; uwsgi_pass_request_body off; }", "location /f { fastcgi_pass 127.0.0.1:1; fastcgi_pass_request_body off; }",
+            "location /i { if ($arg_a) { return 200 a; } }"] {
+            assert!(server(more), "{more}");
+        }
+        for more in ["location /p { proxy_pass http://127.0.0.1:1; }", "error_page 502 @p; location @p { proxy_pass http://127.0.0.1:1; }",
+            "mirror /x; location /x { return 200 a; }", "client_body_in_file_only on;", "client_body_in_file_only clean;", "add_header X $request_body;", "add_header X ${request_body}a;", "add_header X $Request_Body;",
+            "set $x $request_body_file;", "if ($request_body) { return 200 a; }", "location /d { dav_methods PUT; }", "location /h { ssi on; }",
+            "location /s { scgi_pass 127.0.0.1:1; }", "location /u { uwsgi_pass 127.0.0.1:1; }", "location /g { grpc_pass 127.0.0.1:1; }", "location /f { fastcgi_pass 127.0.0.1:1; proxy_pass_request_body off; }",
+            "location /i { proxy_pass_request_body off; if ($arg_a) { proxy_pass http://127.0.0.1:1; } } location /j { if ($arg_a) { proxy_pass http://127.0.0.1:1; } }",
+            "location /l { limit_except GET { proxy_pass http://127.0.0.1:1; } }"] {
+            assert!(!server(more), "{more}");
+        }
+        for http in ["log_format b '$request_body';", "map $request_body $y { default a; }", "map $uri $y { default $request_body_file; }"] {
+            assert!(!unused(&format!("{http} server {{ {OFF} }}")), "{http}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_body_is_counted_to_its_end_and_what_follows_it_is_kept() {
+        let mut s = Spill::nowhere(None);
+        let mut rest = Vec::new();
+        let sent = b"5;a=b\r\nhello\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\nGET /";
+        for piece in sent[..sent.len() - 5].chunks(4) { assert!(rest.is_empty()); let _ = s.pass_over(piece, 8, &mut rest); }
+        assert_eq!((s.length, s.chunked, rest.is_empty()), (sent.len() as u64 - 5, Some(8), true));
+        let mut s = Spill::nowhere(None);
+        assert_eq!((s.pass_over(sent, 8, &mut rest), &rest[..], s.length), (Ok(true), &b"GET /"[..], sent.len() as u64 - 5));
+        let (_, mut r) = request("POST / HTTP/1.1\n\n");
+        assert!(s.done(&mut r).is_ok());
+        assert_eq!(r.body_file.take().unwrap().len(), 8);
+        assert_eq!(Spill::nowhere(None).pass_over(sent, 7, &mut rest), Err(413));
+        assert_eq!(Spill::nowhere(None).pass_over(b"z\r\n", 7, &mut rest), Err(400));
+        let mut s = Spill::nowhere(Some(6));
+        assert_eq!((s.pass_over(b"abcd", 9, &mut rest), s.wants(), s.pass_over(b"ef", 9, &mut rest)), (Ok(false), 2, Ok(true)));
     }
 
     #[test]

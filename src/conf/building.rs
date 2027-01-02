@@ -142,7 +142,15 @@ pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<cra
 fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, notes: Option<&mut Vec<crate::config::Note>>) -> Result<Config, Refused> {
     let read = read(main, prefix, host, notes)?;
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
-    build_read(read, unprovided)
+    let mut config = build_read(read, unprovided)?;
+    if !names_the_body(main) {
+        for server in &mut config.servers { server.level.unused_body = crate::http::no_level_uses_the_body(server); }
+    }
+    Ok(config)
+}
+
+fn names_the_body(block: &[Directive]) -> bool {
+    block.iter().any(|d| d.args.iter().any(|a| a.to_ascii_lowercase().contains("request_body")) || d.block.as_deref().is_some_and(names_the_body))
 }
 
 pub(super) fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
