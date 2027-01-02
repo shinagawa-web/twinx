@@ -1973,7 +1973,6 @@ impl std::fmt::Debug for Polled {
 impl Session {
     fn lets_go(&self, n: usize) -> bool { n as i64 <= self.window.min(self.initial).min(WAITING as i64) }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ask(&self, text: &[u8], authority: bool, to: &mut Vec<u8>) -> Option<()> {
         let head = text.strip_suffix(b"\r\n\r\n")?;
         let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
@@ -1986,7 +1985,6 @@ impl Session {
         Some(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn whole(&self, answer: &[u8], head_size: usize, to: &mut Vec<u8>) -> Option<Session> {
         let next = |rest: &[u8], kind: u8| {
             let (&[a, b, c, came, flags, ref sid @ ..], _) = rest.split_first_chunk::<9>()?;
