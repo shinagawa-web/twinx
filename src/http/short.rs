@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, atomic::{AtomicU32, Ordering::Relaxed}};
 use std::task::{Context, Poll};
 
 use super::*;
@@ -11,6 +11,8 @@ use twinx_engine::{pattern::Regex, rewrite::Condition};
 const MOST_HEADERS: usize = 32;
 const MOST_LINES: usize = 64;
 const MOST_MOVES: usize = 3;
+const MOST_MISSES: u32 = 8;
+const TRIES_EVERY: u32 = 64;
 
 const NAMES: &[&str] = &[
     "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
@@ -40,7 +42,10 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, h2: Option<(bool, Misses)>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
+
+#[derive(Debug, Default)]
+struct Misses(AtomicU32);
 
 #[derive(Debug)]
 pub struct Check { direct: Direct, first: Vec<u8>, head: bool, room: usize }
@@ -133,7 +138,7 @@ pub type Sides<'a> = (SocketAddr, SocketAddr, &'a crate::vars::Texts);
 
 struct Made { status: u16, rest: usize, body: usize, length: usize, more: Option<Box<More>> }
 
-struct Heard { busy: Busy, phase: Phase, made: Made, more: Option<(Box<More>, Box<Request>, Conn)>, text: Vec<u8>, answer: Vec<u8>, start: Instant, took: Duration, went: usize }
+struct Heard { busy: Busy, phase: Phase, made: Made, more: Option<(Box<More>, Box<Request>, Conn)>, text: Vec<u8>, answer: Vec<u8>, start: Instant, took: Duration, went: usize, received: usize }
 
 struct Came { at: usize, owed: crate::fastcgi::Sizes, over: bool }
 
@@ -357,11 +362,32 @@ fn join(to: &mut Vec<u8>, parts: &[&[u8]]) {
     parts.iter().for_each(|p| to.extend_from_slice(p));
 }
 
+impl Misses {
+    fn tries(&self) -> bool {
+        let count = self.0.load(Relaxed);
+        if count < MOST_MISSES { return true }
+        let tries = count + 1 >= MOST_MISSES + TRIES_EVERY;
+        self.0.store(if tries { MOST_MISSES } else { count + 1 }, Relaxed);
+        tries
+    }
+
+    fn missed(&self) {
+        let count = self.0.load(Relaxed);
+        if count < MOST_MISSES { self.0.store(count + 1, Relaxed); }
+    }
+
+    fn took(&self) {
+        if self.0.load(Relaxed) != 0 { self.0.store(0, Relaxed); }
+    }
+}
+
 impl Direct {
+    fn tries(&self) -> bool { self.h2.as_ref().is_none_or(|(_, misses)| misses.tries()) }
+
     fn of(level: &Level, path: &str) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
-        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
+        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && !(level.proxy_h2 && level.proxy_pass_trailers) && level.proxy_http_11
             && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
             && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
@@ -390,10 +416,11 @@ impl Direct {
             text_on(&mut set, "\r\n");
         }
         let named = || level.proxy_set_header.iter().map(|h| h.0.clone());
-        if !named().any(|name| name.eq_ignore_ascii_case("host")) { text_on(&mut set, &host); }
+        let authority = !named().any(|name| name.eq_ignore_ascii_case("host"));
+        if authority { text_on(&mut set, &host); }
         let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
         let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
-        Some(Direct { up: up.clone(), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
+        Some(Direct { up: up.clone(), h2: level.proxy_h2.then(|| (authority, Misses::default())), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
     }
 
     fn given(&self, (host, host_line, target): (&str, &[u8], &[u8]), (peer, tls): (&SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
@@ -549,22 +576,22 @@ impl Direct {
 
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], (&str, &[u8]), &SocketAddr), (stream, phase): (&'f mut Stream, &'f mut Phase), stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let up = &self.up;
-        if !up.uncounted() { return None }
+        if !up.uncounted() || !self.tries() { return None }
         let (tag, held) = (level as *const Level as usize, up.held(0));
-        let conn = up.take_for(&up.peers[0].addr, tag, false);
-        if conn.is_none() && !up.crowded() { return None }
+        let conn = up.take_for(&up.peers[0].addr, tag, self.h2.is_some());
+        if conn.is_none() && (self.h2.is_some() || !up.crowded()) { return None }
         let mut text = crate::stream::buffer();
         self.asking(buf, (host, peer, matches!(stream, Stream::Server(..))), &mut text)?;
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
-        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size), text, (stream, phase), answered, (stays, || None, log))))
+        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, self.h2.as_ref()), text, (stream, phase), answered, (stays, || None, log))))
     }
 }
 
-async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, phase): (Option<Duration>, usize, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
+async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, h2, phase): (Option<Duration>, usize, Option<&(bool, Misses)>, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
     let (busy, begun, mut waited) = (Busy::new(), crate::clock::tick_instant(), false);
     let taken = match conn {
-        None => up.take_in_turn(&up.peers[0].addr, tag, false, &mut waited).await,
+        None => up.take_in_turn(&up.peers[0].addr, tag, h2.is_some(), &mut waited).await,
         conn => conn,
     };
     let ahead = |conn, phase, held| Err(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held }));
@@ -572,6 +599,13 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
         Some(conn) if matches!(conn.stream, Stream::Tcp(_)) => conn,
         other => { recycle(text); return ahead(other, phase, held) }
     };
+    let length = text.len();
+    if let Some(&(authority, _)) = h2 {
+        let mut frame = crate::stream::buffer();
+        let framed = conn.h2.as_ref().and_then(|session| session.ask(&text, authority, &mut frame));
+        recycle(std::mem::replace(&mut text, frame));
+        if framed.is_none() { recycle(text); return ahead(Some(conn), phase, held) }
+    }
     let (start, mut failed) = (crate::clock::tick_instant(), None);
     let went = std::future::poll_fn(|cx| Poll::Ready(match Pin::new(&mut conn.stream).poll_write(cx, &text) {
         Poll::Ready(Ok(n)) => n,
@@ -586,32 +620,50 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
         lend_timer(&mut conn.timer);
     }
     let took = crate::clock::since(start);
+    let rest = if h2.is_some() { text[went..].to_vec() } else { Vec::new() };
     text.clear();
-    let ready = answered(&answer, &mut text).filter(|_| stays()).and_then(|made| {
+    let next = conn.h2.as_ref().filter(|_| h2.is_some()).and_then(|session| {
+        let mut plain = crate::stream::buffer();
+        match session.whole(&answer, room, &mut plain) {
+            Some(next) => Some((next, plain)),
+            None => { recycle(plain); None }
+        }
+    });
+    let plain = if h2.is_some() { next.as_ref().map(|(_, plain)| plain) } else { Some(&answer) };
+    let ready = plain.and_then(|plain| answered(plain, &mut text)).filter(|_| stays()).and_then(|made| {
         let r = match made.more { Some(_) => Some(Box::new(asked()?)), None => None };
         Some((made, r))
     });
     let Some((mut made, r)) = ready else {
         #[cfg(test)]
         PASSED.set((PASSED.get().0, PASSED.get().1 + 1));
+        if let Some((_, misses)) = h2.filter(|_| !answer.is_empty()) { misses.missed(); }
         recycle(text);
-        conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
+        if let Some((_, plain)) = next { recycle(plain); }
+        conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, rest, start, at, failed }));
         return ahead(Some(conn), phase, held)
     };
     #[cfg(test)]
     PASSED.set((PASSED.get().0 + 1, PASSED.get().1));
+    if let Some((_, misses)) = h2 { misses.took(); }
+    let mut received = answer.len();
+    if let Some((next, plain)) = next {
+        received = plain.len() - "OK".len();
+        recycle(std::mem::replace(&mut answer, plain));
+        conn.h2 = Some(Box::new(next));
+    }
     let more = match made.more.take().zip(r) {
         Some((more, r)) => Some((more, r, conn)),
         None => { up.put(conn, up.peers[0].addr.clone(), tag); None }
     };
     drop(held);
-    Ok(Heard { busy, phase, made, more, text, answer, start, took, went })
+    Ok(Heard { busy, phase, made, more, text, answer, start, took, went: length, received })
 }
 
-async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), text: Vec<u8>, (stream, phase): (&mut Stream, &mut Phase), answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
+async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room, h2): (&Level, Option<Duration>, usize, Option<&(bool, Misses)>), text: Vec<u8>, (stream, phase): (&mut Stream, &mut Phase), answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
     phase.writing();
-    let heard = ask((up, conn, held, tag), (wait, room, std::mem::take(phase)), text, crate::stream::gone(stream), answered, (stays, asked)).await;
-    let Heard { busy: _busy, phase: _phase, made, more, text, answer, start, took, went } = match heard {
+    let heard = ask((up, conn, held, tag), (wait, room, h2, std::mem::take(phase)), text, crate::stream::gone(stream), answered, (stays, asked)).await;
+    let Heard { busy: _busy, phase: _phase, made, more, text, answer, start, took, went, received } = match heard {
         Ok(heard) => heard,
         Err(ahead) => return Went::Ahead(ahead),
     };
@@ -628,7 +680,7 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     };
     let head = pace.sent.min(text.len() + answer.len() - made.rest - made.body);
     let size = Size { status: if written.is_none() && pace.sent == 0 { LEFT } else { made.status }, head, body: pace.sent - head };
-    log(&size, Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] });
+    log(&size, Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, received, went] });
     recycle(text);
     recycle(answer);
     Went::Sent(written == Some(true))
@@ -636,7 +688,7 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
 
 impl Check {
     pub fn of(at: &crate::conf::Location, uri: &str) -> Option<Check> {
-        if !matches!(at.kind, Match::Exact | Match::Prefix | Match::NoRegex) || at.level.log_subrequest { return None }
+        if !matches!(at.kind, Match::Exact | Match::Prefix | Match::NoRegex) || at.level.log_subrequest || at.level.proxy_h2 { return None }
         let rest = escape_uri(uri.strip_prefix(at.path.as_str())?);
         let mut level = at.level.clone();
         let method = match level.proxy_method.take() {
@@ -672,7 +724,7 @@ impl Check {
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         Some(Box::pin(async move {
             let answered = |answer: &[u8], _: &mut Vec<u8>| self.allowed(answer).map(|head| Made { status: 200, rest: head.len(), body: 0, length: 0, more: None });
-            let heard = ask((up, Some(conn), held, tag), (wait, self.room, Phase::default()), text, std::future::pending(), answered, (|| true, || None)).await?;
+            let heard = ask((up, Some(conn), held, tag), (wait, self.room, None, Phase::default()), text, std::future::pending(), answered, (|| true, || None)).await?;
             recycle(heard.text);
             Ok(Yes { answer: heard.answer, head: heard.made.rest })
         }))
@@ -846,7 +898,7 @@ impl Records {
             recycle(text);
             return None
         };
-        Some(Box::pin(passed((&self.up, Some(conn), self.up.held(0), tag), (level, Some(level.fastcgi_read_timeout), level.fastcgi_buffer_size), text, (stream, phase), |answer, to| self.answered(answer, to), (stays, asked, log))))
+        Some(Box::pin(passed((&self.up, Some(conn), self.up.held(0), tag), (level, Some(level.fastcgi_read_timeout), level.fastcgi_buffer_size, None), text, (stream, phase), |answer, to| self.answered(answer, to), (stays, asked, log))))
     }
 }
 
@@ -1170,9 +1222,9 @@ pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
 pub(crate) enum Framed { Whole(usize, (Vec<u8>, Vec<u8>)), Proxied(usize) }
 
 pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<Framed> {
-    let started = crate::clock::Stamp::now();
+        let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
-    if let Short::Proxy(_) = short { return addrs.3.as_ref().is_none_or(|s| !s.early).then_some(Framed::Proxied(level.http2_chunk_size)) }
+    if let Short::Proxy(direct) = short { return (addrs.3.as_ref().is_none_or(|s| !s.early) && direct.tries()).then_some(Framed::Proxied(level.http2_chunk_size)) }
     let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
     let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
     let (level, (answer, size)) = short.part((server, level), &mut asked, crate::h2::PIPE as u64, Short::over_h2, (Text::block_and_text, file))?;
@@ -1189,8 +1241,8 @@ pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header
     let mut text = crate::stream::buffer();
     let written = direct.asking_h2(fields, (asked.host, &addrs.2.0, asked.tls), &mut text);
     let (tag, held) = (level as *const Level as usize, up.held(0));
-    let conn = written.and_then(|()| up.take_for(&up.peers[0].addr, tag, false));
-    if written.is_none() || conn.is_none() && !up.crowded() {
+    let conn = written.and_then(|()| up.take_for(&up.peers[0].addr, tag, direct.h2.is_some()));
+    if written.is_none() || conn.is_none() && (direct.h2.is_some() || !up.crowded()) {
         recycle(text);
         return Err(None)
     }
@@ -1203,9 +1255,9 @@ pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header
     };
     let mut phase = Phase::default();
     phase.writing();
-    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, phase), text, gone, answered, (|| true, || None)).await;
-    let Heard { busy: _busy, phase: _phase, made, text, answer, took, went, .. } = heard.map_err(|ahead| Some((ahead, started)))?;
-    let passed = Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] };
+    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, direct.h2.as_ref(), phase), text, gone, answered, (|| true, || None)).await;
+    let Heard { busy: _busy, phase: _phase, made, text, answer, took, went, received, .. } = heard.map_err(|ahead| Some((ahead, started)))?;
+    let passed = Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, received, went] };
     if let Some(size) = sized.take() { asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, Some(passed)))); }
     let told = (text.to_vec(), answer[made.rest..].to_vec());
     recycle(text);
@@ -1623,7 +1675,7 @@ mod tests {
         for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;", "access_log /dev/null;", "proxy_hide_header X-A;",
             "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Upgrade '';", "proxy_set_header X-A '$remote_addr $scheme'; proxy_set_header X-B $proxy_add_x_forwarded_for;",
             "add_header X-A 1;", "add_header X-A '' always; add_header X-A 2 always;",
-            "proxy_set_header Host $http_host;", "proxy_set_header X-A $request_uri;", "proxy_set_header X-A $request_method;", "proxy_set_header X-A $scheme://$http_host$request_uri;"] {
+            "proxy_set_header Host $http_host;", "proxy_set_header X-A $request_uri;", "proxy_set_header X-A $request_method;", "proxy_set_header X-A $scheme://$http_host$request_uri;", "proxy_http_version 2;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
         for uri in ["/", "/app", "/app/", "/a-b_c~d/e.f"] {
@@ -1633,7 +1685,7 @@ mod tests {
             "proxy_set_header X-A $http_a;", "proxy_set_header X-A $request_uri$http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $request;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
             "proxy_buffering off;", "add_header X-A $uri;", "add_header X-A 1; add_header X-B $upstream_status always;", "add_header ETag 1;", "add_header Last-Modified '';", "add_header Content-Type a/b;", "add_header Connection close;", "add_header Server a;", "add_header Location /a;", "add_header X_A 1;", "add_header X-A 'a\tb';", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
-            "proxy_cache z;", "proxy_http_version 2;",
+            "proxy_cache z;", "proxy_http_version 2; proxy_pass_trailers on;",
         ] {
             assert!(!taken(&format!("{CACHES} {}", PASSES.replace("LINES", lines)), ASKED), "{lines}");
         }
@@ -2864,6 +2916,668 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn h2_frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32).to_be_bytes()[1..], &[kind, flags, 0, 0, 0, stream], payload].concat()
+    }
+
+    fn h2_answer(stream: u8) -> Vec<u8> {
+        let block = crate::h2::header_block(200, &[(b"content-type", b"text/plain"), (b"content-length", b"11")]);
+        [h2_frame(1, 4, stream, &block), h2_frame(0, 1, stream, b"hello world")].concat()
+    }
+
+    async fn next_asked_over_h2(conn: &mut TcpStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        loop {
+            let mut rest = got.strip_prefix(crate::h2::PREFACE).unwrap_or(&got);
+            while let Some(head) = rest.first_chunk::<9>() {
+                let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                let Some(frame) = rest.get(..end) else { break };
+                if head[3] == 1 { assert_eq!(rest.len(), end); return frame.to_vec() }
+                rest = &rest[end..];
+            }
+            assert!(conn.read_buf(&mut got).await.unwrap() > 0);
+        }
+    }
+
+    async fn exchanged_over_h2(config: &Arc<Config>, lines: &[u8], ahead: Option<Box<Ahead>>) -> (Vec<u8>, Option<Vec<u8>>) {
+        let asked = crate::h2::Asked::Text([b"GET / HTTP/2.0\r\nhost: a\r\n", lines, b"\r\n"].concat());
+        let ahead = ahead.map(|a| (a, crate::clock::Stamp::now()));
+        let origin = super::super::Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead };
+        let (_taken, sent) = crate::h2::sending(1 << 20);
+        let got = std::cell::RefCell::new((Vec::new(), None));
+        let shown: crate::h2::Encode = |status, _| status.to_string().into_bytes();
+        let tell = |part: crate::h2::Part| {
+            let mut got = got.borrow_mut();
+            got.0.extend(part.data);
+            got.1 = part.head.map(|h| h.0).or(got.1.take());
+        };
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        crate::h2::exchange(config.clone(), (asked, shown), (None, || {}), (at, at, (at, 1), None), origin, tell, sent).await;
+        got.into_inner()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then { Answers, Closes, Resets }
+
+    #[derive(Debug, PartialEq)]
+    struct Seen { answer: (Vec<u8>, Option<Vec<u8>>), line: String, errors: Vec<String>, asked: Vec<Vec<u8>>, kept: Option<crate::h2::Session> }
+
+    async fn seen_over_h2(backend: &tokio::net::TcpListener, lines: &[u8], (answer, cut): (&[u8], usize), then: Then, unsent: Option<usize>) -> (Seen, Vec<Vec<f64>>) {
+        let (access, errors) = (super::super::tests::log_path("h2-ahead"), super::super::tests::log_path("h2-ahead-errors"));
+        let config = Arc::new(built(&format!("log_format s '$status $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received|$upstream_connect_time|$upstream_header_time|$upstream_response_time'; error_log {} info; upstream b {{ server {}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ access_log {} s; allow all; proxy_http_version 2; proxy_pass http://b; }} }}", errors.display(), backend.local_addr().unwrap(), access.display())));
+        let level = &config.servers[0].locations[0].level;
+        let (up, tag) = (level.proxy.as_ref().unwrap().upstream.clone(), level as *const Level as usize);
+        let (first, server) = tokio::join!(exchanged_over_h2(&config, b"", None), async {
+            let mut server = backend.accept().await.unwrap().0;
+            next_asked_over_h2(&mut server).await;
+            server.write_all(&h2_answer(1)).await.unwrap();
+            server
+        });
+        assert_eq!(first, (b"hello world".to_vec(), Some(b"200".to_vec())));
+        let pause = || tokio::time::sleep(Duration::from_millis(5));
+        let ends = |server: TcpStream| { if then == Then::Resets { socket2::SockRef::from(&server).set_linger(Some(Duration::ZERO)).unwrap(); } };
+        let (mut asked, mut ahead) = (Vec::new(), None);
+        let mut server = if let Some(unsent) = unsent {
+            let mut conn = up.take_for(&up.peers[0].addr, tag, true).unwrap();
+            let mut frame = Vec::new();
+            conn.h2.as_ref().unwrap().ask(b"GET / HTTP/1.1\r\nHost: b\r\n\r\n", true, &mut frame).unwrap();
+            let rest = frame.split_off(frame.len() - unsent);
+            conn.stream.write_all(&frame).await.unwrap();
+            let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            let (mut got, mut failed, mut server) = (Vec::new(), None, Some(server));
+            if unsent == 0 {
+                asked.push(next_asked_over_h2(server.as_mut().unwrap()).await);
+                server.as_mut().unwrap().write_all(&answer[..cut]).await.unwrap();
+                while got.len() < cut { assert!(conn.stream.read_buf(&mut got).await.unwrap() > 0); }
+                if then != Then::Answers { ends(server.take().unwrap()); pause().await; }
+                if then == Then::Resets { failed = conn.stream.read_buf(&mut got).await.err(); assert!(failed.is_some()); }
+            }
+            conn.ahead = Some(Box::new(crate::upstream::Sent { answer: got, went: frame.len(), rest, start: at, at, failed }));
+            ahead = Some(Box::new(Ahead { up: up.clone(), tag, conn: Some(conn), waited: false, start: at, phase: Phase::default(), _held: up.held(0) }));
+            server
+        } else { Some(server) };
+        let begun = ahead.is_some() && unsent == Some(0);
+        let (answered, servers) = tokio::join!(exchanged_over_h2(&config, lines, ahead), async {
+            if let Some(mut s) = server.take_if(|_| !begun) {
+                asked.push(next_asked_over_h2(&mut s).await);
+                s.write_all(&answer[..cut]).await.unwrap();
+                server = Some(s);
+            }
+            pause().await;
+            if then != Then::Answers { if let Some(server) = server.take() { ends(server); } }
+            if then == Then::Answers && !(begun && !lines.is_empty()) {
+                server.as_mut().unwrap().write_all(&answer[cut..]).await.unwrap();
+                return vec![server.unwrap()]
+            }
+            let mut other = backend.accept().await.unwrap().0;
+            asked.push(next_asked_over_h2(&mut other).await);
+            other.write_all(&h2_answer(1)).await.unwrap();
+            server.into_iter().chain([other]).collect()
+        });
+        pause().await;
+        let last = servers.len() - 1;
+        for (i, server) in servers.iter().enumerate() {
+            let more = server.try_read(&mut [0; 9]);
+            if i == last { assert!(more.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)); } else { assert_eq!(more.unwrap(), 0); }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(5), backend.accept()).await.is_err());
+        let line = super::super::tests::logged(&access);
+        assert_eq!(line.lines().count(), 2, "{line}");
+        let (line, times) = line.lines().last().unwrap().split_once('|').unwrap();
+        let times = times.split('|').map(|t| t.split(", ").map(|t| t.parse().unwrap_or(-1.0)).collect()).collect();
+        let errors = super::super::tests::logged(&errors).lines().map(|l| l.split_once('*').and_then(|l| l.1.split_once(' ')).map_or(l, |l| l.1).to_string()).collect();
+        let kept = up.take_for(&up.peers[0].addr, tag, true).map(|c| *c.h2.unwrap());
+        (Seen { answer: answered, line: line.to_string(), errors, asked, kept }, times)
+    }
+
+    #[test]
+    fn a_request_already_asked_over_http2_goes_on_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (whole, hint) = (h2_answer(3), h2_frame(1, 4, 3, b"\x08\x03103"));
+            let (hinted, head) = ([&hint[..], &whole].concat(), whole.len() - 20);
+            let missing = h2_frame(1, 5, 3, &[0x8d]);
+            let mut cases = vec![(&missing, 0, Then::Answers, 0), (&missing, missing.len(), Then::Answers, 0)];
+            cases.extend([0, 5, head - 1, head, head + 4, whole.len() - 3, whole.len()].map(|cut| (&whole, cut, Then::Answers, 0)));
+            cases.extend([3, hint.len(), hint.len() + 4, hinted.len() - 3, hinted.len()].map(|cut| (&hinted, cut, Then::Answers, 0)));
+            cases.extend([1, 5, 12].map(|unsent| (&whole, 0, Then::Answers, unsent)));
+            for then in [Then::Closes, Then::Resets] { cases.extend([0, 5].map(|cut| (&whole, cut, then, 0))); }
+            for (answer, cut, then, unsent) in cases {
+                let (usual, now) = seen_over_h2(&backend, b"", (answer, cut), then, None).await;
+                let (got, since) = seen_over_h2(&backend, b"", (answer, cut), then, Some(unsent)).await;
+                let case = format!("{} {cut} {then:?} {unsent} {got:?} {since:?} {now:?}", answer.len());
+                assert_eq!(got, usual, "{case}");
+                let tries = if then == Then::Answers { 1 } else { 2 };
+                assert!(got.asked.len() == tries && got.errors.len() == tries - 1 && got.kept.is_some(), "{case}");
+                assert!(got.answer.1.as_deref() == Some(if answer == &missing { b"404" } else { b"200" }), "{case}");
+                assert!(now.iter().chain(&since).all(|t| t.len() == tries), "{case}");
+                assert!(now.iter().flatten().all(|t| *t < 1.0) && since[0].iter().all(|t| *t < 1.0), "{case}");
+                assert!(since[1..].iter().all(|t| (t[0] >= 4.9 || then != Then::Answers && t[0] < 0.0) && t[1..].iter().all(|t| *t < 1.0)), "{case}");
+                assert!(since[2][0] >= 4.9, "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_already_asked_over_http2_that_can_not_go_on_is_asked_on_another_connection() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let whole = h2_answer(3);
+            for cut in [0, 5, whole.len()] {
+                let (got, times) = seen_over_h2(&backend, b"x-raw: \xff\r\n", (&whole, cut), Then::Answers, Some(0)).await;
+                assert_eq!(got.answer, (b"hello world".to_vec(), Some(b"200".to_vec())), "{cut}");
+                assert_eq!(got.asked.iter().map(|a| a[8]).collect::<Vec<_>>(), [3, 1], "{cut}");
+                assert!(got.errors.is_empty() && got.line.starts_with(&format!("200 11 {} 200 11 ", backend.local_addr().unwrap())), "{cut} {got:?}");
+                assert!(times.iter().flatten().all(|t| (0.0..1.0).contains(t)), "{cut} {times:?}");
+            }
+        });
+    }
+
+    fn with_a_type(stream: u8, fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let fields = [fields, &[(b"content-length", b"11")]].concat();
+        [h2_frame(1, 4, stream, &crate::h2::header_block(200, &fields)), h2_frame(0, 1, stream, b"hello world")].concat()
+    }
+
+    fn answers_over_h2() -> [(Vec<u8>, (u32, u32)); 7] {
+        let simple = |stream| with_a_type(stream, &[(b"content-type", b"text/plain"), (b"server", b"b"), (b"x-one", b"1")]);
+        let missing = [h2_frame(1, 4, 7, &[0x8d]), h2_frame(0, 1, 7, b"hello world")].concat();
+        [(simple(1), (0, 0)), (simple(3), (1, 0)), (simple(5), (1, 0)), (missing, (0, 1)), (simple(9), (1, 0)), (with_a_type(11, &[(b"x-one", b"1")]), (0, 1)), (simple(13), (1, 0))]
+    }
+
+    fn over_h2_to(up: SocketAddr, log: &std::path::Path, listen: &str, short: bool) -> Arc<Config> {
+        let usual = if short { "" } else { "allow all;" };
+        let http = format!("log_format l '$request $status $body_bytes_sent $bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $upstream_connect_time'; upstream b {{ server {up}; keepalive 2; }} server {{ {listen} location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {usual} }} }}", log.display());
+        let config = Arc::new(built(&http));
+        assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
+        config
+    }
+
+    fn undated(answer: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(answer).split("\r\n").filter(|l| !l.starts_with("Date: ")).map(String::from).collect()
+    }
+
+    #[test]
+    fn a_backend_over_http2_is_asked_on_the_short_path_without_trailers() {
+        let config = |lines: &str| built(&PASSES.replace("LINES", &format!("proxy_http_version 2; {lines}")));
+        let short = |lines: &str| config(lines).servers[0].locations[0].level.short.is_some();
+        assert!(short("") && !short("proxy_pass_trailers on;"));
+        assert_eq!(["", "proxy_set_header Host x;"].map(|lines| direct(&config(lines)).h2.as_ref().map(|h2| h2.0)), [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_backend_asked_over_http2_on_the_short_path_gives_the_answer_and_the_line_of_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let log = super::super::tests::log_path("h2-short");
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                let config = over_h2_to(backend.local_addr().unwrap(), &log, "listen 80;", short);
+                let (mut client, server) = ends().await;
+                let task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                let (mut other, mut got) = (None, Vec::new());
+                for (answer, passed) in answers_over_h2() {
+                    PASSED.set((0, 0));
+                    client.write_all(b"GET /a?b HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n\r\n").await.unwrap();
+                    if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
+                    let other = other.as_mut().unwrap();
+                    let asked = next_asked_over_h2(other).await;
+                    other.write_all(&answer).await.unwrap();
+                    let mut text = Vec::new();
+                    while !text.ends_with(b"hello world") && !text.ends_with(b"\r\n0\r\n\r\n") { assert!(client.read_buf(&mut text).await.unwrap() > 0); }
+                    assert_eq!(PASSED.get(), if short { passed } else { (0, 0) });
+                    got.push((asked, undated(&text)));
+                }
+                drop(client);
+                task.await.unwrap();
+                let lines = super::super::tests::logged(&log);
+                let (lines, connected): (Vec<_>, Vec<_>) = lines.lines().filter_map(|l| l.rsplit_once(' ')).map(|(line, time)| (line.to_string(), time.to_string())).unzip();
+                assert!(lines.len() == 7 && connected[1..].iter().all(|t| t == "0.000"), "{lines:?} {connected:?}");
+                seen.push((got, lines));
+            }
+            assert_eq!(seen[1], seen[0]);
+        });
+    }
+
+    async fn backend_over_h2(listener: tokio::net::TcpListener, parts: Rc<RefCell<Vec<Vec<u8>>>>, heard: Rc<RefCell<Vec<Vec<Vec<u8>>>>>, answered: Rc<Cell<usize>>) {
+        loop {
+            let (mut conn, parts, heard, answered) = (listener.accept().await.unwrap().0, parts.clone(), heard.clone(), answered.clone());
+            let number = heard.borrow().len();
+            heard.borrow_mut().push(Vec::new());
+            crate::clock::spawn_local(async move {
+                let (mut got, mut greeted) = (Vec::new(), false);
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !greeted && got.starts_with(crate::h2::PREFACE) { got.drain(..crate::h2::PREFACE.len()); greeted = true; }
+                    while let Some(head) = got.first_chunk::<9>().copied().filter(|_| greeted) {
+                        let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                        if got.len() < end { break }
+                        heard.borrow_mut()[number].push(got.drain(..end).collect());
+                        if !matches!(head[3], 1 | 9) || head[4] & 4 == 0 { continue }
+                        let now = parts.borrow().clone();
+                        let (mut all, mut at) = (now.concat(), 0);
+                        while at < all.len() {
+                            if all[at + 8] != 0 { all[at + 5..at + 9].copy_from_slice(&head[5..]); }
+                            at += 9 + u32::from_be_bytes([0, all[at], all[at + 1], all[at + 2]]) as usize;
+                        }
+                        for (i, part) in now.iter().enumerate() {
+                            if i > 0 { tokio::time::sleep(Duration::from_millis(3)).await; }
+                            let rest = all.split_off(part.len());
+                            if conn.write_all(&std::mem::replace(&mut all, rest)).await.is_err() { break }
+                        }
+                        answered.set(answered.get() + 1);
+                    }
+                }
+            });
+        }
+    }
+
+    fn is_whole(text: &[u8]) -> bool {
+        let Some(end) = text.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+        let (head, body) = (String::from_utf8_lossy(&text[..end]).to_ascii_lowercase(), &text[end + 4..]);
+        if head.starts_with("http/1.1 1") { return is_whole(body) }
+        if head.starts_with("http/1.1 204") || head.starts_with("http/1.1 304") { return true }
+        match head.lines().find_map(|l| l.strip_prefix("content-length: ")) {
+            Some(length) => body.len() >= length.parse().unwrap(),
+            None => body.ends_with(b"0\r\n\r\n"),
+        }
+    }
+
+    fn cases_over_h2() -> Vec<(&'static str, Vec<Vec<u8>>, (u32, u32), (u32, u32))> {
+        let typed: (&[u8], &[u8]) = (b"content-type", b"text/plain");
+        let block = |status, length: &'static str| {
+            let mut fields = vec![typed, (b"x-one", b"1")];
+            if !length.is_empty() { fields.push((b"content-length", length.as_bytes())); }
+            crate::h2::header_block(status, &fields)
+        };
+        let head = |status, length, flags| h2_frame(1, flags, 1, &block(status, length));
+        let data = |flags, body: &[u8]| h2_frame(0, flags, 1, body);
+        let (ok, body) = (head(200, "11", 4), data(1, b"hello world"));
+        let whole = [&ok[..], &body].concat();
+        let after = |before: Vec<u8>| vec![[before, whole.clone()].concat()];
+        let (kept, left) = ((1, 0), (0, 1));
+        let fields = block(200, "11");
+        let (one, two) = fields.split_at(7);
+        let padded = |kind, flags: u8, payload: &[u8]| h2_frame(kind, flags | 8, 1, &[&[3], payload, &[0; 3]].concat());
+        let grown = 1000u32.to_be_bytes();
+        vec![
+            ("one read", vec![whole.clone()], kept, kept),
+            ("head, then body", vec![ok.clone(), body.clone()], left, kept),
+            ("half a head first", vec![whole[..12].to_vec(), whole[12..].to_vec()], left, kept),
+            ("an empty DATA at the end", vec![[&ok[..], &data(0, b"hello world"), &data(1, b"")].concat()], kept, kept),
+            ("an empty DATA later", vec![[&ok[..], &data(0, b"hello world")].concat(), data(1, b"")], left, kept),
+            ("two DATA", vec![[&ok[..], &data(0, b"hello "), &data(1, b"world")].concat()], left, kept),
+            ("100 first", after(h2_frame(1, 4, 1, &crate::h2::header_block(100, &[]))), left, (0, 0)),
+            ("103 first", after(h2_frame(1, 4, 1, &crate::h2::header_block(103, &[(b"link", b"</a>")]))), left, kept),
+            ("103 in its own read", vec![h2_frame(1, 4, 1, &crate::h2::header_block(103, &[(b"link", b"</a>")])), whole.clone()], left, kept),
+            ("204", vec![head(204, "", 5)], left, kept),
+            ("304", vec![head(304, "", 5)], left, kept),
+            ("304 with a length", vec![head(304, "11", 5)], left, kept),
+            ("500", vec![[&head(500, "11", 4)[..], &body].concat()], left, kept),
+            ("trailers", vec![[&ok[..], &data(0, b"hello world"), &h2_frame(1, 5, 1, &crate::h2::header_block(200, &[(b"x-sum", b"1")])[1..])].concat()], left, kept),
+            ("CONTINUATION", vec![[h2_frame(1, 0, 1, one), h2_frame(9, 4, 1, two), body.clone()].concat()], left, kept),
+            ("CONTINUATION in its own read", vec![h2_frame(1, 0, 1, one), [h2_frame(9, 4, 1, two), body.clone()].concat()], left, kept),
+            ("a padded head", vec![[padded(1, 4, &fields), body.clone()].concat()], left, kept),
+            ("a padded body", vec![[ok.clone(), padded(0, 1, b"hello world")].concat()], left, kept),
+            ("WINDOW_UPDATE first", after([h2_frame(8, 0, 0, &grown), h2_frame(8, 0, 1, &grown)].concat()), left, kept),
+            ("SETTINGS first", after(h2_frame(4, 0, 0, &[0, 4, 0, 1, 0, 0])), left, kept),
+            ("PING first", after(h2_frame(6, 0, 0, b"12345678")), left, kept),
+            ("PING in its own read", vec![h2_frame(6, 0, 0, b"12345678"), whole.clone()], left, kept),
+            ("no content-length", vec![[&head(200, "", 4)[..], &body].concat()], left, kept),
+            ("an empty body", vec![head(200, "0", 5)], left, kept),
+            ("an empty body in DATA", vec![[&head(200, "0", 4)[..], &data(1, b"")].concat()], left, kept),
+            ("an empty body without a length", vec![head(200, "", 5)], left, kept),
+            ("content-length too large", vec![[&head(200, "12", 4)[..], &body].concat()], left, (0, 0)),
+            ("content-length too small", vec![[&head(200, "10", 4)[..], &body].concat()], left, (0, 0)),
+            ("content-length not a number", vec![[&head(200, "x", 4)[..], &body].concat()], left, (0, 0)),
+        ]
+    }
+
+    #[test]
+    fn any_answer_of_a_backend_asked_over_http2_on_the_short_path_is_given_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let long = format!("X-Long: {}\r\n", "a".repeat(17000));
+        let refused = [("a byte past ASCII", &b"X-Raw: \xff\r\n"[..]), ("a block past one frame", long.as_bytes())];
+        let line = "$request $status $body_bytes_sent $bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received";
+        for (to, lines) in [("", ""), ("", "proxy_set_header Host c.test;"), ("/app/", "add_header X-Added yes; proxy_set_header X-Uri $request_uri;")] {
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                seen.push(crate::stream::block_on(async {
+                    let (log, errors) = (super::super::tests::log_path("h2-answers"), super::super::tests::log_path("h2-answers-errors"));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let up = listener.local_addr().unwrap();
+                    let usual = if short { "" } else { "allow all;" };
+                    let config = Arc::new(built(&format!("log_format l '{line}'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; large_client_header_buffers 4 32k; error_log {} info; location /x/ {{ access_log {} l; proxy_http_version 2; proxy_pass http://b{to}; {lines} {usual} }} }}", errors.display(), log.display())));
+                    assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
+                    let (parts, heard, answered) = (Rc::<RefCell<Vec<Vec<u8>>>>::default(), Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)));
+                    let _backend = crate::clock::spawn_local(backend_over_h2(listener, parts.clone(), heard.clone(), answered.clone()));
+                    let cases = cases_over_h2();
+                    let simple = cases[0].1.clone();
+                    let mut asks = vec![("the first", simple.clone(), &b""[..], (0, 0))];
+                    for (name, answer, passed, then) in cases {
+                        asks.extend([(name, answer, &b""[..], passed), (name, simple.clone(), b"", then)]);
+                    }
+                    for (name, field) in refused { asks.extend([(name, simple.clone(), field, (0, 0)), (name, simple.clone(), b"", (1, 0))]); }
+                    let (mut kept, mut tasks, mut got, count) = (None, Vec::new(), Vec::new(), asks.len());
+                    for (i, (name, answer, field, passed)) in asks.into_iter().enumerate() {
+                        if kept.is_none() {
+                            let (client, server) = ends().await;
+                            tasks.push(crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new())));
+                            kept = Some(client);
+                        }
+                        let client = kept.as_mut().unwrap();
+                        *parts.borrow_mut() = answer;
+                        PASSED.set((0, 0));
+                        let asked = [b"GET /x/a?b HTTP/1.1\r\nHost: a\r\n", field, b"\r\n"].concat();
+                        if short { assert!(found(&config, (address(), false), config.servers[0].level.header_buffer, &asked).is_some(), "{name}"); }
+                        client.write_all(&asked).await.unwrap();
+                        let (mut text, mut closed) = (Vec::new(), false);
+                        while !closed && !is_whole(&text) { closed = client.read_buf(&mut text).await.unwrap() == 0; }
+                        while answered.get() <= i { tokio::time::sleep(Duration::from_millis(1)).await; }
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                        closed |= client.try_read(&mut [0; 1]).is_ok_and(|n| n == 0);
+                        if closed { kept = None; }
+                        assert_eq!(PASSED.get(), if short { passed } else { (0, 0) }, "{lines} {i} {name}");
+                        got.push((name, undated(&text), closed));
+                    }
+                    drop(kept);
+                    for task in tasks { task.await.unwrap(); }
+                    let lines: Vec<String> = super::super::tests::logged(&log).lines().map(|l| l.replace(&up.to_string(), "UP")).collect();
+                    assert_eq!(lines.len(), count, "{lines:?}");
+                    let errors: Vec<String> = super::super::tests::logged(&errors).lines().map(|l| l.splitn(3, ' ').last().unwrap().replace(&up.to_string(), "UP")).collect();
+                    (got.into_iter().zip(lines).collect::<Vec<_>>(), errors, heard.take())
+                }));
+            }
+            let (now, usual) = (seen.pop().unwrap(), seen.pop().unwrap());
+            for (now, usual) in now.0.iter().zip(&usual.0) { assert_eq!(now, usual, "{lines}"); }
+            assert_eq!(now.1, usual.1, "{lines}");
+            assert_eq!(usual.1.iter().filter(|l| l.starts_with("[error]")).count(), 4, "{:?}", usual.1);
+            assert!(now.2 == usual.2, "{lines} {:?} {:?}", now.2, usual.2);
+            let failed: Vec<_> = usual.0.iter().filter(|((name, ..), line)| !name.starts_with("204") && !name.starts_with("304") && !name.starts_with("500") && !line.contains(" HTTP/1.1 200 ")).map(|((name, ..), _)| *name).collect();
+            assert_eq!(failed, ["100 first", "content-length not a number"]);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves { Never, Closes, Resets }
+
+    enum Does { Sends(Vec<u8>), Pauses, Closes, Resets }
+
+    struct Broken { name: &'static str, gives: &'static str, does: Vec<Vec<Does>>, leaves: Leaves, taken: bool }
+
+    fn broken_over_h2(stream: u8) -> Vec<Broken> {
+        use Does::{Closes, Pauses, Resets, Sends};
+        let whole = || h2_answer(stream);
+        let (head, in_body) = (whole().len() - 20, whole().len() - 6);
+        let begins = |n: usize| Sends(whole()[..n].to_vec());
+        let reset = |code: u8| h2_frame(3, 0, stream, &[0, 0, 0, code]);
+        let goaway = |last: u8, code: u8| h2_frame(7, 0, 0, &[0, 0, 0, last, 0, 0, 0, code]);
+                let started = |then: Vec<u8>| [&whole()[..head], &h2_frame(0, 0, stream, b"hello"), &then].concat();
+        let case = |name, gives, does| Broken { name, gives, does, leaves: Leaves::Never, taken: false };
+        let left = |name, gives, does, leaves| Broken { name, gives, does: vec![does], leaves, taken: false };
+        vec![
+            case("closes before the answer", "200 502, 200", vec![vec![Closes]]),
+            case("closes later before the answer", "200 502, 200", vec![vec![Pauses, Closes]]),
+            case("resets before the answer", "200 502, 200", vec![vec![Resets]]),
+            case("resets later before the answer", "200 502, 200", vec![vec![Pauses, Resets]]),
+            case("closes twice", "502 502, 502", vec![vec![Closes], vec![Closes]]),
+            case("resets twice", "502 502, 502", vec![vec![Resets], vec![Resets]]),
+            case("closes in the head", "200 502, 200", vec![vec![begins(12), Pauses, Closes]]),
+            case("resets in the head", "200 502, 200", vec![vec![begins(12), Pauses, Resets]]),
+            case("closes after the head", "200 200", vec![vec![begins(head), Pauses, Closes]]),
+            case("resets after the head", "200 200", vec![vec![begins(head), Pauses, Resets]]),
+            case("closes in the body", "200 200", vec![vec![begins(in_body), Pauses, Closes]]),
+            case("closes in the body at once", "200 200", vec![vec![begins(in_body), Closes]]),
+            case("resets in the body", "200 200", vec![vec![begins(in_body), Pauses, Resets]]),
+            case("closes between two DATA", "200 200", vec![vec![Sends(started(Vec::new())), Pauses, Closes]]),
+            case("REFUSED_STREAM", "502 502", vec![vec![Sends(reset(7))]]),
+            case("REFUSED_STREAM twice", "502 502", vec![vec![Sends(reset(7))], vec![Sends(reset(7))]]),
+            case("INTERNAL_ERROR", "502 502", vec![vec![Sends(reset(2))]]),
+            case("REFUSED_STREAM in the body", "200 200", vec![vec![Sends(started(reset(7)))]]),
+            case("INTERNAL_ERROR in the body", "200 200", vec![vec![Sends(started(reset(2)))]]),
+            case("INTERNAL_ERROR later in the body", "200 200", vec![vec![Sends(started(Vec::new())), Pauses, Sends(reset(2))]]),
+            case("GOAWAY, then the answer", "200 200", vec![vec![Sends([goaway(stream, 0), whole()].concat())]]),
+            case("GOAWAY, then the answer later", "200 200", vec![vec![Sends(goaway(stream, 0)), Pauses, Sends(whole())]]),
+            case("GOAWAY, then closes", "200 502, 200", vec![vec![Sends(goaway(stream, 0)), Pauses, Closes]]),
+            case("GOAWAY without the request", "502 502", vec![vec![Sends(goaway(1, 0)), Pauses, Closes]]),
+            case("GOAWAY with an error", "200 502, 200", vec![vec![Sends(goaway(stream, 2)), Pauses, Closes]]),
+            case("GOAWAY right behind the answer", "200 200", vec![vec![Sends([whole(), goaway(stream, 0)].concat())]]),
+            Broken { taken: true, ..case("GOAWAY behind the answer later", "200 200", vec![vec![Sends(whole()), Pauses, Sends(goaway(stream, 0))]]) },
+            Broken { taken: true, ..case("closes behind the answer later", "200 200", vec![vec![Sends(whole()), Pauses, Closes]]) },
+            case("silent", "504 504", vec![vec![]]),
+            case("silent in the head", "504 504", vec![vec![begins(12)]]),
+            case("silent in the body", "200 200", vec![vec![begins(in_body)]]),
+            left("the client closes", "499 -", vec![], Leaves::Closes),
+            left("the client resets", "499 -", vec![], Leaves::Resets),
+            left("the client closes in the head", "499 -", vec![begins(12)], Leaves::Closes),
+            left("the client closes in the body", "499 200", vec![begins(in_body)], Leaves::Closes),
+            left("the client resets in the body", "499 200", vec![begins(in_body)], Leaves::Resets),
+        ]
+    }
+
+    async fn breaking_over_h2(listener: tokio::net::TcpListener, case: usize, heard: Rc<RefCell<Vec<Vec<Vec<u8>>>>>, (asked, done): (Rc<Cell<usize>>, Rc<Cell<usize>>)) {
+        loop {
+            let (mut conn, heard, asked, done) = (listener.accept().await.unwrap().0, heard.clone(), asked.clone(), done.clone());
+            conn.set_nodelay(true).unwrap();
+            let number = heard.borrow().len();
+            heard.borrow_mut().push(Vec::new());
+            crate::clock::spawn_local(async move {
+                let (mut got, mut greeted) = (Vec::new(), false);
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !greeted && got.starts_with(crate::h2::PREFACE) { got.drain(..crate::h2::PREFACE.len()); greeted = true; }
+                    while let Some(head) = got.first_chunk::<9>().copied().filter(|_| greeted) {
+                        let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                        if got.len() < end { break }
+                        heard.borrow_mut()[number].push(got.drain(..end).collect());
+                        if head[3] != 1 { continue }
+                        let turn = asked.replace(asked.get() + 1);
+                        let does = broken_over_h2(head[8]).swap_remove(case).does.into_iter().nth(turn.wrapping_sub(1));
+                        let mut ends = false;
+                        for step in does.unwrap_or_else(|| vec![Does::Sends(h2_answer(head[8]))]) {
+                            match step {
+                                Does::Sends(bytes) => { let _ = conn.write_all(&bytes).await; }
+                                Does::Pauses => tokio::time::sleep(Duration::from_millis(10)).await,
+                                Does::Closes => ends = true,
+                                Does::Resets => { socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap(); ends = true; }
+                            }
+                        }
+                        if ends { drop(conn); done.set(done.get() + 1); return }
+                        done.set(done.get() + 1);
+                    }
+                }
+                heard.borrow_mut()[number].push(Vec::new());
+            });
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Broke { answers: Vec<(Vec<String>, bool)>, lines: Vec<String>, errors: Vec<String>, heard: Vec<Vec<Vec<u8>>> }
+
+    async fn broke_over_h2(case: usize, lines: &str, short: bool) -> Broke {
+        let Broken { name, leaves, taken, .. } = broken_over_h2(1).swap_remove(case);
+        let (log, errors) = (super::super::tests::log_path("h2-broken"), super::super::tests::log_path("h2-broken-errors"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = listener.local_addr().unwrap();
+        let limit = if name.starts_with("silent") { "proxy_read_timeout 200ms;" } else { "" };
+        let usual = if short { "" } else { "allow all;" };
+        let config = Arc::new(built(&format!("log_format l '$status $upstream_status|$request $body_bytes_sent $bytes_sent $upstream_addr $upstream_response_length $upstream_bytes_sent $upstream_bytes_received'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; error_log {} info; location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {limit} {lines} {usual} }} }}", errors.display(), log.display())));
+        assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
+        let (heard, asked, done) = (Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let _backend = crate::clock::spawn_local(breaking_over_h2(listener, case, heard.clone(), (asked.clone(), done.clone())));
+        let pause = || tokio::time::sleep(Duration::from_millis(5));
+        let (mut kept, mut answers) = (None, Vec::new());
+        for turn in 0..3 {
+            let (mut client, task) = match kept.take() {
+                Some(kept) => kept,
+                None => {
+                    let (client, server) = ends().await;
+                    (client, crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new())))
+                }
+            };
+            let (before, conns) = (asked.get(), heard.borrow().len());
+            PASSED.set((0, 0));
+            client.write_all(ASKED.as_bytes()).await.unwrap();
+            let leaves = if turn == 1 { leaves } else { Leaves::Never };
+            let (mut text, mut closed) = (Vec::new(), false);
+            if leaves == Leaves::Never { while !closed && !is_whole(&text) { closed = client.read_buf(&mut text).await.unwrap() == 0; } }
+            while asked.get() == before || done.get() < asked.get() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            pause().await;
+            closed |= client.try_read_buf(&mut text).is_ok_and(|n| n == 0);
+            if leaves == Leaves::Resets { socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap(); }
+            if closed || leaves != Leaves::Never || turn == 2 { drop(client); task.await.unwrap(); pause().await; } else { kept = Some((client, task)); }
+            let (took, handed) = PASSED.get();
+            match turn {
+                _ if !short => assert_eq!((took, handed), (0, 0), "{name}"),
+                0 => assert_eq!((took, handed), (0, 0), "{name}"),
+                1 => assert_eq!((took, handed), if taken { (1, 0) } else { (0, 1) }, "{name}"),
+                _ => assert_eq!(took + handed, u32::from(heard.borrow().len() == conns), "{name}"),
+            }
+            answers.push((undated(&text), closed));
+        }
+        let heard = heard.borrow().clone();
+        let read = |log| super::super::tests::logged(log).replace(&up.to_string(), "UP");
+        Broke {
+            answers, heard,
+            lines: read(&log).lines().map(String::from).collect(),
+            errors: read(&errors).lines().map(|l| l.splitn(3, ' ').last().unwrap().to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_broken_connection_of_a_backend_asked_over_http2_on_the_short_path_ends_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let mut wrong = Vec::new();
+        for lines in ["", "proxy_next_upstream off;"] {
+            for (case, Broken { name, gives, .. }) in broken_over_h2(1).into_iter().enumerate() {
+                let (usual, now) = crate::stream::block_on(async {
+                    let limited = |short| tokio::time::timeout(Duration::from_secs(20), broke_over_h2(case, lines, short));
+                    (limited(false).await.expect(name), limited(true).await.expect(name))
+                });
+                let gives = if lines.starts_with("proxy_next") && gives.contains(", ") { "502 502" } else { gives };
+                assert_eq!(usual.lines.len(), 3, "{lines} {name} {usual:?}");
+                let status = |line: usize| usual.lines[line].split('|').next().unwrap();
+                let goes_on = name.ends_with("twice") || status(2) == "200 200";
+                if now != usual || status(1) != gives || !goes_on { wrong.push(format!("{lines} {name}\n  now {now:?}\nusual {usual:?}")); }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_client_over_http2_gets_the_answer_and_the_line_of_the_usual_path_from_a_backend_over_http2() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let log = super::super::tests::log_path("h2-short-framed");
+            let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            let fields = block(&[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")]);
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                let config = over_h2_to(backend.local_addr().unwrap(), &log, "listen 127.0.0.1:1; http2 on;", short);
+                let (mut other, mut got) = (None, Vec::new());
+                for (answer, passed) in answers_over_h2() {
+                    PASSED.set((0, 0));
+                    let client = async {
+                        let went = if short { proxied_h2(&config, &(at, at, (at, 1), None), (1024, 8192), &fields, (1, 0), std::future::pending()).await } else { Err(None) };
+                        match went {
+                            Ok((_, body)) => (body, Some(b"200".to_vec())),
+                            Err(ahead) => exchanged_over_h2(&config, b"", ahead.map(|a| a.0)).await,
+                        }
+                    };
+                    let server = async {
+                        if other.is_none() { other = Some(backend.accept().await.unwrap().0); }
+                        let other = other.as_mut().unwrap();
+                        let asked = next_asked_over_h2(other).await;
+                        other.write_all(&answer).await.unwrap();
+                        asked
+                    };
+                    let (answered, asked) = tokio::join!(client, server);
+                    assert_eq!(PASSED.get(), if short { passed } else { (0, 0) });
+                    got.push((asked, answered));
+                }
+                let count = || std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+                for _ in 0..1000 { if count() < 7 { tokio::time::sleep(Duration::from_millis(1)).await; } }
+                let lines = super::super::tests::logged(&log);
+                let (lines, connected): (Vec<_>, Vec<_>) = lines.lines().filter_map(|l| l.rsplit_once(' ')).unzip();
+                assert!(lines.len() == 7 && connected[1..].iter().all(|t| *t == "0.000"), "{lines:?} {connected:?}");
+                let lines: Vec<Vec<String>> = lines.iter().map(|l| l.split(' ').enumerate().filter(|(i, _)| *i != 5).map(|(_, part)| part.to_string()).collect()).collect();
+                seen.push((got, lines));
+            }
+            assert_eq!(seen[1], seen[0]);
+        });
+    }
+
+    async fn answer_over_h2(client: &mut TcpStream, stream: u32) -> Vec<(u8, u8, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)> {
+        let (mut got, mut frames) = (Vec::new(), Vec::new());
+        loop {
+            while let Some(head) = got.first_chunk::<9>().copied() {
+                let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                if got.len() < end { break }
+                let frame: Vec<u8> = got.drain(..end).collect();
+                if head[5..] != stream.to_be_bytes() { continue }
+                let (fields, data) = if head[3] == 1 { (crate::h2::block_fields(&frame[9..]), &[][..]) } else { (Vec::new(), &frame[9..]) };
+                frames.push((head[3], head[4], fields.into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).filter(|(name, _)| name != b"date").collect(), data.to_vec()));
+                if head[4] & 1 != 0 { return frames }
+            }
+            assert!(client.read_buf(&mut got).await.unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn a_location_that_keeps_missing_over_http2_is_tried_only_now_and_then_until_an_answer_is_taken() {
+        let _busy = super::super::tests::serving_on();
+        let (taken, missed) = (vec![h2_answer(1)], vec![[h2_frame(1, 4, 1, &[0x8d]), h2_frame(0, 1, 1, b"hello world")].concat()]);
+        let mut asks = vec![(&taken, (0, 0)), (&taken, (1, 0))];
+        asks.extend([(&missed, (0, 1)); 7]);
+        asks.push((&taken, (1, 0)));
+        asks.extend([(&missed, (0, 1)); 8]);
+        asks.extend([(&taken, (0, 0)); 63]);
+        asks.push((&missed, (0, 1)));
+        asks.extend([(&missed, (0, 0)); 63]);
+        asks.extend([(&taken, (1, 0)); 2]);
+        asks.extend([(&missed, (0, 1)); 8]);
+        asks.push((&taken, (0, 0)));
+        for framed in [false, true] {
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                seen.push(crate::stream::block_on(async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let log = super::super::tests::log_path("h2-misses");
+                    let config = over_h2_to(listener.local_addr().unwrap(), &log, "listen 80; http2 on;", short);
+                    let (parts, heard) = (Rc::<RefCell<Vec<Vec<u8>>>>::default(), Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default());
+                    let _backend = crate::clock::spawn_local(backend_over_h2(listener, parts.clone(), heard.clone(), Rc::default()));
+                    let (mut client, server) = ends().await;
+                    let task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                    if framed { client.write_all(&[crate::h2::PREFACE, &h2_frame(4, 0, 0, &[])].concat()).await.unwrap(); }
+                    let mut got = Vec::new();
+                    for (i, (answer, passed)) in asks.iter().enumerate() {
+                        parts.borrow_mut().clone_from(answer);
+                        PASSED.set((0, 0));
+                        if framed {
+                            let id = 2 * i as u32 + 1;
+                            let mut frame = headers_frame(&[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")]);
+                            frame[5..9].copy_from_slice(&id.to_be_bytes());
+                            client.write_all(&frame).await.unwrap();
+                            got.push((Vec::new(), answer_over_h2(&mut client, id).await));
+                        } else {
+                            client.write_all(ASKED.as_bytes()).await.unwrap();
+                            let mut text = Vec::new();
+                            while !is_whole(&text) { assert!(client.read_buf(&mut text).await.unwrap() > 0); }
+                            got.push((undated(&text), Vec::new()));
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        assert_eq!(PASSED.get(), if short { *passed } else { (0, 0) }, "{framed} {i}");
+                    }
+                    drop(client);
+                    task.await.unwrap();
+                    (got, super::super::tests::logged(&log).lines().map(|l| l.split(' ').enumerate().filter(|(i, _)| !matches!(i, 5 | 6 | 11)).map(|(_, part)| part.to_string()).collect()).collect::<Vec<Vec<_>>>(), heard.take())
+                }));
+            }
+            assert!(seen[1] == seen[0], "{framed}");
+        }
     }
 
     async fn backend(listener: tokio::net::TcpListener, asked: Rc<Cell<u32>>) {
