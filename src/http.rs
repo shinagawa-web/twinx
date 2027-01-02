@@ -1113,7 +1113,7 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
             return Some((level, true, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), (stream, phase), (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
         short::Found::Proxied(server, level, direct, asked) => {
-            let host = asked.host;
+            let host = asked.hosts();
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
             return Some((level, true, Some(direct.pass(level, (buf, host, &addrs.2.0), (stream, phase), move || stays(level, requests, connected), log)?)))
         }
