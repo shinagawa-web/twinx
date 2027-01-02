@@ -1960,6 +1960,19 @@ impl Session {
     fn lets_go(&self, n: usize) -> bool { n as i64 <= self.window.min(self.initial).min(WAITING as i64) }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn ask(&self, text: &[u8], authority: bool, to: &mut Vec<u8>) -> Option<()> {
+        let head = text.strip_suffix(b"\r\n\r\n")?;
+        let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let path = lines.next()?.strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1")?;
+        let (odd, ends) = (head.iter().filter(|c| !(0x20..=0x7e).contains(*c)).count(), head.windows(2).filter(|w| w == b"\r\n").count());
+        if odd != 2 * ends || path.contains(&b' ') || !lines.all(|l| l.contains(&b':')) { return None }
+        let (block, _) = block_of_text(head, "http", authority);
+        if block.len() > FRAME { return None }
+        frame(to, HEADERS, END_HEADERS | END_STREAM, self.id, &block);
+        Some(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn whole(&self, answer: &[u8], head_size: usize, to: &mut Vec<u8>) -> Option<Session> {
         let next = |rest: &[u8], kind: u8| {
             let (&[a, b, c, came, flags, ref sid @ ..], _) = rest.split_first_chunk::<9>()?;
@@ -2122,7 +2135,12 @@ async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, sc
         if let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break n }
         if pipe.read_buf(buf).await.unwrap_or(0) == 0 { return None }
     };
-    let head = &buf[..end];
+    let read = block_of_text(&buf[..end], scheme, authority);
+    buf.drain(..end + 4);
+    Some(read)
+}
+
+fn block_of_text(head: &[u8], scheme: &str, authority: bool) -> (Vec<u8>, bool) {
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
     let (method, path) = (std::str::from_utf8(line.next().unwrap_or_default()).unwrap_or_default(), line.next().unwrap_or_default());
@@ -2130,12 +2148,10 @@ async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, sc
     for (name, value) in lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))) {
         if authority && name.eq_ignore_ascii_case(b"host") { hosts.push(value) } else { fields.push((name, value)) }
     }
-    let mut block = Vec::with_capacity(end + 64);
+    let mut block = Vec::with_capacity(head.len() + 64);
     pseudo_fields(&mut block, method.as_bytes(), scheme.as_bytes(), hosts.into_iter().rev(), path);
     literals(&mut block, fields.iter());
-    let head_method = method == "HEAD";
-    buf.drain(..end + 4);
-    Some((block, head_method))
+    (block, method == "HEAD")
 }
 
 fn named(kind: u8) -> &'static str {
@@ -2746,6 +2762,63 @@ mod tests {
         let (_ours, mut pipe) = tokio::io::duplex(1);
         let (block, _) = crate::stream::block_on(asked_as_text(&mut pipe, &mut text.to_vec(), "http", true)).unwrap();
         assert_eq!(block, [&b"\x82\x86\x01\x01h\x01\x01a\x84"[..], &encoded_literal(b"x-a", b"{{")].concat());
+    }
+
+    fn asked(text: &[u8], authority: bool) -> Option<Vec<u8>> {
+        let mut to = b"before".to_vec();
+        let asked = ON_THIRD.ask(text, authority, &mut to);
+        let frame = to.strip_prefix(b"before").unwrap();
+        assert_eq!(asked.is_some(), !frame.is_empty());
+        asked.map(|()| frame.to_vec())
+    }
+
+    #[test]
+    fn a_request_text_becomes_the_frame_of_the_usual_path() {
+        let sets: [&[(&str, &str)]; 8] = [
+            &[("Host", "www.example.com")], &[("Host", "")], &[("Host", "h"), ("Cookie", "a=b; c=d"), ("cookie", "e=f")],
+            &[("X-A", "1"), ("Host", "h:8080"), ("X-A", "2"), ("x-a", "1")], &[("Host", "h"), ("X-Empty", ""), ("Accept", "*/*")],
+            &[("Host", "h"), ("X-A", "  a  b: c  "), ("X-B", "!~{\"}")], &[("X-Host", "x"), ("hOST", " h ")], &[("Host", "h"), ("X-Long", &"{".repeat(9000))],
+        ];
+        for path in ["/", "/index.html", "/a%20b?c=d&e", "*", ""] {
+            for fields in sets {
+                for authority in [true, false] {
+                    let host = fields.iter().find(|f| f.0.eq_ignore_ascii_case("host")).map(|f| f.1);
+                    let mut head = AskedUp::new("GET", "http", path, host.filter(|_| authority), 0);
+                    fields.iter().for_each(|(n, v)| head.add(n, v));
+                    let head = head.sound().unwrap();
+                    let text = format!("GET {path} HTTP/1.1\r\n{}\r\n", fields.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect::<String>());
+                    assert_eq!((head.length, head.long), (text.len(), None));
+                    let frame = asked(text.as_bytes(), authority).unwrap();
+                    assert_eq!(frame, framed(HEADERS, END_HEADERS | END_STREAM, 3, &head.block), "{text}");
+                    assert_eq!(frame, Talk::new(Some(Box::new(ON_THIRD)), (&head.block, false), (Vec::new(), GET), 4096, Slot::default()).out);
+                }
+            }
+        }
+        let bare = AskedUp::new("GET", "http", "/", None, 0);
+        assert_eq!(asked(b"GET / HTTP/1.1\r\n\r\n", false), Some(framed(HEADERS, END_HEADERS | END_STREAM, 3, &bare.block)));
+    }
+
+    #[test]
+    fn a_request_text_that_cannot_be_one_frame_is_refused() {
+        for c in 0..=255u8 {
+            let around = |before: &str, after: &str| asked(&[before.as_bytes(), &[c], after.as_bytes()].concat(), true).is_some();
+            let good = (0x20..=0x7e).contains(&c);
+            assert_eq!(around("GET /a", "b HTTP/1.1\r\nHost: h\r\n\r\n"), good && c != b' ', "path {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nHost: h\r\nX", "A: b\r\n\r\n"), good, "name {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nHost: h\r\nX: a", "b\r\n\r\n"), good, "value {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nX: a\r\nHost: h", "\r\n\r\n"), good, "last {c}");
+        }
+        for text in [
+            "", "\r\n\r\n", "GET / HTTP/1.1", "GET / HTTP/1.1\r\n", "GET / HTTP/1.1\r\nHost: h\r\n", "GET / HTTP/1.1\n\n", "GET / HTTP/1.1\nHost: h\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h\r\n\r\nbody", "GET / HTTP/1.1\r\nHost: h\r\n\r\nX: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: h\r\n\r\n\r\n", "GET / HTTP/1.1\r\nHost h\r\n\r\n",
+            "GET / HTTP/1.0\r\n\r\n", "GET /\r\n\r\n", "GET / a HTTP/1.1\r\n\r\n", "HEAD / HTTP/1.1\r\n\r\n", "POST / HTTP/1.1\r\n\r\n", "get / HTTP/1.1\r\n\r\n", " / HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(asked(text.as_bytes(), true), None, "{text:?}");
+        }
+        let sized = |n: usize| format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "{".repeat(n));
+        let room = (16000..17000).take_while(|&n| asked(sized(n).as_bytes(), false).is_some()).last().unwrap();
+        assert_eq!(asked(sized(room).as_bytes(), false).unwrap().len(), 9 + FRAME);
+        assert_eq!(asked(sized(room + 1).as_bytes(), false), None);
     }
 
     fn encoded_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
