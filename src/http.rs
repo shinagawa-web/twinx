@@ -9615,7 +9615,7 @@ pub(crate) mod tests {
                 other
             });
             for (fields, cut) in [(true, 30), (true, answer.len() - 3), (false, 30), (false, answer.len() - 3)] {
-                let counts = || [Stat::Requests, Stat::Writing].map(crate::shm::stat);
+                let counts = || [Stat::Requests, Stat::Writing].map(crate::shm::own);
                 let ([requests, writing], started) = (counts(), crate::clock::Stamp::now());
                 let _client = tokio::net::TcpStream::connect(up).await.unwrap();
                 let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);

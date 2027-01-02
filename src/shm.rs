@@ -10,6 +10,21 @@ struct Counters {
 
 static COUNTERS: OnceLock<&'static Counters> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static OWN: [std::cell::Cell<i64>; 7] = const { [const { std::cell::Cell::new(0) }; 7] };
+}
+
+#[cfg(test)]
+pub fn own(s: Stat) -> i64 {
+    OWN.with(|own| own[s as usize].get())
+}
+
+#[cfg(test)]
+fn note(s: Stat, by: i64) {
+    let _ = OWN.try_with(|own| own[s as usize].set(own[s as usize].get() + by));
+}
+
 pub fn shared<T: Sync>(value: T) -> Result<&'static T, String> {
     let p = zeroed(size_of::<T>())?.cast::<T>();
     unsafe {
@@ -176,6 +191,8 @@ pub fn stat(s: Stat) -> u64 {
 
 pub fn count(s: Stat) {
     counters().stats[s as usize].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    note(s, 1);
 }
 
 pub struct Counted(Stat);
@@ -190,6 +207,8 @@ impl Counted {
 impl Drop for Counted {
     fn drop(&mut self) {
         counters().stats[self.0 as usize].fetch_sub(1, Ordering::Relaxed);
+        #[cfg(test)]
+        note(self.0, -1);
     }
 }
 
