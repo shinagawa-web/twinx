@@ -2375,7 +2375,7 @@ mod tests {
         let config = Arc::new(built(&format!("log_format s '$status $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received|$upstream_connect_time|$upstream_header_time|$upstream_response_time'; error_log {} info; upstream b {{ server {}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ access_log {} s; proxy_http_version 2; proxy_pass http://b; }} }}", errors.display(), backend.local_addr().unwrap(), access.display())));
         let level = &config.servers[0].locations[0].level;
         let (up, tag) = (level.proxy.as_ref().unwrap().upstream.clone(), level as *const Level as usize);
-        let (first, mut server) = tokio::join!(exchanged_over_h2(&config, b"", None), async {
+        let (first, server) = tokio::join!(exchanged_over_h2(&config, b"", None), async {
             let mut server = backend.accept().await.unwrap().0;
             next_asked_over_h2(&mut server).await;
             server.write_all(&h2_answer(1)).await.unwrap();
