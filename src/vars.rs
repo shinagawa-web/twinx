@@ -535,23 +535,48 @@ pub struct Request {
     pub length: usize,
     pub body: Body,
     pub body_file: Option<BodyFile>,
-    pub upstream_past: Option<Box<[Option<String>; 8]>>,
+    pub upstream_past: Option<Box<Past>>,
     pub upstream: Lines,
     pub captures: Vec<(String, String)>,
     pub shared: std::rc::Rc<Shared>,
     pub ssl: Option<std::sync::Arc<crate::tls::Session>>,
 }
 
+pub type Tried = (Option<String>, Option<String>, Option<Vec<[Option<u128>; 3]>>, Option<Vec<[u64; 3]>>);
+
+#[derive(Clone, Debug)]
+pub struct Past {
+    tried: Tried,
+    earlier: Option<Box<Past>>,
+}
+
+impl Past {
+    fn state(&self, i: usize) -> Option<String> {
+        let (addrs, statuses, times, bytes) = &self.tried;
+        let own = match i {
+            0 => addrs.clone(),
+            1 => statuses.clone(),
+            2..5 => times_of(times.as_deref(), i - 2),
+            _ => lengths_of(bytes.as_deref(), i - 5),
+        };
+        after(self.earlier.as_ref().and_then(|past| past.state(i)), own)
+    }
+}
+
+impl Drop for Past {
+    fn drop(&mut self) { crate::http::recycle_tries(std::mem::take(&mut self.tried)); }
+}
+
 #[derive(Clone, Debug)]
 pub struct BodyFile {
     path: PathBuf,
-    file: Arc<std::fs::File>,
-    moved: Rc<Cell<bool>>,
+    file: Option<Arc<std::fs::File>>,
+    moved: Rc<(Cell<bool>, u64)>,
 }
 
 impl From<(PathBuf, std::fs::File)> for BodyFile {
     fn from((path, file): (PathBuf, std::fs::File)) -> BodyFile {
-        BodyFile { path, file: Arc::new(file), moved: Rc::default() }
+        BodyFile { path, file: Some(Arc::new(file)), moved: Rc::default() }
     }
 }
 
@@ -562,20 +587,25 @@ impl AsRef<std::path::Path> for BodyFile {
 }
 
 impl BodyFile {
+    pub fn dropped(len: u64) -> BodyFile {
+        BodyFile { path: PathBuf::new(), file: None, moved: Rc::new((Cell::default(), len)) }
+    }
+
     pub fn moved(&self) {
-        self.moved.set(true);
+        self.moved.0.set(true);
     }
 
     pub fn opened(&self) -> std::io::Result<(u64, Arc<std::fs::File>)> {
-        Ok((self.file.metadata()?.len(), self.file.clone()))
+        let file = self.file.as_ref().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        Ok((file.metadata()?.len(), file.clone()))
     }
 
     pub fn len(&self) -> u64 {
-        self.file.metadata().map_or(0, |m| m.len())
+        self.file.as_ref().map_or(self.moved.1, |file| file.metadata().map_or(0, |m| m.len()))
     }
 
     pub fn remove(self) {
-        if !self.moved.get() { let _ = std::fs::remove_file(&self.path); }
+        if self.file.is_some() && !self.moved.0.get() { let _ = std::fs::remove_file(&self.path); }
     }
 }
 
@@ -607,12 +637,11 @@ impl Request {
 
     pub fn rewritten(&self) -> bool { self.shared.rewritten.get() }
 
-    fn past(&self, i: usize) -> Option<&str> { self.upstream_past.as_ref()?[i].as_deref() }
+    fn past(&self, i: usize) -> Option<String> { self.upstream_past.as_ref()?.state(i) }
 
-    pub fn keep_states(&mut self, now: &Sent) {
-        let states = [now.upstream_addr.clone(), now.upstream_status.clone(), now.times(0), now.times(1), now.times(2), now.lengths(0), now.lengths(1), now.lengths(2)];
-        let past = self.upstream_past.get_or_insert_default();
-        past.iter_mut().zip(states).for_each(|(past, now)| *past = after(past.as_deref(), now));
+    pub fn keep_states(&mut self, tried: Tried) {
+        let earlier = self.upstream_past.take();
+        self.upstream_past = Some(Box::new(Past { tried, earlier }));
     }
 
     pub fn whole_length(&self) -> usize { self.length + self.shared.heard.get().map_or(0, |heard| heard.bytes.get()) }
@@ -803,20 +832,24 @@ impl Sent {
         Some(lines.map_or_else(|| ctype.to_string(), |l| format!("{ctype}, {l}")))
     }
 
-    fn times(&self, i: usize) -> Option<String> {
-        let time = |t: &[Option<u128>; 3]| t[i].map_or("-".to_string(), |ms| format!("{}.{:03}", ms / 1000, ms % 1000));
-        Some(self.upstream_time.as_ref()?.iter().map(time).collect::<Vec<_>>().join(", "))
-    }
+    fn times(&self, i: usize) -> Option<String> { times_of(self.upstream_time.as_deref(), i) }
 
-    fn lengths(&self, i: usize) -> Option<String> {
-        Some(self.upstream_bytes.as_ref()?.iter().map(|b| b[i].to_string()).collect::<Vec<_>>().join(", "))
-    }
+    fn lengths(&self, i: usize) -> Option<String> { lengths_of(self.upstream_bytes.as_deref(), i) }
 }
 
-fn after(past: Option<&str>, now: Option<String>) -> Option<String> {
+fn times_of(times: Option<&[[Option<u128>; 3]]>, i: usize) -> Option<String> {
+    let time = |t: &[Option<u128>; 3]| t[i].map_or("-".to_string(), |ms| format!("{}.{:03}", ms / 1000, ms % 1000));
+    Some(times?.iter().map(time).collect::<Vec<_>>().join(", "))
+}
+
+fn lengths_of(bytes: Option<&[[u64; 3]]>, i: usize) -> Option<String> {
+    Some(bytes?.iter().map(|b| b[i].to_string()).collect::<Vec<_>>().join(", "))
+}
+
+fn after(past: Option<String>, now: Option<String>) -> Option<String> {
     match (past, now) {
         (Some(past), Some(now)) => Some(format!("{past} : {now}")),
-        (past, now) => now.or_else(|| past.map(str::to_string)),
+        (past, now) => now.or(past),
     }
 }
 
@@ -1649,7 +1682,7 @@ pub(crate) mod tests {
     #[test]
     fn pid_and_upstream_addr() {
         let mut r = request();
-        r.keep_states(&Sent { upstream_addr: Some("a".into()), ..Sent::default() });
+        r.keep_states((Some("a".into()), None, None, None));
         let t = Template::parse("$pid|$upstream_addr").unwrap();
         assert_eq!(t.render(&r, &Sent::default()), format!("{}|a", std::process::id()));
         r.method = "PUT".into();
@@ -1660,7 +1693,7 @@ pub(crate) mod tests {
         r.line = "GET /a".into();
         assert_eq!(Template::parse("[$http2][$server_protocol]").unwrap().render(&r, &Sent::default()), "[][]");
         assert_eq!(t.render(&r, &Sent { upstream_addr: Some("b".into()), ..Sent::default() }), format!("{}|a : b", std::process::id()));
-        r.keep_states(&Sent { upstream_status: Some("404, 404".into()), ..Sent::default() });
+        r.keep_states((None, Some("404, 404".into()), None, None));
         assert_eq!(Template::parse("x${upstream_status}x").unwrap().render(&r, &Sent::default()), "x404, 404x");
         assert_eq!(Template::parse("$upstream_status").unwrap().render(&r, &Sent { upstream_status: Some("200".into()), ..Sent::default() }), "404, 404 : 200");
         let t = Template::parse("$upstream_response_time|$limit_rate").unwrap();
@@ -1670,6 +1703,31 @@ pub(crate) mod tests {
         let t = Template::parse("$upstream_response_length:$upstream_bytes_received:$upstream_bytes_sent").unwrap();
         assert_eq!(t.render(&r, &Sent { upstream_bytes: Some(vec![[0, 0, 0], [23, 68, 45]]), ..Sent::default() }), "0, 23:0, 68:0, 45");
     }
+
+    #[test]
+    fn what_earlier_upstreams_did_is_written_when_read() {
+        const ALL: &str = "$upstream_addr|$upstream_status|$upstream_connect_time|$upstream_header_time|$upstream_response_time|$upstream_response_length|$upstream_bytes_received|$upstream_bytes_sent";
+        let one = || Sent { upstream_addr: Some("a:1".into()), upstream_status: Some("200".into()), upstream_time: Some(vec![[Some(0), Some(12), Some(3456)]]), upstream_bytes: Some(vec![[5, 60, 70]]), ..Sent::default() };
+        let several = || Sent {
+            upstream_addr: Some("b:1, unix:/c".into()), upstream_status: Some("502, 404".into()),
+            upstream_time: Some(vec![[None, None, Some(7)], [Some(1), Some(1000), None]]), upstream_bytes: Some(vec![[0, 0, 0], [8, 9, 10]]), ..Sent::default()
+        };
+        let t = Template::parse(ALL).unwrap();
+        let after = |past: Vec<Sent>, now: Sent| {
+            let mut r = request();
+            past.into_iter().for_each(|s| keep(&mut r, s));
+            assert_eq!(t.render(&r.clone(), &now), t.render(&r, &now));
+            t.render(&r, &now)
+        };
+        for (past, now, expected) in [
+            (vec![one()], Sent::default(), "a:1|200|0.000|0.012|3.456|5|60|70"), (vec![several()], Sent::default(), "b:1, unix:/c|502, 404|-, 0.001|-, 1.000|0.007, -|0, 8|0, 9|0, 10"), (vec![one()], several(), "a:1 : b:1, unix:/c|200 : 502, 404|0.000 : -, 0.001|0.012 : -, 1.000|3.456 : 0.007, -|5 : 0, 8|60 : 0, 9|70 : 0, 10"),
+            (vec![several(), one()], one(), "b:1, unix:/c : a:1 : a:1|502, 404 : 200 : 200|-, 0.001 : 0.000 : 0.000|-, 1.000 : 0.012 : 0.012|0.007, - : 3.456 : 3.456|0, 8 : 5 : 5|0, 9 : 60 : 60|0, 10 : 70 : 70"), (vec![Sent { upstream_addr: Some("n".into()), ..Sent::default() }, one()], Sent::default(), "n : a:1|200|0.000|0.012|3.456|5|60|70"),
+        ] {
+            assert_eq!(after(past, now), expected);
+        }
+    }
+
+    fn keep(r: &mut Request, s: Sent) { r.keep_states((s.upstream_addr, s.upstream_status, s.upstream_time, s.upstream_bytes)) }
 
     #[test]
     fn request_port() {
