@@ -709,6 +709,8 @@ fn literals<'a, T: AsRef<[u8]> + 'a>(out: &mut Vec<u8>, fields: impl Iterator<It
     }
 }
 
+const READ_IN_PLACE: usize = 64;
+
 fn pseudo_fields<'a>(out: &mut Vec<u8>, method: &[u8], scheme: &[u8], authorities: impl Iterator<Item = &'a [u8]>, path: &[u8]) {
     let mut field = |index: u8, held: &[&[u8]], value: &[u8]| match held.iter().position(|h| *h == value) {
         Some(i) => out.push(0x80 | (index + i as u8)),
@@ -721,19 +723,31 @@ fn pseudo_fields<'a>(out: &mut Vec<u8>, method: &[u8], scheme: &[u8], authoritie
 }
 
 fn read_frames(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, sid: u32, whole: usize) -> usize {
+    #[cfg(test)]
+    if tests::OLD_WAY.get() { return tests::read_frames_the_old_way(out, plain, sid, whole) }
+    let (begun, piece) = (out.len(), crate::http::PIECE as usize);
+    out.reserve(piece + 9 * piece.div_ceil(whole));
+    let in_place = (plain.left().min(piece as u64) as usize).div_ceil(whole) <= READ_IN_PLACE;
+    let n = if in_place { plain.read_apart(out, piece, whole, 9) } else { read_and_move(out, plain, whole) };
+    for i in 0..n.div_ceil(whole) {
+        let (len, to) = (whole.min(n - i * whole), begun + i * (whole + 9));
+        out[to..to + 3].copy_from_slice(&(len as u32).to_be_bytes()[1..]);
+        out[to + 3..to + 5].copy_from_slice(&[DATA, 0]);
+        out[to + 5..to + 9].copy_from_slice(&sid.to_be_bytes());
+    }
+    n
+}
+
+fn read_and_move(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, whole: usize) -> usize {
     let begun = out.len();
-    out.reserve(crate::http::PIECE as usize + 9 * (crate::http::PIECE as usize).div_ceil(whole));
     out.extend_from_slice(&[0; 9]);
     let n = plain.read(out, crate::http::PIECE as usize);
     if n == 0 { out.truncate(begun); return 0 }
     let frames = n.div_ceil(whole);
     out.resize(begun + n + 9 * frames, 0);
-    for i in (0..frames).rev() {
-        let (len, from, to) = (whole.min(n - i * whole), begun + 9 + i * whole, begun + i * (whole + 9));
-        out.copy_within(from..from + len, to + 9);
-        out[to..to + 3].copy_from_slice(&(len as u32).to_be_bytes()[1..]);
-        out[to + 3..to + 5].copy_from_slice(&[DATA, 0]);
-        out[to + 5..to + 9].copy_from_slice(&sid.to_be_bytes());
+    for i in (1..frames).rev() {
+        let (len, from) = (whole.min(n - i * whole), begun + 9 + i * whole);
+        out.copy_within(from..from + len, from + 9 * i);
     }
     n
 }
@@ -4274,6 +4288,104 @@ mod tests {
             assert_eq!(c.send, 65535 - len as i64);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    thread_local! { pub(super) static OLD_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    pub(super) fn read_frames_the_old_way(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, sid: u32, whole: usize) -> usize {
+        let mut part = Vec::new();
+        let n = plain.read(&mut part, crate::http::PIECE as usize);
+        part.chunks(whole).for_each(|data| frame(out, DATA, 0, sid, data));
+        n
+    }
+
+    fn both_ways<T: PartialEq + std::fmt::Debug>(what: &str, run: impl Fn() -> T) -> T {
+        OLD_WAY.set(true);
+        let old = run();
+        OLD_WAY.set(false);
+        let new = run();
+        assert!(old == new, "{what}");
+        new
+    }
+
+    #[test]
+    fn a_file_read_into_place_gives_the_frames_of_the_old_way() {
+        let piece = crate::http::PIECE as usize;
+        for whole in [1, 511, 512, 513, 8191, 8192, 8193, 16384, piece - 1, piece, piece + 1] {
+            for len in [1, whole - 1, whole, whole + 1, 2 * whole + 1, piece - 1, piece, piece + 1, 100_000] {
+                let (_, _, body, path) = plain_file("in-place", len);
+                let sent = both_ways(&format!("{whole} {len}"), || {
+                    let file = crate::ofc::Handle::from(std::fs::File::open(&path).unwrap());
+                    let (mut plain, _following) = crate::stream::Plain::new(file, 0, len as u64);
+                    let (mut out, mut steps) = (b"before".to_vec(), Vec::new());
+                    while plain.left() > 0 { steps.push((read_frames(&mut out, &mut plain, 7, whole), plain.left())); }
+                    (out, steps)
+                });
+                assert!(frames_in(&sent.0[6..]).iter().flat_map(|f| f.3.to_vec()).eq(body), "{whole} {len}");
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn windows_resets_and_files_that_change_send_the_frames_of_the_old_way() {
+        let windows = [1, 8191, 8192, 8193, 32767, 32769, 65536, 65537];
+        for (at, change) in ["", "shorter", "empty", "longer", "reset"].into_iter().enumerate() {
+            for (own, all) in windows.iter().flat_map(|&own| [(own, 1 << 20), (1 << 20, own), (own, own)]) {
+                for len in [65536, 100_000] {
+                    let sent = both_ways(&format!("{change} {own} {all} {len}"), || {
+                        let mut c = connection();
+                        c.send = all;
+                        let files = [1, 3].map(|sid| (sid, plain_file(&format!("same{at}-{sid}"), len)));
+                        c.tree.open(1, None);
+                        c.tree.open(3, Some((0, 200)));
+                        let mut kept = Vec::new();
+                        for (sid, (plain, following, _, path)) in files {
+                            opened_with(&mut c, sid, plain, Open { send: own, chunk: 8192, ..Open::default() });
+                            kept.push((following, path));
+                        }
+                        let mut out = Vec::new();
+                        let mut pass = |c: &mut Connection| { c.send_data(); out.append(&mut c.out); };
+                        pass(&mut c);
+                        let path = &kept[0].1;
+                        let resize = |to| std::fs::File::options().write(true).open(path).unwrap().set_len(to).unwrap();
+                        match change {
+                            "shorter" => resize(len as u64 - 1),
+                            "empty" => resize(0),
+                            "longer" => resize(len as u64 + 50_000),
+                            "reset" => { let _ = c.read(&mut framed(RST_STREAM, 0, 1, &[0, 0, 0, 8])); }
+                            _ => {}
+                        }
+                        for _ in 0..12 {
+                            for sid in [0, 1, 3] { let _ = c.window_update(sid, 50_001); }
+                            pass(&mut c);
+                        }
+                        let ends: Vec<_> = kept.iter().map(|(following, _)| following.sent()).collect();
+                        kept.iter().for_each(|(_, path)| std::fs::remove_file(path).unwrap());
+                        (out, c.send, c.payload, c.goes_on, ends, c.streams.iter().map(|(sid, s)| (*sid, s.send, s.fed)).collect::<Vec<_>>())
+                    });
+                    assert!(!sent.0.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_or_failed_read_into_place_leaves_the_buffer_and_tells_as_before() {
+        let (_, _, _, path) = plain_file("short-read", 20_000);
+        for (path, len) in [(path.clone(), 30_000), (path.clone(), 50_000), (std::env::temp_dir(), 50_000)] {
+            let ended = both_ways("short", || {
+                let file = crate::ofc::Handle::from(std::fs::File::open(&path).unwrap());
+                let (mut plain, mut following) = crate::stream::Plain::new(file, 0, len);
+                let mut out = b"before".to_vec();
+                let n = read_frames(&mut out, &mut plain, 7, 8192);
+                let left = plain.left();
+                drop(plain);
+                (n, out, left, format!("{:?}", crate::stream::block_on(following.end())))
+            });
+            assert_eq!((ended.0, &ended.1[..], ended.2), (0, &b"before"[..], len));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

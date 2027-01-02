@@ -265,11 +265,24 @@ impl Plain {
     pub fn gone(&self) -> bool { Arc::strong_count(&self.course) == 1 }
 
     pub fn read(&mut self, buf: &mut Vec<u8>, most: usize) -> usize {
-        let (want, before, piece) = (self.left().min(most as u64) as usize, buf.len(), crate::http::PIECE as usize);
+        let (want, before) = (self.left().min(most as u64) as usize, buf.len());
         buf.reserve(want);
         let got = crate::http::read_behind(&self.file, buf, want, self.start + self.at);
-        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
+        let whole = self.took(got, want);
         buf.truncate(before + whole);
+        whole
+    }
+
+    pub fn read_apart(&mut self, buf: &mut Vec<u8>, most: usize, part: usize, gap: usize) -> usize {
+        let (want, before) = (self.left().min(most as u64) as usize, buf.len());
+        let got = crate::http::read_apart_behind(&self.file, buf, want, self.start + self.at, (part, gap));
+        if !matches!(got, Ok(n) if n == want) { buf.truncate(before); }
+        self.took(got, want)
+    }
+
+    fn took(&mut self, got: std::io::Result<usize>, want: usize) -> usize {
+        let piece = crate::http::PIECE as usize;
+        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
         self.at += whole as u64;
         if whole == 0 {
             let asked = self.left().min(piece as u64) as usize;

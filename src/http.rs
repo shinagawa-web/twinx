@@ -2165,6 +2165,23 @@ pub(crate) fn read_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usi
     got
 }
 
+pub(crate) fn read_apart_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usize, from: u64, (part, gap): (usize, usize)) -> std::io::Result<usize> {
+    let begun = buf.len();
+    let places = len.div_ceil(part);
+    buf.reserve(len + gap * places);
+    let spare = &mut buf.spare_capacity_mut()[..len + gap * places];
+    let mut parts = Vec::with_capacity(places);
+    for place in spare.chunks_mut(gap + part) {
+        let (head, data) = place.split_at_mut(gap);
+        head.fill(std::mem::MaybeUninit::new(0));
+        parts.push(libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() });
+    }
+    let got = usize::try_from(unsafe { libc::preadv(std::os::fd::AsRawFd::as_raw_fd(file), parts.as_ptr(), places as libc::c_int, from as libc::off_t) });
+    let got = got.map_err(|_| std::io::Error::last_os_error());
+    if matches!(got, Ok(n) if n == len) { unsafe { buf.set_len(begun + len + gap * places) } }
+    got
+}
+
 async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut pace: Pace, (r, level): (&Request, &Level)) -> (bool, (usize, usize), Vec<(String, String)>) {
     let FileBody { file, path, start, len, .. } = *file;
     let (plain, mut following) = crate::stream::Plain::new(file, start, len);
