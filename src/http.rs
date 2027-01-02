@@ -4220,6 +4220,13 @@ fn slice_checked(level: &Level, r: &Request, resp: &Response, (start, etag): (u6
     Ok((end, complete))
 }
 
+fn relengthens(level: &Level, r: &Request, resp: &mut Response, sent: u64) -> bool {
+    if r.shared.subrequest { return false }
+    let gunzips = level.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) && !gzip_ok(r, level, Some(resp));
+    let zips = sent >= level.gzip_min_length && gzips(level, resp) && gzip_ok(r, level, Some(resp));
+    gunzips || zips || adds(level, resp) || ssis(level, resp) || subs(level, resp) && patterns(level, r, resp).is_some()
+}
+
 async fn sliced(level: &Level, r: &Request, prefix: &str, moved: bool) -> Response {
     let size = level.slice;
     let start = size * (slice_start(r) / size);
@@ -4245,18 +4252,20 @@ async fn sliced(level: &Level, r: &Request, prefix: &str, moved: bool) -> Respon
         (first.body, first.cached, first.told) = (Vec::new(), None, Some(Some(complete as usize)));
         return first
     }
+    let whole = wanted.is_some_and(|w| relengthens(level, r, &mut first, next - start + w.1.saturating_sub(next.max(w.0))));
     let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     let end = wanted.map_or(complete, |w| w.1);
     let mut at = start;
     if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); }
     let window = wanted.unwrap_or((at, end));
-    first.body = if at == start { windowed(got, start, window) } else { Vec::new() };
-    if let Some((from, to)) = wanted {
+    first.body = if whole { got } else if at == start { windowed(got, start, window) } else { Vec::new() };
+    if let Some((from, to)) = wanted.filter(|_| !whole) {
         first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1).into()));
-        (first.status, first.ranges) = (206, false);
+        first.status = 206;
     }
+    first.ranges = wanted.is_none();
     if next < end {
-        first.told = Some(Some((window.1 - window.0) as usize));
+        first.told = Some(Some((window.1 - window.0) as usize).filter(|_| !whole));
         first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), moved, next, end, window, etag, coders: Vec::new() }));
     }
     first
@@ -5514,7 +5523,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let add_apart = !adding || !subbing && !gzips(level, &resp);
     let piecewise = [200, 206].contains(&resp.status) && add_apart && sub_apart && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
-        let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
+        let held = if piecewise && (!resp.ranges || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
