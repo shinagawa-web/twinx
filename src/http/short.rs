@@ -2186,6 +2186,233 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Act { Sends(&'static str), Waits(u64), Closes, Resets }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Client { Stays, Closes, Resets, Streams(u8), ResetsAStream }
+
+    #[derive(Debug, Default)]
+    struct Backend { conns: usize, checks: usize, pages: usize, left: Option<Instant>, does: &'static [&'static [Act]] }
+
+    #[derive(Debug, PartialEq)]
+    struct Told { answers: Vec<Vec<String>>, lines: Vec<String>, errors: Vec<String>, backend: [usize; 3], left: bool }
+
+    async fn acting(listener: tokio::net::TcpListener, state: Rc<RefCell<Backend>>) {
+        loop {
+            let (mut conn, state) = (listener.accept().await.unwrap().0, state.clone());
+            state.borrow_mut().conns += 1;
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !got.ends_with(b"\r\n\r\n") { continue }
+                    let page = !std::mem::take(&mut got).starts_with(b"GET /validate ");
+                    let does = {
+                        let mut state = state.borrow_mut();
+                        if page { state.pages += 1 } else { state.checks += 1 }
+                        match state.does {
+                            _ if page => &[Act::Sends("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 4\r\n\r\npage")][..],
+                            [first, rest @ ..] => { if !rest.is_empty() { state.does = rest; } first }
+                            [] => &[],
+                        }
+                    };
+                    for does in does {
+                        match *does {
+                            Act::Sends(piece) => if conn.write_all(piece.as_bytes()).await.is_err() { return },
+                            Act::Waits(ms) => if let Ok(more) = tokio::time::timeout(Duration::from_millis(ms), conn.read_buf(&mut got)).await {
+                                if !matches!(more, Ok(n) if n > 0) { state.borrow_mut().left = Some(Instant::now()); }
+                                return
+                            },
+                            Act::Closes => return,
+                            Act::Resets => { socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap(); return }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    async fn answers_of_streams(client: &mut tokio::io::DuplexStream, count: u8) -> Vec<Vec<String>> {
+        let (mut all, mut open) = (vec![Vec::new(); count.into()], count);
+        while open > 0 {
+            let mut head = [0; 9];
+            client.read_exact(&mut head).await.unwrap();
+            let mut frame = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+            client.read_exact(&mut frame).await.unwrap();
+            assert_ne!(head[3], 7);
+            if head[8] == 0 || !matches!(head[3], 0 | 1 | 3) { continue }
+            let to = &mut all[usize::from(head[8] / 2)];
+            match head[3] {
+                1 => to.extend(crate::h2::block_fields(&frame).into_iter().filter(|f| f.0 != b"date").map(|(name, value)| format!("{}: {}", name.escape_ascii(), value.escape_ascii()))),
+                kind => to.push(format!("{kind} {}", frame.escape_ascii())),
+            }
+            if head[3] == 3 || head[4] & 1 != 0 { open -= 1; }
+        }
+        all
+    }
+
+    async fn told_to(asks: bool, lines: &str, does: &'static [&'static [Act]], client: Client) -> (Told, (u32, u32), [Duration; 2]) {
+        let (listener, state) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Backend::default())));
+        let (access, errors) = (super::super::tests::log_path("check-access"), super::super::tests::log_path("check-errors"));
+        let up = listener.local_addr().unwrap().to_string();
+        let set = format!("access_log {} s; auth_request /check; auth_request_set $got '<$upstream_http_x_user>'; add_header X-Got $got always;", access.display());
+        let http = CHECKS.replace("LINES", lines).replace("auth_request /check;", &set).replace("127.0.0.1:9", &up).replace("keepalive 2", "keepalive 16").replace("server { location", "server { http2 on; location");
+        let config = Arc::new(built(&format!("log_format s '$request $status $body_bytes_sent $upstream_status $got'; error_log {} info; {http}", errors.display())));
+        assert!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()));
+        let _backend = crate::clock::spawn_local(acting(listener, state.clone()));
+        let asking = || async { while state.borrow().checks == 0 { tokio::time::sleep(Duration::from_millis(1)).await; } tokio::time::sleep(Duration::from_millis(20)).await; };
+        let (mut answers, mut took, mut left, mut skipped) = (Vec::new(), Duration::ZERO, None, [0; 2]);
+        ASKS.set(asks);
+        for first in [true, false] {
+            if !first {
+                skipped = [&access, &errors].map(|log| std::fs::read(log).unwrap().len());
+                answers.clear();
+            }
+            *state.borrow_mut() = Backend { does: if first { &[&[Act::Waits(50), Act::Sends(YES)]] } else { does }, ..Backend::default() };
+            PASSED.set((0, 0));
+            let (begun, leaves) = (Instant::now(), !first && matches!(client, Client::Closes | Client::Resets | Client::ResetsAStream));
+            let task = if let Client::Streams(_) | Client::ResetsAStream = client {
+                let count = if let Client::Streams(count) = client { count } else { 1 };
+                let (server, mut ours) = tokio::io::duplex(1 << 16);
+                let mut all = [crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0]].concat();
+                for i in 0..count {
+                    let mut frame = headers_frame(&[(":method", "GET"), (":scheme", "http"), (":path", "/p?q"), (":authority", "a")]);
+                    frame[8] = 2 * i + 1;
+                    all.extend(frame);
+                }
+                ours.write_all(&all).await.unwrap();
+                let task = crate::clock::spawn_local(crate::h2::serve(config.clone(), Stream::Pipe(server.into()), Vec::new(), (address(), address(), (address(), 0), None), None));
+                if leaves {
+                    asking().await;
+                    left = Some(Instant::now());
+                    ours.write_all(&h2_frame(3, 0, 1, &[0, 0, 0, 8])).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                } else {
+                    answers = tokio::time::timeout(Duration::from_secs(5), answers_of_streams(&mut ours, count)).await.expect("no answer");
+                }
+                took = begun.elapsed();
+                drop(ours);
+                task
+            } else {
+                let (mut ours, server) = ends().await;
+                let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                ours.write_all(b"GET /p?q HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+                if leaves {
+                    asking().await;
+                    if client == Client::Resets { socket2::SockRef::from(&ours).set_linger(Some(Duration::ZERO)).unwrap(); }
+                    left = Some(Instant::now());
+                    drop(ours);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                } else {
+                    let mut got = Vec::new();
+                    let whole = |got: &[u8]| got.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|at| {
+                        let length = super::lines(got).filter_map(named_line).find(|l| l.0 == b"Content-Length").map(|l| std::str::from_utf8(l.1).unwrap().parse::<usize>().unwrap());
+                        got.len() >= at + 4 + length.unwrap()
+                    });
+                    while !whole(&got) { assert!(tokio::time::timeout(Duration::from_secs(5), ours.read_buf(&mut got)).await.expect("no answer").unwrap() > 0); }
+                    took = begun.elapsed();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    while matches!(ours.try_read_buf(&mut got), Ok(n) if n > 0) {}
+                    answers = vec![undated(&got)];
+                }
+                task
+            };
+            tokio::time::timeout(Duration::from_secs(5), task).await.expect("still served").unwrap();
+        }
+        ASKS.set(false);
+        let errors = super::super::tests::logged(&errors)[skipped[1]..].lines().map(|l| l["2027/01/02 00:00:00 ".len()..].replace(&up, "UP")).collect();
+        let lines = super::super::tests::logged(&access)[skipped[0]..].lines().map(String::from).collect();
+        let state = state.borrow();
+        let gave_up = state.left.zip(left).map(|(at, left)| at.saturating_duration_since(left));
+        (Told { answers, lines, errors, backend: [state.conns, state.checks, state.pages], left: state.left.is_some() }, PASSED.get(), [took, gave_up.unwrap_or_default()])
+    }
+
+    const YES: &str = "HTTP/1.1 204 No Content\r\nX-User: b\r\n\r\n";
+
+    type Case = (&'static str, &'static str, &'static [&'static [Act]], Client, (u32, u32), (u16, [usize; 3]));
+
+    async fn compared(cases: &[Case]) {
+        let mut differ = Vec::new();
+        for &(name, lines, does, client, passed, (status, backend)) in cases {
+            let (ours, ours_passed, times) = told_to(true, lines, does, client).await;
+            let (usual, usual_passed, usual_times) = told_to(false, lines, does, client).await;
+            let close = times.iter().zip(&usual_times).all(|(a, b)| a.abs_diff(*b) < Duration::from_millis(120));
+            let logged = !ours.lines.is_empty() && ours.lines.iter().all(|line| line.split(' ').nth(3) == Some(&status.to_string()));
+            if !logged || ours.backend != backend || ours != usual || !close || (ours_passed, usual_passed) != (passed, (0, 0)) { differ.push(format!("{name} {client:?}\n  {ours:?} {times:?} {ours_passed:?}\n  {usual:?} {usual_times:?} {usual_passed:?}")); }
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    #[test]
+    fn a_check_that_ends_badly_says_what_the_usual_path_says() {
+        use Act::{Closes, Resets, Sends, Waits};
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nX-Us";
+        const BODY: &str = "HTTP/1.1 200 OK\r\nX-User: b\r\nContent-Length: 2\r\n\r\no";
+        const SHORT: &str = "proxy_read_timeout 300ms;";
+        let _busy = super::super::tests::serving_on();
+        let cases: [Case; 17] = [
+            ("closes before an answer", "", &[&[Closes]], Client::Stays, (0, 1), (500, [1, 2, 0])),
+            ("resets before an answer", "", &[&[Resets]], Client::Stays, (0, 1), (500, [1, 2, 0])),
+            ("closes once", "", &[&[Closes], &[Sends(YES)]], Client::Stays, (0, 1), (200, [1, 2, 1])),
+            ("resets once", "", &[&[Resets], &[Sends(YES)]], Client::Stays, (0, 1), (200, [1, 2, 1])),
+            ("closes late", "", &[&[Waits(50), Closes]], Client::Stays, (0, 1), (500, [1, 2, 0])),
+            ("closes in the head", "", &[&[Sends(HEAD), Closes]], Client::Stays, (0, 1), (500, [1, 2, 0])),
+            ("resets in the head", "", &[&[Sends(HEAD), Waits(30), Resets]], Client::Stays, (0, 1), (500, [1, 2, 0])),
+            ("closes in the head once", "", &[&[Sends(HEAD), Waits(30), Closes], &[Sends(YES)]], Client::Stays, (0, 1), (200, [1, 2, 1])),
+            ("closes in the body", "", &[&[Sends(BODY), Closes]], Client::Stays, (0, 1), (200, [1, 1, 1])),
+            ("resets in the body", "", &[&[Sends(BODY), Waits(30), Resets]], Client::Stays, (0, 1), (200, [1, 1, 1])),
+            ("closes when the page is asked", "", &[&[Sends(YES), Waits(30), Closes]], Client::Stays, (1, 0), (200, [1, 1, 1])),
+            ("answers after 50 ms", "", &[&[Waits(50), Sends(YES)]], Client::Stays, (1, 0), (200, [0, 1, 1])),
+            ("no answer in time", SHORT, &[&[Waits(900)]], Client::Stays, (0, 1), (500, [0, 1, 0])),
+            ("no answer in time once", SHORT, &[&[Waits(900)], &[Sends(YES)]], Client::Stays, (0, 1), (500, [0, 1, 0])),
+            ("stops in the head", SHORT, &[&[Waits(150), Sends(HEAD), Waits(900)]], Client::Stays, (0, 1), (500, [0, 1, 0])),
+            ("stops in the body", SHORT, &[&[Waits(150), Sends(BODY), Waits(900)]], Client::Stays, (0, 1), (200, [1, 1, 1])),
+            ("each piece in time, the head too late", SHORT, &[&[Waits(150), Sends(HEAD), Waits(200), Sends("er: b\r\nContent-Length: 2\r\n\r\no"), Waits(150), Sends("k")]], Client::Stays, (0, 1), (500, [0, 1, 0])),
+        ];
+        crate::stream::block_on(async { compared(&cases).await; });
+    }
+
+    #[test]
+    fn a_client_that_leaves_while_a_check_is_asked_is_treated_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        const LATE: &[&[Act]] = &[&[Act::Waits(300), Act::Sends(YES)]];
+        const NEVER: &[&[Act]] = &[&[Act::Waits(900)]];
+        let clients = [Client::Closes, Client::Resets, Client::ResetsAStream];
+        let cases = [clients.map(|client| ("leaves", "", LATE, client, (1, 0), (499, [0, 1, 1]))), clients.map(|client| ("leaves, no answer", "proxy_read_timeout 300ms;", NEVER, client, (0, 1), (500, [0, 1, 0])))].concat();
+        crate::stream::block_on(async { compared(&cases).await; });
+    }
+
+    #[test]
+    fn a_check_of_an_http2_client_says_what_the_usual_path_says() {
+        use Act::{Closes, Sends, Waits};
+        const NO: &str = "HTTP/1.1 401 No\r\nWWW-Authenticate: Basic\r\nContent-Length: 2\r\n\r\nno";
+        let _busy = super::super::tests::serving_on();
+        let cases: [Case; 7] = [
+            ("yes", "", &[&[Sends(YES)]], Client::Streams(1), (1, 0), (200, [0, 1, 1])),
+            ("no", "", &[&[Sends(NO)]], Client::Streams(1), (0, 1), (401, [0, 1, 0])),
+            ("closes", "", &[&[Closes]], Client::Streams(1), (0, 1), (500, [1, 2, 0])),
+            ("yes", "", &[&[Waits(50), Sends(YES)]], Client::Streams(8), (8, 0), (200, [0, 8, 8])),
+            ("no", "", &[&[Waits(50), Sends(NO)]], Client::Streams(8), (0, 8), (401, [0, 8, 0])),
+            ("closes", "", &[&[Waits(50), Closes]], Client::Streams(8), (0, 8), (500, [8, 16, 0])),
+            ("no answer in time", "proxy_read_timeout 300ms;", &[&[Waits(900)]], Client::Streams(1), (0, 1), (500, [0, 1, 0])),
+        ];
+        crate::stream::block_on(async { compared(&cases).await; });
+    }
+
+    #[test]
+    fn a_yes_with_a_body_keeps_its_connection_only_when_it_is_asked_directly() {
+        const WHOLE: &[&[Act]] = &[&[Act::Sends("HTTP/1.1 200 OK\r\nX-User: b\r\nContent-Length: 2\r\n\r\nok")]];
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            for client in [Client::Stays, Client::Streams(1)] {
+                let (ours, passed, _) = told_to(true, "", WHOLE, client).await;
+                let (usual, ..) = told_to(false, "", WHOLE, client).await;
+                assert_eq!((passed, ours.backend, usual.backend), ((1, 0), [0, 1, 1], [1, 1, 1]), "{client:?}");
+                assert_eq!(ours, Told { backend: [0, 1, 1], ..usual }, "{client:?}");
+            }
+        });
+    }
+
     fn ended(mut frames: &[u8]) -> bool {
         while let [a, b, c, kind, flags, _, _, _, stream, rest @ ..] = frames {
             if *stream == 1 && (*kind < 2 && flags & 1 != 0 || *kind == 3) { return true }
