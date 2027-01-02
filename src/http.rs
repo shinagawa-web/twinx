@@ -3338,16 +3338,22 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
     }
 }
 
+fn keep_value(to: &mut Cow<'_, Request>, level: &Level, name: &str, value: String) {
+    store(&mut Scope { to, level, now: crate::vars::Now::default(), held: None }, name, twinx_engine::script::Rendered { text: value, unknown: Vec::new() });
+}
+
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
+    if let Some(values) = Ahead::said_yes(&to.shared.ahead, level) {
+        for (name, value) in values { keep_value(to, level, &name, value); }
+        return None
+    }
     let asked = level.check.as_deref().and_then(|(at, _)| server.locations.get(*at));
     let mut ahead = to.shared.ahead.borrow_mut().take_if(|begun| asked.is_some_and(|at| begun.is_for(&at.level)));
     if ahead.is_none() && let Some((at, check)) = level.check.as_deref() && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
         match asked.await {
             Ok(yes) => {
-                for (name, value) in Check::values(&level.auth_request_set, yes.head()) {
-                    store(&mut Scope { to, level, now: crate::vars::Now::default(), held: None }, name, twinx_engine::script::Rendered { text: value, unknown: Vec::new() });
-                }
+                for (name, value) in Check::values(&level.auth_request_set, yes.head()) { keep_value(to, level, name, value); }
                 return None
             }
             Err(begun) => ahead = Some(begun),

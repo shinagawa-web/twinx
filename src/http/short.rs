@@ -56,7 +56,9 @@ pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'
 #[derive(Debug)]
 enum Bit { Text(Vec<u8>), Scheme, Host, HostLine, Target, Addr, Forwarded, Kept(String), Line(Vec<u8>, Vec<Bit>) }
 
-pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bool, start: Instant, pub phase: Phase, _held: crate::upstream::Held }
+pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bool, start: Instant, pub phase: Phase, _held: crate::upstream::Held, yes: Option<Kept> }
+
+type Kept = Vec<(String, String)>;
 
 impl std::fmt::Debug for Ahead {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Ahead") }
@@ -341,7 +343,16 @@ fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> 
 }
 
 impl Ahead {
-    pub fn is_for(&self, level: &Level) -> bool { self.tag == level as *const Level as usize }
+    pub fn is_for(&self, level: &Level) -> bool { self.tag == level as *const Level as usize && self.yes.is_none() }
+
+    pub fn said_yes(begun: &RefCell<Option<Box<Ahead>>>, level: &Level) -> Option<Kept> {
+        let mut begun = begun.borrow_mut();
+        let ahead = begun.as_mut()?;
+        let yes = ahead.yes.take()?;
+        let ours = ahead.tag == level as *const Level as usize;
+        if !ours || ahead.conn.is_none() && !ahead.waited { *begun = None; }
+        ours.then_some(yes)
+    }
 
     pub fn taken(self, tag: usize, up: &Arc<Upstream>, waited: &mut bool) -> Option<Conn> {
         *waited |= self.waited;
@@ -670,6 +681,7 @@ impl Direct {
         let ready = check.ready(at, |text| check.direct.asking_with(buf, from, (Some(&check.first), &[]), text))?;
         Some(Box::pin(async move {
             phase.writing();
+            let yes = |kept: &Values| Some(kept.iter().map(|(name, value)| (name.to_string(), value.clone())).collect());
             let kept: Vec<(&str, String)> = match check.answer(at, ready).await {
                 Ok(yes) => Check::values(&level.auth_request_set, yes.head()).collect(),
                 Err(mut ahead) => {
@@ -682,11 +694,13 @@ impl Direct {
             let conn = written.and_then(|()| up.take_for(&up.peers[0].addr, tag, false));
             if written.is_none() || conn.is_none() && !up.crowded() {
                 recycle(text);
-                return Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, waited: false, start: crate::clock::tick_instant(), phase: std::mem::take(phase), _held: held }))
+                return Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, waited: false, start: crate::clock::tick_instant(), phase: std::mem::take(phase), _held: held, yes: yes(&kept) }))
             }
             let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
             let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered_with(answer, &kept, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
-            passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, None), text, (stream, phase), answered, (stays, || None, log)).await
+            let mut went = passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, None), text, (stream, phase), answered, (stays, || None, log)).await;
+            if let Went::Ahead(ahead) = &mut went { ahead.yes = yes(&kept); }
+            went
         }))
     }
 }
@@ -697,7 +711,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
         None => up.take_in_turn(&up.peers[0].addr, tag, h2.is_some(), &mut waited).await,
         conn => conn,
     };
-    let ahead = |conn, phase, held| Err(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held }));
+    let ahead = |conn, phase, held| Err(Box::new(Ahead { up: up.clone(), tag, conn, waited, start: begun, phase, _held: held, yes: None }));
     let mut conn = match taken {
         Some(conn) if matches!(conn.stream, Stream::Tcp(_)) => conn,
         other => { recycle(text); return ahead(other, phase, held) }
@@ -2492,49 +2506,182 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn a_page_left_to_the_usual_path_after_a_yes_waits_for_another_yes() {
-        let _busy = super::super::tests::serving_on();
-        const YES: &str = "HTTP/1.1 204 No Content\r\n\r\n";
-        const NO: &str = "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n";
-        crate::stream::block_on(async {
-            for (second, status) in [(YES, 200), (NO, 403)] {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let config = Arc::new(built(&CHECKS.replace("LINES", "").replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string())));
-                let counts = Rc::new(Cell::new((0, 0)));
-                let counted = counts.clone();
-                let _backend = crate::clock::spawn_local(async move {
-                    loop {
-                        let (mut conn, counts) = (listener.accept().await.unwrap().0, counted.clone());
-                        crate::clock::spawn_local(async move {
-                            let mut got = Vec::new();
-                            while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
-                                if !got.ends_with(b"\r\n\r\n") { continue }
-                                let (checks, pages) = counts.get();
-                                let check = got.starts_with(b"GET /validate ");
-                                counts.set(if check { (checks + 1, pages) } else { (checks, pages + 1) });
-                                let said = if !check { "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npage\r\n0\r\n\r\n" } else if checks == 2 { second } else { YES };
-                                got.clear();
-                                conn.write_all(said.as_bytes()).await.unwrap();
-                            }
-                        });
-                    }
-                });
-                let (mut client, server) = ends().await;
-                let _task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+    type Said = &'static [&'static str];
+
+    async fn saying(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>, said: Rc<RefCell<Vec<(&'static str, Said)>>>) {
+        loop {
+            let (mut conn, told, said) = (listener.accept().await.unwrap().0, told.clone(), said.clone());
+            crate::clock::spawn_local(async move {
                 let mut got = Vec::new();
-                client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
-                while !got.ends_with(b"0\r\n\r\n") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
-                assert_eq!(counts.get(), (1, 1));
-                PASSED.set((0, 0));
-                got.clear();
-                client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
-                let end: &[u8] = if status == 200 { b"0\r\n\r\n" } else { b"</html>\r\n" };
-                while !got.ends_with(end) { assert!(tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut got)).await.expect("an answer").unwrap() > 0); }
-                let got = String::from_utf8(got).unwrap();
-                assert!(got.starts_with(&format!("HTTP/1.1 {status} ")) && got.contains("page") == (status == 200), "{got}");
-                assert_eq!((counts.get(), PASSED.get().1), ((3, 2), 1), "{status}");
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !got.ends_with(b"\r\n\r\n") { continue }
+                    let asked = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                    let path = asked.split(' ').nth(1).unwrap().to_string();
+                    told.borrow_mut().push(asked);
+                    let pieces = {
+                        let mut said = said.borrow_mut();
+                        let at = said.iter().position(|s| s.0 == path).unwrap_or_else(|| panic!("{path} was not expected"));
+                        said.remove(at).1
+                    };
+                    for (i, piece) in pieces.iter().enumerate() {
+                        if i > 0 { tokio::time::sleep(Duration::from_millis(30)).await; }
+                        conn.write_all(piece.as_bytes()).await.unwrap();
+                    }
+                    if pieces.concat().contains("Connection: close") { return }
+                }
+            });
+        }
+    }
+
+    struct Carried { client: TcpStream, told: Rc<RefCell<Vec<String>>>, said: Rc<RefCell<Vec<(&'static str, Said)>>> }
+
+    impl Carried {
+        const YES: Said = &["HTTP/1.1 204 No Content\r\nX-User: first\r\n\r\n"];
+        const NEVER: Said = &["HTTP/1.1 403 No\r\nX-User: n\r\nContent-Length: 0\r\n\r\n"];
+        const PAGE: Said = &["HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 4\r\n\r\npage"];
+        const CHUNKS: Said = &["HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npage\r\n0\r\n\r\n"];
+
+        async fn new(lines: &str, more: &str) -> Carried {
+            let (listener, told, said) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::default(), Rc::default());
+            let http = format!("upstream c {{ server UP; keepalive 2; }} upstream b {{ server UP; keepalive 2; }} server {{ location /p {{ auth_request /check; auth_request_set $user $upstream_http_x_user; add_header X-Got $user always; proxy_set_header X-User $user; proxy_pass http://b; {lines} }} location = /check {{ proxy_pass http://c/validate; }} {more} }}").replace("UP", &listener.local_addr().unwrap().to_string());
+            let config = Arc::new(built(&http));
+            let level = &config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level;
+            assert!(level.short.is_some() && level.check.is_some(), "{lines}");
+            crate::clock::spawn_local(saying(listener, Rc::clone(&told), Rc::clone(&said)));
+            let (client, server) = ends().await;
+            crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+            let mut all = Carried { client, told, said };
+            let (got, asked) = all.get(&[("/validate", Self::YES), ("/p", Self::PAGE)]).await;
+            assert!(got.starts_with("HTTP/1.1 200 ") && asked == ["/validate", "/p"], "{got} {asked:?}");
+            all
+        }
+
+        async fn get(&mut self, said: &[(&'static str, Said)]) -> (String, Vec<String>) {
+            *self.said.borrow_mut() = said.to_vec();
+            self.told.borrow_mut().clear();
+            PASSED.set((0, 0));
+            self.client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            let whole = |got: &[u8]| {
+                let text = String::from_utf8_lossy(got);
+                text.split_once("\r\n\r\n").is_some_and(|(head, body)| match head.split("\r\n").find_map(|l| l.strip_prefix("Content-Length: ")) {
+                    Some(length) => length.parse::<usize>().unwrap() == body.len(),
+                    None => body.ends_with("0\r\n\r\n"),
+                })
+            };
+            while !whole(&got) { assert!(tokio::time::timeout(Duration::from_secs(5), self.client.read_buf(&mut got)).await.expect("an answer").unwrap() > 0); }
+            let asked = self.told.borrow().iter().map(|a| a.split(' ').nth(1).unwrap().to_string()).collect();
+            (String::from_utf8(got).unwrap(), asked)
+        }
+    }
+
+    #[test]
+    fn a_page_left_to_the_usual_path_after_a_yes_does_not_ask_the_check_again() {
+        let _busy = super::super::tests::serving_on();
+        const PIECES: Said = &["HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nConte", "nt-Length: 4\r\n\r\npage"];
+        const LAST: Said = &["HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage"];
+        crate::stream::block_on(async {
+            for (name, before, page, passed) in [("chunks", None, Carried::CHUNKS, (1, 1)), ("two pieces", None, PIECES, (1, 1)), ("no connection", Some(LAST), Carried::PAGE, (1, 0))] {
+                let mut all = Carried::new("", "").await;
+                if let Some(before) = before {
+                    all.get(&[("/validate", Carried::YES), ("/p", before)]).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let yes: Said = &["HTTP/1.1 204 No Content\r\nX-User: second\r\n\r\n"];
+                let (got, asked) = all.get(&[("/validate", yes), ("/p", page)]).await;
+                assert_eq!((&asked[..], PASSED.get()), (&["/validate".to_string(), "/p".to_string()][..], passed), "{name}");
+                assert!(got.starts_with("HTTP/1.1 200 ") && got.contains("page") && got.contains("\r\nX-Got: second\r\n"), "{name} {got}");
+                assert!(all.told.borrow()[1].contains("\r\nX-User: second\r\n"), "{name}");
+                let (got, asked) = all.get(&[("/validate", Carried::NEVER)]).await;
+                assert!(got.starts_with("HTTP/1.1 403 ") && !got.contains("page") && !got.contains("second"), "{name} {got}");
+                assert_eq!((asked, PASSED.get()), (vec!["/validate".to_string()], (0, 1)), "{name}");
             }
+        });
+    }
+
+    #[test]
+    fn a_check_that_is_no_plain_yes_leaves_no_yes_behind() {
+        let _busy = super::super::tests::serving_on();
+        const NO: Said = &["HTTP/1.1 401 No\r\nContent-Length: 0\r\n\r\n"];
+        const WRONG: Said = &["HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n"];
+        const MOVED: Said = &["HTTP/1.1 302 No\r\nLocation: /\r\nContent-Length: 0\r\n\r\n"];
+        const LATE_NO: Said = &["HTTP/1.1 4", "03 No\r\nContent-Length: 0\r\n\r\n"];
+        crate::stream::block_on(async {
+            for (said, status) in [(NO, 401), (Carried::NEVER, 403), (WRONG, 500), (MOVED, 500), (LATE_NO, 403)] {
+                let mut all = Carried::new("", "").await;
+                for _ in 0..if status == 500 { 1 } else { 2 } {
+                    let (got, asked) = all.get(&[("/validate", said)]).await;
+                    assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{got}");
+                    assert_eq!(asked, ["/validate"], "{said:?}");
+                }
+                if status == 500 {
+                    assert_eq!(all.client.read(&mut [0; 1]).await.unwrap(), 0);
+                    continue
+                }
+                let (got, asked) = all.get(&[("/validate", Carried::CHUNKS), ("/p", Carried::CHUNKS)]).await;
+                assert!(got.starts_with("HTTP/1.1 200 ") && got.contains("page"), "{got}");
+                assert_eq!(asked, ["/validate", "/p"]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_yes_for_one_location_is_no_yes_for_the_next() {
+        let _busy = super::super::tests::serving_on();
+        const TO_Q: Said = &["HTTP/1.1 200 OK\r\nX-Accel-Redirect: /q\r\nContent-Length: 0\r\n\r\n"];
+        const TO_ITSELF: Said = &["HTTP/1.1 200 OK\r\nX-Accel-Redirect: /p/2\r\nContent-Length: 0\r\n\r\n"];
+        const BROKEN: Said = &["HTTP/1.1 500 No\r\nContent-Length: 0\r\n\r\n"];
+        const OTHER: &str = "location /q { auth_request /other; proxy_pass http://b; } location = /other { proxy_pass http://c/second; } location @n { rewrite ^ /q last; }";
+        const SAME: &str = "location /q { auth_request /check; proxy_pass http://b; } location @n { rewrite ^ /q last; }";
+        crate::stream::block_on(async {
+            for (lines, page) in [("", TO_Q), ("proxy_intercept_errors on; error_page 500 = /q;", BROKEN), ("proxy_intercept_errors on; error_page 500 = @n;", BROKEN), ("", TO_ITSELF)] {
+                for (more, second) in [(OTHER, "/second"), (SAME, "/validate")] {
+                    let (second, next) = if page == TO_ITSELF { ("/validate", "/p/2") } else { (second, "/q") };
+                    for (says, status) in [(Carried::YES, 200), (Carried::NEVER, 403)] {
+                        let mut all = Carried::new(lines, more).await;
+                        let (got, asked) = all.get(&[("/validate", Carried::YES), ("/p", page), (second, says), (next, Carried::CHUNKS)]).await;
+                        assert_eq!(PASSED.get().0, if status == 200 { 2 } else { 1 }, "{lines} {page:?}");
+                        assert!(got.starts_with(&format!("HTTP/1.1 {status} ")) && got.contains("page") == (status == 200), "{lines} {page:?} {got}");
+                        assert_eq!(asked, ["/validate", "/p", second, next][..if status == 200 { 4 } else { 3 }], "{lines} {page:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_yes_is_taken_once_and_only_by_its_own_location() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http = CHECKS.replace("LINES", "").replace("127.0.0.1:9", &backend.local_addr().unwrap().to_string()).replace("keepalive 2", "keepalive 1").replace("location = /check", "location /q { auth_request /check; proxy_pass http://b; } location = /check");
+            let config = built(&http);
+            let at = |path: &str| &config.servers[0].locations.iter().find(|l| l.path == path).unwrap().level;
+            let (page, up) = (at("/p"), at("/p").proxy.as_ref().unwrap().upstream.clone());
+            let begun = |waited, yes: Option<&str>| RefCell::new(Some(Box::new(Ahead { up: up.clone(), tag: page as *const Level as usize, conn: None, waited, start: Instant::now(), phase: Phase::default(), _held: up.held(0), yes: yes.map(|v| vec![("user".to_string(), v.to_string())]) })));
+            for other in ["/q", "/check"] {
+                let begun = begun(true, Some("a"));
+                assert!(Ahead::said_yes(&begun, at(other)).is_none());
+                assert!(begun.borrow().is_none() && Ahead::said_yes(&begun, page).is_none());
+            }
+            for waited in [false, true] {
+                let begun = begun(waited, Some("a"));
+                assert!(!begun.borrow().as_ref().unwrap().is_for(page));
+                assert_eq!(Ahead::said_yes(&begun, page), Some(vec![("user".to_string(), "a".to_string())]));
+                assert_eq!(begun.borrow().is_some(), waited);
+                assert!(Ahead::said_yes(&begun, page).is_none());
+            }
+            let silent = begun(true, None);
+            assert!(Ahead::said_yes(&silent, page).is_none() && silent.borrow().is_some());
+
+            let begun = begun(false, Some("a"));
+            let _others = up.held(0);
+            let _mine = up.held(0);
+            let (conn, _other) = crowded(&backend, &up).await;
+            assert!(Ahead::said_yes(&begun, page).is_some() && begun.borrow().is_none() && up.crowded());
+            let (mut waited, addr) = (false, up.peers[0].addr.clone());
+            let (got, ()) = tokio::join!(up.take_in_turn(&addr, 0, false, &mut waited), async { up.put(conn, addr.clone(), 0) });
+            assert!(got.is_some() && waited);
         });
     }
 
@@ -3641,7 +3788,7 @@ mod tests {
                 if then == Then::Resets { failed = conn.stream.read_buf(&mut got).await.err(); assert!(failed.is_some()); }
             }
             conn.ahead = Some(Box::new(crate::upstream::Sent { answer: got, went: frame.len(), rest, start: at, at, failed }));
-            ahead = Some(Box::new(Ahead { up: up.clone(), tag, conn: Some(conn), waited: false, start: at, phase: Phase::default(), _held: up.held(0) }));
+            ahead = Some(Box::new(Ahead { up: up.clone(), tag, conn: Some(conn), waited: false, start: at, phase: Phase::default(), _held: up.held(0), yes: None }));
             server
         } else { Some(server) };
         let begun = ahead.is_some() && unsent == Some(0);
