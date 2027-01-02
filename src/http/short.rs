@@ -40,7 +40,7 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
 
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
@@ -167,7 +167,7 @@ impl Asked<'_> {
 }
 
 impl Short {
-    pub fn of(level: &Level) -> Option<Short> {
+    pub fn of(level: &Level, path: &str) -> Option<Short> {
         let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
             && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
             && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
@@ -176,7 +176,7 @@ impl Short {
         let idle = level.script.iter().all(idle);
         let files = level.proxy.is_none() && level.fastcgi.is_none() && idle;
         if !plain || !files && (level.expires.is_some() || level.try_files.is_some()) { return None }
-        if level.proxy.is_some() { return Direct::of(level).map(Short::Proxy) }
+        if level.proxy.is_some() { return Direct::of(level, path).map(Short::Proxy) }
         if level.fastcgi.is_some() { return Records::of(level).map(Short::Fastcgi) }
         if idle { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
     }
@@ -331,7 +331,7 @@ fn join(to: &mut Vec<u8>, parts: &[&[u8]]) {
 }
 
 impl Direct {
-    fn of(level: &Level) -> Option<Direct> {
+    fn of(level: &Level, path: &str) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
         let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
@@ -339,7 +339,7 @@ impl Direct {
             && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
             && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
             && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
-        let to = !p.ssl && !p.unix && !p.grpc && p.uri.is_none() && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
+        let to = !p.ssl && !p.unix && !p.grpc && p.uri.as_deref().is_none_or(|uri| target(uri.as_bytes()).is_some_and(|(whole, ..)| whole == uri)) && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
         if !ours || !to { return None }
         let host = format!("Host: {}\r\n", ProxyHost::new(p.host.clone(), false, false).host);
         let mut set = Vec::new();
@@ -363,7 +363,7 @@ impl Direct {
         if !named().any(|name| name.eq_ignore_ascii_case("host")) { text_on(&mut set, &host); }
         let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
         let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
-        Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
+        Some(Direct { up: up.clone(), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
     }
 
     fn given(&self, (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
@@ -379,6 +379,13 @@ impl Direct {
                 }
             }
         }
+    }
+
+    fn first_line(&self, target: &[u8], to: &mut Vec<u8>) {
+        let Some((uri, cut)) = &self.uri else { return join(to, &[b"GET ", target, b" HTTP/1.1\r\n"]) };
+        let (path, args) = target.split_at(target.iter().position(|&c| c == b'?').unwrap_or(target.len()));
+        let args = if args.len() > 1 { args } else { b"" };
+        join(to, &[b"GET ", uri.as_bytes(), path.get(*cut..).unwrap_or_default(), args, b" HTTP/1.1\r\n"]);
     }
 
     fn leaves(&self, name: &[u8]) -> bool {
@@ -400,7 +407,7 @@ impl Direct {
         }
         let [Some(b"GET"), Some(b"http" | b"https"), Some(path), Some(authority)] = own else { return None };
         if !target(path)?.2.is_empty() || plain_host(authority)? != client.0 { return None }
-        join(to, &[b"GET ", path, b" HTTP/1.1\r\n"]);
+        self.first_line(path, to);
         self.given(client, to, |_| {});
         for (name, value) in fields.fields().filter(|(name, _)| !name.starts_with(b":") && *name != b"cookie" && !self.leaves(name)) {
             join(to, &[name, b": ", spaces_off(value), b"\r\n"]);
@@ -420,7 +427,7 @@ impl Direct {
 
     fn asking(&self, buf: &[u8], (host, peer, tls): (&str, &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
         let first = stop(buf)? + 2;
-        join(to, &[&buf[..first]]);
+        self.first_line(buf[..first].strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1\r\n")?, to);
         self.given((host, peer, tls), to, |to| lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| join(to, &[value, b", "])));
         let (mut same, mut at) = (first, first);
         for line in lines(&buf[first..]) {
@@ -1476,6 +1483,9 @@ mod tests {
             "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Upgrade '';", "proxy_set_header X-A '$remote_addr $scheme'; proxy_set_header X-B $proxy_add_x_forwarded_for;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
+        for uri in ["/", "/app", "/app/", "/a-b_c~d/e.f"] {
+            assert!(taken(&PASSES.replace("LINES", "").replace("http://b", &format!("http://b{uri}")), ASKED), "{uri}");
+        }
         for lines in [
             "proxy_set_header X-A $http_a;", "proxy_set_header Host $http_host;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
@@ -1487,7 +1497,7 @@ mod tests {
         for asked in [ASKED.replace("GET", "HEAD"), ASKED.replace("/ ", "/a.html ")] {
             assert!(!taken(&PASSES.replace("LINES", ""), &asked), "{asked}");
         }
-        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("127.0.0.1:9", "127.0.0.1:9 down"), ("server 127.0.0.1:9", "zone u 64k; resolver 127.0.0.1; server b.test:9 resolve"), ("http://b", "http://b/"), ("pass http://b;", "pass http://b; grpc_pass b;"), ("pass http://b;", "pass http://b; scgi_pass b;"), ("pass http://b;", "pass http://b; uwsgi_pass b;"), ("http://b", "http://b$uri"), ("http://b", "https://b")] {
+        for (from, to) in [("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("keepalive 2;", "keepalive 0;"), ("127.0.0.1:9", "unix:/x"), ("127.0.0.1:9", "127.0.0.1:9 down"), ("server 127.0.0.1:9", "zone u 64k; resolver 127.0.0.1; server b.test:9 resolve"), ("http://b", "http://b/?a=1"), ("http://b", "http://b/%20"), ("http://b", "http://b/a//b"), ("http://b", "http://b/$uri"), ("pass http://b;", "pass http://b; grpc_pass b;"), ("pass http://b;", "pass http://b; scgi_pass b;"), ("pass http://b;", "pass http://b; uwsgi_pass b;"), ("http://b", "http://b$uri"), ("http://b", "https://b")] {
             assert!(!taken(&PASSES.replace("LINES", "").replace(from, to), ASKED), "{to}");
         }
         let under = PASSES.replace("LINES", "").replace("location /", "location /a/");
@@ -2391,6 +2401,117 @@ mod tests {
             let undated = |text: String| text.lines().filter_map(|l| Some(l.split_once("] ")?.1.split_once(' ')?.1.to_string())).collect::<Vec<_>>();
             assert!(log("short.error").contains("while logging request, client: 192.0.2.7, server: s.t, request: \"GET /full HTTP/1.1\""), "{}", log("short.error"));
             assert_eq!(undated(log("short.error")), undated(log("usual.error")));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn framed_answer(client: &mut TcpStream) -> String {
+        let (mut got, mut at, mut data) = (Vec::new(), 0, Vec::new());
+        loop {
+            while got.len() < at + 9 || got.len() < at + 9 + u32::from_be_bytes([0, got[at], got[at + 1], got[at + 2]]) as usize { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+            let end = at + 9 + u32::from_be_bytes([0, got[at], got[at + 1], got[at + 2]]) as usize;
+            let (kind, flags, stream) = (got[at + 3], got[at + 4], got[at + 8]);
+            if kind == 0 { data.extend_from_slice(&got[at + 9..end]); }
+            if kind < 2 && stream == 1 && flags & 1 != 0 { return String::from_utf8(data).unwrap() }
+            at = end;
+        }
+    }
+
+    async fn plain_answer(client: &mut TcpStream) -> String {
+        let mut got = Vec::new();
+        loop {
+            assert!(client.read_buf(&mut got).await.unwrap() > 0);
+            let text = String::from_utf8(got.clone()).unwrap();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let length = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+            if body.len() == length { return text.lines().filter(|l| !l.starts_with("Date: ")).collect::<Vec<_>>().join("\n") }
+        }
+    }
+
+    #[test]
+    fn a_uri_in_proxy_pass_is_put_in_place_of_the_location_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-uri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let clients = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = listener.local_addr().unwrap();
+            let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+            let told = asked.clone();
+            let _backend = crate::clock::spawn_local(async move {
+                loop {
+                    let (mut conn, told) = (listener.accept().await.unwrap().0, told.clone());
+                    crate::clock::spawn_local(async move {
+                        let mut got = Vec::new();
+                        while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                            if !got.ends_with(b"\r\n\r\n") { continue }
+                            let text = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                            let uri = text.split_once("X-Uri: ").unwrap().1.split_once("\r\n").unwrap().0;
+                            let answer = if text.contains("moved") { ANSWER.replace("200 OK", "302 Found").replace("X-One: 1", &format!("Location: http://b{uri}to")) }
+                                else if text.contains("refreshed") { ANSWER.replace("X-One: 1", &format!("Refresh: 5; url=http://b{uri}to")) }
+                                else { ANSWER.to_string() };
+                            told.borrow_mut().push(text);
+                            conn.write_all(answer.as_bytes()).await.unwrap();
+                        }
+                    });
+                }
+            });
+            let line = "$remote_addr $server_name $server_protocol $request $uri $status $body_bytes_sent $bytes_sent $request_length $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received";
+            for (location, uri) in [("/", "/"), ("/", "/app"), ("/", "/app/"), ("/x/", "/"), ("/x/", "/app/"), ("/x/", "/app"), ("/a/longer/one/", "/y"), ("/x", "/a-much/longer_one/"), ("= /x", "/app/z"), ("^~ /x/", "/v1.0/")] {
+                let (exact, prefix) = (location.starts_with('='), location.rsplit(' ').next().unwrap());
+                let paths = ["", "?", "?q=%20/a", "a", "a/b?x=1&y=/z", "a?", "a%20b?c", "%7Ea", "/a", "a//b", "b/../a", "moved", "refreshed", "a"].iter().map(|rest| format!("{prefix}{rest}"));
+                let paths: Vec<String> = paths.chain(prefix.strip_suffix('/').filter(|p| !p.is_empty()).map(String::from)).collect();
+                for framed in [false, true] {
+                    let mut all = Vec::new();
+                    for name in ["usual", "short"] {
+                        let log = dir.join(name);
+                        let _ = std::fs::remove_file(&log);
+                        let also = if name == "usual" { "allow all;" } else { "" };
+                        let http = format!("log_format l '{line}'; upstream b {{ server {up}; keepalive 2; }} server {{ server_name s.t; http2 on; root {}; error_log /dev/null; access_log {} l; location {location} {{ proxy_set_header X-Uri {uri}; proxy_pass http://b{uri}; {also} }} }}", dir.display(), log.display());
+                        let config = Arc::new(built(&http));
+                        assert_eq!(config.servers[0].locations[0].level.short.is_some(), name == "short", "{location} {uri}");
+                        let (mut kept, mut seen) = (None, Vec::new());
+                        for (at, path) in paths.iter().enumerate() {
+                            let said = format!("{name} {location} {uri} {path} {framed}");
+                            if framed || kept.is_none() {
+                                let client = TcpStream::connect(clients.local_addr().unwrap()).await.unwrap();
+                                let server = clients.accept().await.unwrap().0;
+                                crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                                kept = Some(client);
+                            }
+                            let client = kept.as_mut().unwrap();
+                            PASSED.set((0, 0));
+                            let before = asked.borrow().len();
+                            let got = if framed {
+                                let fields = [(":method", "GET"), (":scheme", "http"), (":path", path), (":authority", "s.t"), ("user-agent", "me")];
+                                client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(&fields)].concat()).await.unwrap();
+                                framed_answer(client).await
+                            } else {
+                                client.write_all(format!("GET {path} HTTP/1.1\r\nHost: s.t\r\nUser-Agent: me\r\n\r\n").as_bytes()).await.unwrap();
+                                plain_answer(client).await
+                            };
+                            let sent = asked.borrow()[before..].to_vec();
+                            let (bare, args) = path.split_at(path.find('?').unwrap_or(path.len()));
+                            let plain = !["%", "//", ".."].iter().any(|odd| bare.contains(odd)) && if exact { bare == prefix } else { bare.starts_with(prefix) };
+                            let odd = bare.ends_with("moved") || bare.ends_with("refreshed");
+                            let want = if name == "usual" || at == 0 || !plain { (0, 0) } else if odd { (0, 1) } else { (1, 0) };
+                            assert_eq!(PASSED.get(), want, "{said}");
+                            if plain {
+                                let args = if args == "?" { "" } else { args };
+                                assert_eq!(sent.len(), 1, "{said}");
+                                assert!(sent[0].starts_with(&format!("GET {uri}{}{args} HTTP/1.1\r\n", &bare[prefix.len()..])), "{said} {sent:?}");
+                                if odd && !framed { assert!(got.contains(&format!("{prefix}to\n")) && !got.contains("//b"), "{said} {got}"); }
+                            }
+                            seen.push((path.clone(), sent, got));
+                        }
+                        while std::fs::read_to_string(&log).unwrap_or_default().lines().count() < paths.len() { tokio::time::sleep(Duration::from_millis(1)).await; }
+                        all.push((seen, std::fs::read_to_string(&log).unwrap()));
+                    }
+                    assert_eq!(all[1], all[0], "{location} {uri} {framed}");
+                }
+            }
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
