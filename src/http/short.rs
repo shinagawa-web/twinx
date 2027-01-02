@@ -44,7 +44,7 @@ pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_leng
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
-pub struct Check { direct: Direct, first: Vec<u8> }
+pub struct Check { direct: Direct, first: Vec<u8>, head: bool, room: usize }
 
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
@@ -451,7 +451,16 @@ impl Direct {
     }
 
     fn checked<'a>(answer: &'a [u8], mut each: impl FnMut(Option<usize>, &'a [u8], &'a [u8])) -> Option<(&'a [u8], &'a [u8], &'a [u8])> {
-        let mut rest = answer.strip_prefix(OK_LINE)?;
+        let (ctype, length, body) = Self::headers(answer.strip_prefix(OK_LINE)?, |known, name, value| {
+            each(known, name, value);
+            known.is_some() || !among(&["location", "refresh"], name)
+        })?;
+        let (ctype, length) = (ctype?, length?);
+        if body.is_empty() || length != digits(&mut [0; 20], body.len() as u64) { return None }
+        Some((ctype, length, body))
+    }
+
+    fn headers<'a>(mut rest: &'a [u8], mut takes: impl FnMut(Option<usize>, &'a [u8], &'a [u8]) -> bool) -> Option<(Option<&'a [u8]>, Option<&'a [u8]>, &'a [u8])> {
         let (mut seen, mut ctype, mut length) = (0u32, None, None);
         while !rest.starts_with(b"\r\n") {
             let end = stop(rest).filter(|&at| rest[at..].starts_with(b"\r\n"))?;
@@ -459,9 +468,9 @@ impl Direct {
             rest = &rest[end + 2..];
             let (name, value) = named_line(line).filter(|(n, _)| !n.is_empty() && n.iter().all(|&c| c > b' ' && c != 0x7f && c != b'/'))?;
             let known = passed_once(name);
-            each(known, name, value);
+            if !takes(known, name, value) { return None }
             let Some(known) = known else {
-                let leaves = among(&["transfer-encoding", "location", "refresh"], name) || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-");
+                let leaves = name.eq_ignore_ascii_case(b"transfer-encoding") || name.len() >= 8 && name[..8].eq_ignore_ascii_case(b"x-accel-");
                 if leaves { return None }
                 continue
             };
@@ -474,9 +483,7 @@ impl Direct {
                 _ => {}
             }
         }
-        let (ctype, length, body) = (ctype?, length?, &rest[2..]);
-        if body.is_empty() || length != digits(&mut [0; 20], body.len() as u64) { return None }
-        Some((ctype, length, body))
+        Some((ctype, length, &rest[2..]))
     }
 
     fn passes(&self, known: Option<usize>, name: &[u8]) -> bool {
@@ -615,7 +622,21 @@ impl Check {
         (level.internal, level.auth_request) = (false, None);
         level.unguarded = unguarded(&level);
         let Some(Short::Proxy(direct)) = Short::of(&level) else { return None };
-        Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec() })
+        Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec(), head: method == "HEAD", room: level.proxy_buffer_size })
+    }
+
+    pub fn allowed<'a>(&self, answer: &'a [u8]) -> Option<&'a [u8]> {
+        let status = answer.strip_prefix(b"HTTP/1.1 ")?;
+        let [b'2', b'0'..=b'9', b'0'..=b'9', b' ' | b'\r', ..] = status else { return None };
+        let end = stop(status).filter(|&at| status[at..].starts_with(b"\r\n"))?;
+        let (_, length, body) = Direct::headers(&status[end + 2..], |_, _, _| true)?;
+        let whole = match length {
+            _ if self.head => body.is_empty() && length.is_none_or(|l| number(l).is_some()),
+            _ if status.starts_with(b"204") => body.is_empty() && length.is_none_or(|l| l == b"0"),
+            length => length? == digits(&mut [0; 20], body.len() as u64),
+        };
+        let head = &answer[..answer.len() - body.len()];
+        (whole && head.len() <= self.room).then_some(head)
     }
 
     pub fn asking(&self, r: &Request, to: &mut Vec<u8>) -> Option<()> {
@@ -1838,6 +1859,48 @@ mod tests {
             assert!(!taken(&http), "{to}");
         }
         assert!(!taken(&CHECKS.replace("LINES", "").replace("auth_request /check", "auth_request @check").replace("location = /check", "location @check").replace("http://b/validate", "http://b")));
+    }
+
+    #[test]
+    fn a_yes_is_short_only_when_it_is_whole_and_its_connection_can_be_kept() {
+        let (get, head) = ["", "proxy_method HEAD;"].map(|lines| check(&built(&CHECKS.replace("LINES", lines))).unwrap()).into();
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-User: a\r\n\r\nok";
+        for (check, answer, body) in [
+            (&get, ok, 2), (&get, ANSWER, 2), (&get, "HTTP/1.1 204 No Content\r\n\r\n", 0), (&get, "HTTP/1.1 204\r\nX-User: a\r\nConnection: Keep-Alive\r\n\r\n", 0), (&get, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", 0),
+            (&get, "HTTP/1.1 200 OK\r\ncontent-length:0\r\n\r\n", 0), (&get, "HTTP/1.1 200 \r\nContent-Type:\r\nContent-Length: 11\r\n\r\n\r\n\r\nok\0\r\n\r\n", 11), (&get, "HTTP/1.1 201 Created\r\nLocation: /a\r\nRefresh: 1\r\nContent-Length: 1\r\n\r\na", 1),
+            (&get, "HTTP/1.1 299 Any: thing\r\nSet-Cookie: a\r\nset-cookie: \u{e9}\r\nContent-Length: 1\r\n\r\na", 1),
+            (&head, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: a/b\r\n\r\n", 0), (&head, "HTTP/1.1 200 OK\r\n\r\n", 0), (&head, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 0), (&head, "HTTP/1.1 204 No Content\r\n\r\n", 0),
+        ] {
+            let answer = answer.as_bytes();
+            assert_eq!(check.allowed(answer), Some(&answer[..answer.len() - body]), "{}", answer.escape_ascii());
+            for cut in 0..answer.len() { assert_eq!(check.allowed(&answer[..cut]), None, "{}", answer[..cut].escape_ascii()); }
+            assert_eq!(check.allowed(&[answer, b"a"].concat()), None, "{}", answer.escape_ascii());
+        }
+        for (from, to) in [
+            ("200 OK", "100 Continue"), ("200 OK", "103 Early Hints"), ("HTTP/1.1 200", "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"), ("200 OK", "199 A"), ("200 OK", "300 A"), ("200 OK", "301 A"), ("200 OK", "304 A"), ("200 OK", "401 A"), ("200 OK", "403 A"), ("200 OK", "404 A"), ("200 OK", "500 A"),
+            ("200 OK", "20"), ("200 OK", "2000 OK"), ("200 OK", "20x OK"), ("200 OK", " 200 OK"), ("200 OK", "200 O\0K"), ("200 OK\r", "200 OK"), ("200 OK\r", "200 OK\r\r"), ("HTTP/1.1", "HTTP/1.0"), ("HTTP/1.1", "HTTP/2.0"), ("HTTP/1.1", "http/1.1"), ("HTTP/1.1 200 OK\r\n", ""),
+            ("Content-Length: 2", "Transfer-Encoding: chunked"), ("X-User: a", "transfer-encoding: chunked"), ("Content-Length: 2\r\n", ""), ("Length: 2", "Length: 1"), ("Length: 2", "Length: 3"), ("Length: 2", "Length: 02"), ("Length: 2", "Length: +2"), ("Length: 2", "Length:"), ("X-User: a", "Content-Length: 2"),
+            ("200 OK", "204 No Content"), ("X-User: a", "Connection: close"), ("X-User: a", "connection: Close"), ("X-User: a", "Connection: keep-alive, close"), ("X-User: a", "X-Accel-Redirect: /a"), ("X-User: a", "x-accel-expires: 1"), ("X-User: a", "X-Accel-Buffering: no"),
+            ("X-User: a", "X-User"), ("X-User: a", "X User: a"), ("X-User: a", ": a"), ("X-User: a", "X-User: \0"), ("X-User: a\r", "X-User: a"), ("X-User: a", "X-User: a\rb"), ("X-User: a", "X-User: a\r\n b"),
+        ] {
+            let answer = ok.replacen(from, to, 1);
+            assert_ne!(answer, ok);
+            assert_eq!(get.allowed(answer.as_bytes()), None, "{answer:?}");
+        }
+        for (check, answer) in [(&get, "HTTP/1.1 204 No Content\r\nContent-Length: 2\r\n\r\n"), (&get, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"), (&head, ok), (&head, "HTTP/1.1 200 OK\r\nContent-Length: a\r\n\r\n"),
+            (&head, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"), (&head, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"), (&head, "HTTP/1.0 200 OK\r\n\r\n"), (&head, "HTTP/1.1 401 A\r\n\r\n")] {
+            assert_eq!(check.allowed(answer.as_bytes()), None, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_yes_is_short_only_when_its_head_fits_in_proxy_buffer_size() {
+        for (lines, room) in [("", 4096), ("proxy_buffer_size 1k;", 1024)] {
+            let check = check(&built(&CHECKS.replace("LINES", lines))).unwrap();
+            let sized = |head: usize| format!("{:a<1$}\r\n\r\nok", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: ", head - 4);
+            assert_eq!(check.allowed(sized(room).as_bytes()).map(<[u8]>::len), Some(room));
+            assert_eq!(check.allowed(sized(room + 1).as_bytes()), None);
+        }
     }
 
     fn ended(mut frames: &[u8]) -> bool {
