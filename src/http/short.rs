@@ -647,6 +647,29 @@ impl Check {
         (whole && head.len() <= self.room).then_some(head)
     }
 
+    pub fn answers(sets: &[Op]) -> bool {
+        let known = |part: &Part| matches!(part, Part::Text(_) | Part::Var(Var::UpstreamHttp(_)));
+        sets.iter().all(|op| matches!(op, Op::Set(_, value) if value.0.iter().all(known)))
+    }
+
+    pub fn values<'a>(sets: &'a [Op], head: &'a [u8]) -> impl Iterator<Item = (&'a str, String)> {
+        sets.iter().filter_map(move |op| {
+            let Op::Set(to, value) = op else { return None };
+            let mut all = Vec::new();
+            for part in &value.0 {
+                match part {
+                    Part::Text(text) => join(&mut all, &[&crate::vars::raw(text)]),
+                    Part::Var(Var::UpstreamHttp(name)) => {
+                        let found = lines(head).skip(1).filter_map(named_line).filter(|line| line.0.eq_ignore_ascii_case(name.as_bytes()));
+                        for (i, (_, value)) in found.enumerate() { join(&mut all, &[if i > 0 { b", " } else { b"" }, value]); }
+                    }
+                    Part::Var(_) => return None,
+                }
+            }
+            Some((to.as_str(), crate::vars::text(&all)))
+        })
+    }
+
     pub fn asking(&self, r: &Request, to: &mut Vec<u8>) -> Option<()> {
         let peer = r.peer.get();
         let bodied = ["content-length", "transfer-encoding"].iter().any(|name| header(r, name).is_some());
@@ -1731,7 +1754,7 @@ mod tests {
 
     const SAID: &str = "proxy_set_header Host $http_host; proxy_set_header X-U $request_uri; proxy_set_header X-M $request_method; proxy_set_header X-Original-URL $scheme://$http_host$request_uri; proxy_set_header X-Z 'a $request_method $http_host, $request_uri z';";
 
-    async fn telling(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>, answer: &'static str) {
+    async fn telling(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>, answer: impl AsRef<[u8]> + Copy + 'static) {
         loop {
             let (mut conn, told) = (listener.accept().await.unwrap().0, told.clone());
             crate::clock::spawn_local(async move {
@@ -1739,7 +1762,7 @@ mod tests {
                 while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
                     if !got.ends_with(b"\r\n\r\n") { continue }
                     told.borrow_mut().push(String::from_utf8(std::mem::take(&mut got)).unwrap());
-                    conn.write_all(answer.as_bytes()).await.unwrap();
+                    conn.write_all(answer.as_ref()).await.unwrap();
                 }
             });
         }
@@ -1912,6 +1935,61 @@ mod tests {
             let sized = |head: usize| format!("{:a<1$}\r\n\r\nok", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: ", head - 4);
             assert_eq!(check.allowed(sized(room).as_bytes()).map(<[u8]>::len), Some(room));
             assert_eq!(check.allowed(sized(room + 1).as_bytes()), None);
+        }
+    }
+
+    fn sets(config: &Config) -> &[Op] {
+        &config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level.auth_request_set
+    }
+
+    #[test]
+    fn the_values_of_a_yes_are_those_of_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        const YES: &[u8] = b"HTTP/1.1 200 X-User: no\r\nServer: up\r\nX-User: a\r\nx-uSER:  b c  \r\nX-Empty:\r\nX-Blank:   \r\nX-Tab: \t1\t \r\nX-Colon: a:b: c\r\nX_Under: u\r\nX-Under-Two: v\r\nX-Raw: \xff\xe9\r\nX-Text: caf\xc3\xa9\r\nX-Kept: \xf4\x8f\xbc\x80\r\nX-First: \xc3\r\nX-Second: \xa9\r\nX-Gap: 1\r\nX-Gap:\r\nX-Gap: 3\r\nX-Users: no\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\nX-\xe9: odd\r\nContent-Type: a/b\r\nContent-Length: 11\r\n\r\nX-None: no\n";
+        let cases: [(&str, &[u8]); 28] = [
+            ("$upstream_http_x_user", b"a, b c"), ("$UPSTREAM_HTTP_X_User", b"a, b c"), ("$upstream_http_x_none", b""), ("$upstream_http_x_empty", b""), ("$upstream_http_x_blank", b""),
+            ("$upstream_http_x_tab", b"\t1\t"), ("$upstream_http_x_colon", b"a:b: c"), ("$upstream_http_x_under", b""), ("$upstream_http_x_under_two", b"v"), ("$upstream_http_x_raw", b"\xff\xe9"),
+            ("$upstream_http_x_text", b"caf\xc3\xa9"), ("$upstream_http_x_kept", b"\xf4\x8f\xbc\x80"), ("$upstream_http_x_first$upstream_http_x_second", b"\xc3\xa9"), ("$upstream_http_x_first-$upstream_http_x_second", b"\xc3-\xa9"),
+            ("$upstream_http_x_gap", b"1, , 3"), ("$upstream_http_set_cookie", b"a=1; Path=/, b=2"), ("$upstream_http_server", b"up"), ("$upstream_http_content_type", b"a/b"), ("$upstream_http_content_length", b"11"), ("$upstream_http_", b""),
+            ("", b""), ("text", b"text"), ("caf\u{e9}", b"caf\xc3\xa9"), ("<$upstream_http_x_user>", b"<a, b c>"), ("<$upstream_http_x_none>", b"<>"), ("\u{e9}$upstream_http_x_raw\u{e9}", b"\xc3\xa9\xff\xe9\xc3\xa9"),
+            ("$upstream_http_x_user$upstream_http_x_text", b"a, b ccaf\xc3\xa9"), ("a ${upstream_http_x_user}b $upstream_http_x_colon c", b"a a, b cb a:b: c c"),
+        ];
+        let lines: String = cases.iter().enumerate().map(|(i, (value, _))| format!("auth_request_set $got{i} '{value}'; add_header X-Got{i} '[$got{i}]'; ")).collect();
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http = CHECKS.replace("LINES", "").replace("auth_request /check;", &format!("auth_request /check; {lines}")).replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string());
+            let (config, told) = (Arc::new(built(&http)), Rc::new(RefCell::new(Vec::new())));
+            let _backend = crate::clock::spawn_local(telling(listener, told.clone(), YES));
+            let (mut client, server) = ends().await;
+            let _task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+            client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            assert_eq!(told.borrow().len(), 2);
+            let head = check(&config).unwrap().allowed(YES).unwrap();
+            assert!(Check::answers(sets(&config)));
+            let ours: Vec<_> = Check::values(sets(&config), head).collect();
+            assert_eq!(ours.len(), cases.len());
+            for (i, ((value, want), (name, ours))) in cases.iter().zip(&ours).enumerate() {
+                let usual = super::lines(&got).skip(1).filter_map(named_line).find(|line| line.0 == format!("X-Got{i}").as_bytes()).unwrap().1;
+                let ours = crate::vars::bytes(ours);
+                assert_eq!((*name, ours.escape_ascii().to_string()), (&*format!("got{i}"), want.escape_ascii().to_string()), "{value}");
+                assert_eq!([b"[", &ours[..], b"]"].concat().escape_ascii().to_string(), usual.escape_ascii().to_string(), "{value}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_value_with_any_other_variable_is_left_to_the_usual_path() {
+        let taken = |lines: &str| {
+            let sets_of = "geo $geo { default 1; } map $uri $map { default 1; } split_clients $uri $split { * 1; }";
+            let http = CHECKS.replace("LINES", "").replace("auth_request /check;", &format!("auth_request /check; {lines}")).replace("server { location", "server { set $own 1; set $upstream_http_x_set 1; location");
+            Check::answers(sets(&built(&format!("{sets_of} {http}"))))
+        };
+        for lines in ["", "auth_request_set $a '';", "auth_request_set $a b;", "auth_request_set $a $upstream_http_x; auth_request_set $b 'c $upstream_http_y$upstream_http_z';", "auth_request_set $args $upstream_http_x;"] { assert!(taken(lines), "{lines}"); }
+        for name in ["uri", "request_uri", "args", "arg_a", "http_x", "cookie_a", "host", "scheme", "remote_addr", "remote_user", "request_id", "request_method", "msec", "status", "sent_http_x", "sent_trailer_x",
+            "upstream_status", "upstream_addr", "upstream_response_time", "upstream_response_length", "upstream_cache_status", "upstream_cookie_a", "upstream_trailer_x", "content_type", "1", "own", "a", "upstream_http_x_set", "geo", "map", "split"] {
+            for lines in [format!("auth_request_set $a ${name};"), format!("auth_request_set $a 'b $upstream_http_x ${{{name}}} c';"), format!("auth_request_set $b $upstream_http_x; auth_request_set $a ${name};")] { assert!(!taken(&lines), "{lines}"); }
         }
     }
 
