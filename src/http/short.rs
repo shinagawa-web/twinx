@@ -241,6 +241,15 @@ fn idle(op: &Op) -> bool {
     ["GET", "HEAD"].iter().all(|method| holds_for(cond, method) == Some(false))
 }
 
+fn unsent(level: &mut Level) {
+    (level.access_log, level.add_header, level.add_trailer, level.sub_filter) = Default::default();
+    (level.gzip, level.gunzip, level.ssi, level.charset, level.expires) = Default::default();
+    (level.addition, level.limit_rate, level.post_action) = Default::default();
+    Arc::make_mut(&mut level.userid).enable = crate::userid::Enable::Off;
+    (level.keepalive_disable_safari, level.reset_timedout_connection, level.keepalive_timeout) = (false, false, Duration::MAX);
+    level.early_hints.retain(|hint| hint.fixed().is_none());
+}
+
 fn holds_for(cond: &Condition, method: &str) -> Option<bool> {
     let (Condition::Equal(var, ..) | Condition::Match(var, ..)) = cond else { return None };
     if !matches!(var.0[..], [Part::Var(Var::RequestMethod)]) { return None }
@@ -701,6 +710,7 @@ impl Check {
         };
         (level.internal, level.auth_request) = (false, None);
         level.unguarded = unguarded(&level);
+        unsent(&mut level);
         let Some(Short::Proxy(direct)) = Short::of(&level, &at.path) else { return None };
         Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec(), head: method == "HEAD", room: level.proxy_buffer_size })
     }
@@ -1981,7 +1991,7 @@ mod tests {
     fn a_location_that_does_more_than_ask_is_no_short_check() {
         let taken = |http: &str| check(&built(&format!("{CACHES} limit_req_zone $remote_addr zone=r:1m rate=1r/s; limit_conn_zone $remote_addr zone=c:1m; {http}"))).is_some();
         assert!(taken(&CHECKS.replace("LINES", "internal;")));
-        for lines in ["set $a 1;", "rewrite ^ /x;", "if ($arg_a) { return 403; }", "log_subrequest on;", "limit_req zone=r;", "limit_conn c 1;", "limit_rate 1k;", "limit_except GET { deny all; }", "mirror /m;", "proxy_cache z;", "proxy_store on;",
+        for lines in ["set $a 1;", "rewrite ^ /x;", "if ($arg_a) { return 403; }", "log_subrequest on;", "limit_req zone=r;", "limit_conn c 1;", "slice 1k;", "early_hints $arg_a;", "limit_except GET { deny all; }", "mirror /m;", "proxy_cache z;", "proxy_store on;",
             "allow all;", "auth_basic x;", "set_real_ip_from 1.2.3.4;", "proxy_method POST;", "proxy_method $request_method;", "proxy_set_body x;", "proxy_http_version 1.0;", "proxy_set_header X-A $http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $a;", "proxy_set_header Connection close;"] {
             let set = if lines.ends_with("$a;") { "map $uri $a { default 1; } " } else { "" };
             assert!(!taken(&format!("{set}{}", CHECKS.replace("LINES", lines))), "{lines}");
@@ -2290,11 +2300,24 @@ mod tests {
                 ups.push(listener.local_addr().unwrap());
                 crate::clock::spawn_local(heard_by(name, listener, told.clone(), answer.clone()));
             }
-            for (case, one) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
+            let inherited = [
+                "gzip on; gzip_types a/b; gzip_min_length 0;", "gunzip on;", "charset utf-8; charset_types a/b;", "expires epoch;",
+                "add_header X-A '$uri $upstream_status' always; add_header ETag a; add_header Content-Type a/c; add_header X_B 1;", "add_trailer X-T $uri always;", "sub_filter page $uri; sub_filter_types a/b;",
+                "add_before_body /login; add_after_body /login; addition_types a/b;", "ssi on; ssi_types a/b;", "userid on;", "limit_rate 100k;", "keepalive_disable safari;", "keepalive_timeout 0;", "reset_timedout_connection on;", "post_action /login;", "early_hints 1;",
+            ];
+            let every = inherited.concat();
+            let logs = "access_log DIR/access l; access_log DIR$uri.log combined; access_log DIR/some combined if=$arg_none;";
+            let plain = cases.iter().map(|case| (case, ""));
+            let each = inherited.iter().flat_map(|lines| cases.iter().filter(|case| ["204", "401"].contains(&case.0)).map(|case| (case, *lines)));
+            let all = cases.iter().filter(|case| case.0 == "a check with HEAD" || case.0.as_bytes()[0].is_ascii_digit()).map(|case| (case, &every[..]));
+            for ((case, lines), one) in plain.chain(each).chain(all).flat_map(|case| [(case, true), (case, false)]) {
                 let (name, server, page, check, asked, said, status, passed) = case;
+                let (log, off) = if lines.is_empty() { ("access_log DIR/access l;", "access_log off;") } else { (logs, "") };
+                let known = if lines.is_empty() { "" } else { "Cookie: uid=AAAAAAAAAAAAAAAAAAAAAQ==\r\n" };
+                let name = &format!("{name}, {lines}");
                 let mut both = Vec::new();
                 for asks in [true, false] {
-                    let http = format!("log_format l '{line}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} server {{ server_name s.t; root DIR; access_log DIR/access l; error_log DIR/error info; auth_request_set $user $upstream_http_x_user; auth_request_set $cookie $upstream_http_set_cookie; {server} location /p {{ {page} }} location = /check {{ access_log off; {check} }} {more} }}", ups[0], ups[1]);
+                    let http = format!("log_format l '{line}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} {lines} server {{ server_name s.t; root DIR; {log} error_log DIR/error info; auth_request_set $user $upstream_http_x_user; auth_request_set $cookie $upstream_http_set_cookie; {server} location /p {{ {page} }} location = /check {{ {off} {check} }} {more} }}", ups[0], ups[1]);
                     let http = if one { http.replace("http://c", "http://b") } else { http }.replace("DIR", dir.to_str().unwrap());
                     let config = Arc::new(built(&http));
                     assert!(config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level.check.is_some(), "{name}");
@@ -2307,10 +2330,10 @@ mod tests {
                         let (mut client, server) = ends().await;
                         let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
                         let began = std::time::Instant::now();
-                        client.write_all(format!("GET /p?q=%20a HTTP/1.1\r\nHost: s.t:80\r\n{asked}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+                        client.write_all(format!("GET /p?q=%20a HTTP/1.1\r\nHost: s.t:80\r\n{asked}{known}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
                         let mut got = String::new();
                         tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut got)).await.expect(name).unwrap();
-                        assert!(*name != "delay and a 401" || now == YES || began.elapsed() >= Duration::from_millis(55), "{asks} {:?}", began.elapsed());
+                        assert!(case.0 != "delay and a 401" || now == YES || began.elapsed() >= Duration::from_millis(55), "{asks} {:?}", began.elapsed());
                         drop(client);
                         task.await.unwrap();
                         answers.push(got.split("\r\n").filter(|line| !line.starts_with("Date: ")).map(String::from).collect::<Vec<_>>());
@@ -2331,18 +2354,19 @@ mod tests {
                         let start = heard.iter().find(|h| h.0 == who).map_or(0, |h| h.1);
                         heard.iter_mut().filter(|h| h.0 == who).for_each(|h| h.1 -= start);
                     }
-                    if one && *name == "200 with a body" {
+                    if one && case.0 == "200 with a body" {
                         assert_eq!(heard.iter().map(|h| h.1).collect::<Vec<_>>(), [0, 0, 0, usize::from(!asks)], "{asks}");
                         heard.iter_mut().for_each(|h| h.1 = 0);
                     }
                     both.push((answers, access, errors, heard));
                 }
                 if both[0] != both[1] { wrong.push(format!("{name}, one {one}:\n{:#?}\n{:#?}", both[0], both[1])); }
-                if name.contains("500") { assert!(both[0].2.iter().any(|line| line.contains("auth request unexpected status: 500")), "{name} {both:?}"); }
-                if *name == "a variable for the page" { assert!(both[0].3.last().unwrap().2.contains("\r\nX-User: u\r\n"), "{both:?}"); }
-                if *name == "a variable for the client" { assert!(both[0].0[1].iter().any(|line| line == "Set-Cookie: s=1; Path=/"), "{both:?}"); }
-                if *name == "204" { assert!(both[0].1.lines().last().unwrap().contains("|u|s=1; Path=/|"), "{both:?}"); }
+                if case.0.contains("500") { assert!(both[0].2.iter().any(|line| line.contains("auth request unexpected status: 500")), "{name} {both:?}"); }
+                if case.0 == "a variable for the page" { assert!(both[0].3.last().unwrap().2.contains("\r\nX-User: u\r\n"), "{both:?}"); }
+                if case.0 == "a variable for the client" { assert!(both[0].0[1].iter().any(|line| line == "Set-Cookie: s=1; Path=/"), "{both:?}"); }
+                if case.0 == "204" { assert!(both[0].1.lines().last().unwrap().contains("|u|s=1; Path=/|"), "{both:?}"); }
             }
+            assert!(dir.join("p.log").exists() && !dir.join("check.log").exists());
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         });
         std::fs::remove_dir_all(&dir).unwrap();
