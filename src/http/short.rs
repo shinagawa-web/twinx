@@ -2832,6 +2832,324 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ends { Stays, Closes(Of), Resets(Of), Stops(Of), Halts(Of) }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Of { Check, Page }
+
+    type Acts = &'static [&'static [Act]];
+
+    #[derive(Clone, Copy)]
+    struct Bad { name: &'static str, lines: &'static str, check: Acts, page: Acts, ends: Ends, status: u16, least: u32, again: bool }
+
+    #[derive(Debug, Default)]
+    struct Script { check: Acts, page: Acts, conns: [usize; 2], open: [usize; 2], drops: bool, events: Vec<(&'static str, String)> }
+
+    #[derive(Debug, PartialEq)]
+    struct Ending { answers: Vec<(Vec<String>, bool)>, lines: Vec<String>, errors: Vec<String>, conns: [usize; 2], open: [usize; 2], checks: usize, pages: usize, stats: Vec<[i64; 5]>, busy: usize, held: usize }
+
+    const GIVES: &str = "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 6\r\n\r\npage ID";
+    const REFUSES: &str = "HTTP/1.1 403 No\r\nContent-Length: 2\r\n\r\nno";
+
+    fn states() -> [i64; 5] {
+        use crate::shm::Stat::{Active, Reading, Requests, Waiting, Writing};
+        [Active, Requests, Reading, Writing, Waiting].map(crate::shm::own)
+    }
+
+    fn all_there(answer: &[u8]) -> bool {
+        let Some(at) = answer.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+        let length = super::lines(answer).filter_map(named_line).find(|l| l.0.eq_ignore_ascii_case(b"Content-Length")).map_or(0, |l| std::str::from_utf8(l.1).unwrap().trim().parse::<usize>().unwrap());
+        answer.len() >= at + 4 + length
+    }
+
+    async fn playing(listener: tokio::net::TcpListener, at: usize, script: Rc<RefCell<Script>>) {
+        loop {
+            let (mut conn, script) = (listener.accept().await.unwrap().0, script.clone());
+            script.borrow_mut().conns[at] += 1;
+            script.borrow_mut().open[at] += 1;
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                'asked: loop {
+                    tokio::select! {
+                        read = conn.read_buf(&mut got) => if !matches!(read, Ok(n) if n > 0) { break },
+                        () = async { while !script.borrow().drops || at == 0 { tokio::time::sleep(Duration::from_millis(1)).await; } } => break,
+                    }
+                    if !got.ends_with(b"\r\n\r\n") { continue }
+                    let asked = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                    let id = asked.split("\r\n").find_map(|l| l.strip_prefix("X-Id: ")).unwrap().to_string();
+                    let check = asked.starts_with("GET /validate ");
+                    let acts = {
+                        let mut script = script.borrow_mut();
+                        script.events.push((if check { "check" } else { "page" }, id.clone()));
+                        let acts = if check { &mut script.check } else { &mut script.page };
+                        let (first, rest) = acts.split_first().unwrap();
+                        if !rest.is_empty() { *acts = rest; }
+                        *first
+                    };
+                    let (mut said, mut noted) = (Vec::new(), [false; 2]);
+                    for act in acts {
+                        match *act {
+                            Act::Sends(piece) => {
+                                let piece = piece.replace("ID", &id);
+                                if conn.write_all(piece.as_bytes()).await.is_err() { break 'asked }
+                                said.extend(piece.bytes());
+                                let yes = check && said.starts_with(b"HTTP/1.1 2");
+                                for (i, now) in [yes && said.windows(4).any(|w| w == b"\r\n\r\n"), yes && all_there(&said)].into_iter().enumerate() {
+                                    if now && !std::mem::replace(&mut noted[i], true) { script.borrow_mut().events.push((["head", "whole"][i], id.clone())); }
+                                }
+                            }
+                            Act::Waits(ms) => if tokio::time::timeout(Duration::from_millis(ms), conn.read_buf(&mut got)).await.is_ok() { break 'asked },
+                            Act::Closes => break 'asked,
+                            Act::Resets => { socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap(); break 'asked }
+                        }
+                    }
+                }
+                drop(conn);
+                script.borrow_mut().open[at] -= 1;
+            });
+        }
+    }
+
+    async fn whole_answer(client: &mut TcpStream) -> (Vec<String>, bool) {
+        let (mut got, mut open) = (Vec::new(), true);
+        while open && !all_there(&got) { open = tokio::time::timeout(Duration::from_secs(10), client.read_buf(&mut got)).await.expect("no answer").is_ok_and(|n| n > 0); }
+        let settled = tokio::time::Instant::now() + Duration::from_millis(30);
+        while open && let Ok(read) = tokio::time::timeout_at(settled, client.read_buf(&mut got)).await { open = read.is_ok_and(|n| n > 0); }
+        (undated(&got), open)
+    }
+
+    async fn ending(bad: Bad, one: bool, short: bool) -> (Ending, (u32, u32), Vec<(&'static str, String)>) {
+        let script = Rc::new(RefCell::new(Script { check: &[&[Act::Sends(YES)]], page: &[&[Act::Sends(GIVES)]], ..Script::default() }));
+        let (mut ups, mut backends) = (Vec::new(), Vec::new());
+        for at in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ups.push(listener.local_addr().unwrap().to_string());
+            backends.push(crate::clock::spawn_local(playing(listener, at, script.clone())));
+        }
+        let (access, errors) = (super::super::tests::log_path("ending-access"), super::super::tests::log_path("ending-errors"));
+        let (guard, checker, most) = (kept_out(short), if one { "b" } else { "c" }, if one { 1 } else { 4 });
+        let config = Arc::new(built(&format!("log_format s '$request $status $body_bytes_sent $upstream_status'; error_log {} info; upstream c {{ server {}; keepalive 4; }} upstream b {{ server {}; keepalive {most}; }} server {{ {} location /p {{ {guard} access_log {} s; auth_request /check; auth_request_set $got '<$upstream_http_x_user>'; add_header X-Got $got always; proxy_pass http://b; }} location = /check {{ {guard} proxy_pass http://{checker}/validate; }} }}", errors.display(), ups[0], ups[1], bad.lines, access.display())));
+        let level = &config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level;
+        assert_eq!((level.short.is_some(), level.check.is_some()), (short, short), "{}", bad.name);
+        let up = level.proxy.as_ref().unwrap().upstream.clone();
+        let held = Arc::strong_count(&up);
+        let connect = async || {
+            let (client, server) = ends().await;
+            (client, crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new())))
+        };
+        let (mut client, mut task) = connect().await;
+        let asking = |id: u8| format!("GET /p?{id} HTTP/1.1\r\nHost: a\r\nX-Id: {id}\r\n\r\n");
+        for id in [1, 2] {
+            PASSED.set((0, 0));
+            client.write_all(asking(id).as_bytes()).await.unwrap();
+            let (answer, open) = whole_answer(&mut client).await;
+            assert!(open && answer[0] == "HTTP/1.1 200 OK" && answer.last().unwrap() == &format!("page {id}"), "{answer:?}");
+        }
+        assert_eq!(PASSED.get(), if short { (2, 0) } else { (0, 0) }, "{}", bad.name);
+        if bad.name.contains("meanwhile") {
+            script.borrow_mut().drops = true;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        {
+            let mut script = script.borrow_mut();
+            (script.check, script.page, script.conns, script.drops) = (bad.check, bad.page, [0; 2], false);
+            script.events.clear();
+        }
+        let skipped = [&access, &errors].map(|log| std::fs::read(log).unwrap_or_default().len());
+        PASSED.set((0, 0));
+        let (mut answers, mut stats, mut stopping) = (Vec::new(), Vec::new(), None);
+        client.write_all(asking(3).as_bytes()).await.unwrap();
+        if let Ends::Closes(of) | Ends::Resets(of) | Ends::Stops(of) | Ends::Halts(of) = bad.ends {
+            let begun = if of == Of::Check { "check" } else { "page" };
+            while !script.borrow().events.iter().any(|e| e.0 == begun) { tokio::time::sleep(Duration::from_millis(1)).await; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stats.push(states());
+        }
+        let stays = match bad.ends {
+            Ends::Stays => true,
+            Ends::Closes(_) => false,
+            Ends::Resets(_) => { socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap(); false }
+            Ends::Stops(_) | Ends::Halts(_) => {
+                let limit = Duration::from_millis(if matches!(bad.ends, Ends::Halts(_)) { 50 } else { 5000 });
+                stopping = Some(crate::clock::spawn_local(super::super::shut_down(Vec::new(), Some(limit))));
+                true
+            }
+        };
+        let mut open = false;
+        if stays {
+            let answer = whole_answer(&mut client).await;
+            open = answer.1;
+            answers.push(answer);
+            stats.push(states());
+        }
+        if !open {
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(10), task).await.expect("still served").unwrap();
+            stats.push(states());
+            if stopping.is_none() { (client, task) = connect().await; } else { (client, task) = (ends().await.0, crate::clock::spawn_local(async {})); }
+        }
+        let passed = PASSED.get();
+        match stopping {
+            Some(stopping) => tokio::time::timeout(Duration::from_secs(10), stopping).await.expect("still stopping").unwrap(),
+            None => {
+                script.borrow_mut().check = &[&[Act::Sends(REFUSES)]];
+                script.borrow_mut().page = &[&[Act::Sends(GIVES)]];
+                client.write_all(asking(4).as_bytes()).await.unwrap();
+                let (answer, open) = whole_answer(&mut client).await;
+                assert!(answer[0].starts_with("HTTP/1.1 403 "), "{} {answer:?}", bad.name);
+                answers.push((answer, open));
+            }
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), task).await.expect("still served").unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stats.push(states());
+        let errors = super::super::tests::logged(&errors)[skipped[1]..].lines().map(|l| ups.iter().fold(l["2027/01/02 00:00:00 ".len()..].to_string(), |l, up| l.replace(up, "UP"))).collect();
+        let lines = super::super::tests::logged(&access)[skipped[0]..].lines().map(String::from).collect();
+        let script = script.borrow();
+        let count = |kind: &str| script.events.iter().filter(|e| e.0 == kind && e.1 == "3").count();
+        let told = Ending { answers, lines, errors, conns: script.conns, open: script.open, checks: count("check"), pages: count("page"), stats, busy: super::super::BUSY.get(), held: Arc::strong_count(&up) - held };
+        backends.iter().for_each(|b| b.abort());
+        (told, passed, script.events.clone())
+    }
+
+    fn wrong(bad: &Bad, (told, passed, events): &(Ending, (u32, u32), Vec<(&'static str, String)>), short: bool) -> Option<String> {
+        let before = |at: usize, kind: &str| events[..at].iter().any(|e| e.0 == kind && e.1 == events[at].1);
+        let cut = bad.name.contains("check") && bad.name.contains("body");
+        let early = (0..events.len()).any(|at| events[at].0 == "page" && !before(at, if cut { "head" } else { "whole" }));
+        let leaked = told.answers.iter().flat_map(|a| &a.0).any(|line| line.contains("page") && !events.iter().any(|e| e.0 == "head" && line.contains(&format!("page {}", e.1))));
+        let begun = if short { passed.0 + passed.1 >= bad.least } else { *passed == (0, 0) };
+        let logged = told.lines.first().is_some_and(|l| l.split(' ').nth(3) == Some(&bad.status.to_string()));
+        let left = told.busy != 0 || told.held != 0 || told.stats.last().is_none_or(|s| [s[0], s[2], s[3], s[4]] != [0; 4]);
+        let marks = [(early, "page before yes"), (leaked, "page without yes"), (!begun, "not begun"), (!logged, "another status"), (left, "left behind")];
+        let marks: Vec<_> = marks.into_iter().filter(|m| m.0).map(|m| m.1).collect();
+        (!marks.is_empty()).then(|| marks.join(", "))
+    }
+
+    fn judged(bad: Bad, one: bool, ours: (Ending, (u32, u32), Vec<(&'static str, String)>), mut usual: (Ending, (u32, u32), Vec<(&'static str, String)>)) -> Option<String> {
+        let wrongs = [wrong(&bad, &ours, true), wrong(&bad, &usual, false)];
+        let checks = [ours.0.checks, usual.0.checks];
+        if bad.again { usual.0.checks = ours.0.checks; }
+        (wrongs != [None, None] || ours.0 != usual.0).then(|| format!("{} {:?} one {one} checks {checks:?} {wrongs:?}\n  {ours:?}\n  {usual:?}", bad.name, bad.ends))
+    }
+
+    fn side_by_side(cases: &[Bad], ones: &[bool]) {
+        let differ: Vec<String> = std::thread::scope(|scope| {
+            let each = |bad: Bad, one: bool, short: bool| scope.spawn(move || crate::stream::block_on(ending(bad, one, short)));
+            let all: Vec<_> = cases.iter().flat_map(|bad| ones.iter().map(|one| (*bad, *one))).map(|(bad, one)| (bad, one, each(bad, one, true), each(bad, one, false))).collect();
+            all.into_iter().filter_map(|(bad, one, ours, usual)| judged(bad, one, ours.join().unwrap(), usual.join().unwrap())).collect()
+        });
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    const PLAINLY: Bad = Bad { name: "", lines: "", check: &[&[Act::Sends(YES)]], page: &[&[Act::Sends(GIVES)]], ends: Ends::Stays, status: 200, least: 2, again: false };
+    const IN_TIME: &str = "proxy_read_timeout 300ms;";
+
+    #[test]
+    fn a_check_asked_before_its_page_ends_badly_as_on_the_usual_path() {
+        use Act::{Closes, Resets, Sends, Waits};
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nX-Us";
+        const BODY: &str = "HTTP/1.1 200 OK\r\nX-User: b\r\nContent-Length: 2\r\n\r\no";
+        let _busy = super::super::tests::serving_on();
+        let big: &'static str = format!("HTTP/1.1 200 OK\r\nX-User: b\r\nX-Big: {}\r\nContent-Length: 0\r\n\r\n", "x".repeat(2000)).leak();
+        let long: &'static str = format!("HTTP/1.1 200 OK\r\nX-User: b\r\nContent-Length: 3000\r\n\r\n{}", "y".repeat(3000)).leak();
+        let (big, long): (Acts, Acts) = (vec![&*vec![Sends(big)].leak()].leak(), vec![&*vec![Sends(long)].leak()].leak());
+        let of = |name, lines, check, status| Bad { name, lines, check, status, least: 1, ..PLAINLY };
+        side_by_side(&[
+            of("check closes", "", &[&[Closes]], 500),
+            of("check resets", "", &[&[Resets]], 500),
+            of("check closes once", "", &[&[Closes], &[Sends(YES)]], 200),
+            of("check resets once", "", &[&[Resets], &[Sends(YES)]], 200),
+            of("check closes once, then no", "", &[&[Closes], &[Sends(REFUSES)]], 403),
+            of("check closes in the head", "", &[&[Sends(HEAD), Waits(30), Closes]], 500),
+            of("check resets in the head", "", &[&[Sends(HEAD), Waits(30), Resets]], 500),
+            of("check closes in the body", "", &[&[Sends(BODY), Waits(30), Closes]], 200),
+            of("check resets in the body", "", &[&[Sends(BODY), Waits(30), Resets]], 200),
+            of("check too late", IN_TIME, &[&[Waits(900)]], 500),
+            of("check says yes too late", IN_TIME, &[&[Waits(450), Sends(YES)]], 500),
+            of("check too late in the head", IN_TIME, &[&[Sends(HEAD), Waits(900)]], 500),
+            of("check too late in the body", IN_TIME, &[&[Sends(BODY), Waits(900)]], 200),
+            of("check answers after 50 ms", "", &[&[Waits(50), Sends(YES)]], 200),
+            of("check in two pieces", "", &[&[Sends("HTTP/1.1 204 No Con"), Waits(50), Sends("tent\r\nX-User: b\r\n\r\n")]], 200),
+            of("check refuses in two pieces", "", &[&[Sends("HTTP/1.1 403 N"), Waits(50), Sends("o\r\nContent-Length: 0\r\n\r\n")]], 403),
+            of("check refuses", "", &[&[Sends(REFUSES)]], 403),
+            of("check head over the buffer", "proxy_buffer_size 1k;", big, 500),
+            of("check answer over the buffer", "proxy_buffer_size 1k;", long, 200),
+        ], &[false, true]);
+    }
+
+    #[test]
+    fn a_page_asked_after_its_check_ends_badly_as_on_the_usual_path() {
+        use Act::{Closes, Resets, Sends, Waits};
+        const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Ty";
+        const BODY: &str = "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 9\r\n\r\npage ID";
+        let _busy = super::super::tests::serving_on();
+        let big: &'static str = format!("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nX-Big: {}\r\nContent-Length: 6\r\n\r\npage ID", "x".repeat(2000)).leak();
+        let long: &'static str = format!("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 3006\r\n\r\npage ID{}", "y".repeat(3000)).leak();
+        let (big, long): (Acts, Acts) = (vec![&*vec![Sends(big)].leak()].leak(), vec![&*vec![Sends(long)].leak()].leak());
+        let of = |name, lines, page, status| Bad { name, lines, page, status, again: true, ..PLAINLY };
+        side_by_side(&[
+            of("page closes once", "", &[&[Closes], &[Sends(GIVES)]], 200),
+            of("page resets once", "", &[&[Resets], &[Sends(GIVES)]], 200),
+            of("page closes in the body", "", &[&[Sends(BODY), Waits(30), Closes]], 200),
+            of("page resets in the body", "", &[&[Sends(BODY), Waits(30), Resets]], 200),
+            of("page too late", IN_TIME, &[&[Waits(900)]], 504),
+            of("page too late in the head", IN_TIME, &[&[Sends(HEAD), Waits(900)]], 504),
+            of("page too late in the body", IN_TIME, &[&[Sends(BODY), Waits(900)]], 200),
+            Bad { again: false, ..of("page answers after 50 ms", "", &[&[Waits(50), Sends(GIVES)]], 200) },
+            of("page head over the buffer", "proxy_buffer_size 1k;", big, 502),
+        ], &[false, true]);
+        side_by_side(&[
+            of("page closes", "", &[&[Closes]], 502),
+            of("page resets", "", &[&[Resets]], 502),
+            of("page closes in the head", "", &[&[Sends(HEAD), Waits(30), Closes]], 502),
+            of("page resets in the head", "", &[&[Sends(HEAD), Waits(30), Resets]], 502),
+            of("page answer over the buffer", "proxy_buffer_size 1k;", long, 200),
+            Bad { least: 1, ..of("page connection closed meanwhile", "", &[&[Sends(GIVES)]], 200) },
+        ], &[false]);
+    }
+
+    #[test]
+    fn a_client_that_leaves_a_check_or_its_page_leaves_nothing_behind() {
+        use Act::{Sends, Waits};
+        let _busy = super::super::tests::serving_on();
+        let mut cases = Vec::new();
+        for ends in [Ends::Closes, Ends::Resets] {
+            let of = |name, of, check, page, status, least| Bad { name, lines: IN_TIME, check, page, ends: ends(of), status, least, again: status == 499 };
+            cases.push(of("leaves the check", Of::Check, &[&[Waits(150), Sends(YES)]], PLAINLY.page, 499, 1));
+            cases.push(of("leaves the check, which refuses", Of::Check, &[&[Waits(150), Sends(REFUSES)]], PLAINLY.page, 403, 1));
+            cases.push(of("leaves the check, which never answers", Of::Check, &[&[Waits(900)]], PLAINLY.page, 500, 1));
+            cases.push(of("leaves the page", Of::Page, PLAINLY.check, &[&[Waits(150), Sends(GIVES)]], 499, 2));
+            cases.push(of("leaves the page, which never answers", Of::Page, PLAINLY.check, &[&[Waits(900)]], 499, 2));
+        }
+        side_by_side(&cases, &[false, true]);
+    }
+
+    #[test]
+    fn a_server_that_stops_while_a_check_is_asked_before_its_page_ends_as_on_the_usual_path_in_its_own_process() {
+        use Act::{Sends, Waits};
+        let _alone = super::super::tests::alone();
+        let mut differ = Vec::new();
+        const CASES: [(&str, Ends, Acts, u16); 3] = [
+            ("stops at the check, which refuses", Ends::Stops(Of::Check), &[&[Waits(150), Sends(REFUSES)]], 403),
+            ("stops at the check, which closes", Ends::Stops(Of::Check), &[&[Waits(150), Act::Closes]], 500),
+            ("halts at the check", Ends::Halts(Of::Check), &[&[Waits(900)]], 500),
+        ];
+        for (name, ends, check, status) in CASES {
+            let bad = Bad { name, check, ends, status, least: 1, ..PLAINLY };
+            for one in [false, true] {
+                let [ours, usual] = [true, false].map(|short| {
+                    super::super::SHUTTING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    super::super::HALTED.store(false, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::spawn(move || crate::stream::block_on(ending(bad, one, short))).join().unwrap()
+                });
+                differ.extend(judged(bad, one, ours, usual));
+            }
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
     fn ended(mut frames: &[u8]) -> bool {
         while let [a, b, c, kind, flags, _, _, _, stream, rest @ ..] = frames {
             if *stream == 1 && (*kind < 2 && flags & 1 != 0 || *kind == 3) { return true }
