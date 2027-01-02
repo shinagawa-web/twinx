@@ -40,7 +40,7 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
 
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
@@ -336,7 +336,7 @@ impl Direct {
     fn of(level: &Level) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
-        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && level.add_header.is_empty() && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
+        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && !level.proxy_h2 && level.proxy_http_11
             && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
             && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
@@ -368,7 +368,7 @@ impl Direct {
         if !named().any(|name| name.eq_ignore_ascii_case("host")) { text_on(&mut set, &host); }
         let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
         let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
-        Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into() })
+        Some(Direct { up: up.clone(), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
     }
 
     fn given(&self, (host, host_line, target): (&str, &[u8], &[u8]), (peer, tls): (&SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
@@ -487,7 +487,7 @@ impl Direct {
         for (name, value) in lines(&answer[OK_LINE.len()..]).filter_map(named_line) {
             if self.passes(passed_once(name), name) { join(to, &[name, b": ", value, b"\r\n"]); }
         }
-        join(to, &[b"\r\n"]);
+        join(to, &[&self.added]);
         Some(answer.len() - body.len())
     }
 
@@ -495,6 +495,7 @@ impl Direct {
         let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(16);
         fields.resize(4, (b"", b""));
         let (ctype, length, body) = Self::checked(answer, |known, name, value| if self.passes(known, name) { fields.push((name, value)) })?;
+        fields.extend(lines(&self.added).filter_map(|line| Some((&line[..line.iter().position(|&c| c == b':')?], line))).map(|(name, line)| (name, &line[name.len() + 2..])));
         let mut head = 0;
         crate::clock::date_line(|date| {
             let mut fields = fields;
@@ -1483,13 +1484,14 @@ mod tests {
     fn a_location_that_only_passes_the_request_on_is_short() {
         for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;", "access_log /dev/null;", "proxy_hide_header X-A;",
             "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Upgrade '';", "proxy_set_header X-A '$remote_addr $scheme'; proxy_set_header X-B $proxy_add_x_forwarded_for;",
+            "add_header X-A 1;", "add_header X-A '' always; add_header X-A 2 always;",
             "proxy_set_header Host $http_host;", "proxy_set_header X-A $request_uri;", "proxy_set_header X-A $request_method;", "proxy_set_header X-A $scheme://$http_host$request_uri;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
         for lines in [
             "proxy_set_header X-A $http_a;", "proxy_set_header X-A $request_uri$http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $request;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
-            "proxy_buffering off;", "add_header X-A 1;", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
+            "proxy_buffering off;", "add_header X-A $uri;", "add_header X-A 1; add_header X-B $upstream_status always;", "add_header ETag 1;", "add_header Last-Modified '';", "add_header Content-Type a/b;", "add_header Connection close;", "add_header Server a;", "add_header Location /a;", "add_header X_A 1;", "add_header X-A 'a\tb';", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
             "proxy_cache z;", "proxy_http_version 2;",
         ] {
             assert!(!taken(&format!("{CACHES} {}", PASSES.replace("LINES", lines)), ASKED), "{lines}");
@@ -2514,6 +2516,99 @@ mod tests {
             assert_eq!(undated(log("short.error")), undated(log("usual.error")));
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn added_headers_of_a_passed_answer_are_those_of_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let log = std::env::temp_dir().join(format!("twinx-short-added-{}", std::process::id()));
+        let answer = ANSWER.replace("X-One: 1\r\n", "X-One: 1\r\nCache-Control: private\r\nExpires: 0\r\n");
+        let cases = [
+            ("", "add_header X-A 1;", "X-A: 1|"),
+            ("", "add_header X-B 'b  c; d: e'; add_header X-A 1 always; add_header x-c \"\u{e9}\";", "X-B: b  c; d: e|X-A: 1|x-c: \u{e9}|"),
+            ("", "add_header X-A ''; add_header X-B '' always;", ""),
+            ("", "add_header X-A ' '; add_header X-B ' b ' always;", "X-A:  |X-B:  b |"),
+            ("", "add_header X-A 2; add_header X-B ''; add_header X-A 1 always; add_header x-a 2;", "X-A: 2|X-A: 1|x-a: 2|"),
+            ("", "add_header X-One 3; add_header Cache-Control no-store; add_header Expires 1 always;", "X-One: 3|Cache-Control: no-store|Expires: 1|"),
+            ("", "proxy_hide_header X-One; add_header X-One 3;", "X-One: 3|"),
+            ("", "add_header Upgrade h2c; add_header Trailer x; add_header Proxy-Connection a; add_header X-Accel-Expires 1; add_header Refresh 1; add_header X-Pad 1; add_header Status 1; add_header TE trailers;", "Upgrade: h2c|Trailer: x|Proxy-Connection: a|X-Accel-Expires: 1|Refresh: 1|X-Pad: 1|Status: 1|TE: trailers|"),
+            ("add_header X-S s; add_header X-T t always;", "", "X-S: s|X-T: t|"),
+            ("add_header X-S s; add_header X-T t always;", "add_header X-A 1;", "X-A: 1|"),
+            ("add_header X-S s;", "add_header_inherit merge; add_header X-A 1;", "X-A: 1|X-S: s|"),
+            ("add_header X-S s;", "add_header_inherit off;", ""),
+            ("server_tokens off; keepalive_timeout 5 9; add_header X-S s;", "", "X-S: s|"),
+        ];
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up = listener.local_addr().unwrap();
+            let sent = answer.clone();
+            let _backend = crate::clock::spawn_local(async move {
+                loop {
+                    let (mut conn, sent) = (listener.accept().await.unwrap().0, sent.clone());
+                    crate::clock::spawn_local(async move {
+                        let mut got = Vec::new();
+                        while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                            if !got.ends_with(b"\r\n\r\n") { continue }
+                            got.clear();
+                            conn.write_all(sent.as_bytes()).await.unwrap();
+                        }
+                    });
+                }
+            });
+            for (outer, lines, want) in cases {
+                for h2 in [false, true] {
+                    let mut seen = Vec::new();
+                    for short in [false, true] {
+                        let told = format!("{outer} {lines} h2={h2} short={short}");
+                        let also = if short { "" } else { "allow all;" };
+                        let http = format!("log_format l '$status $bytes_sent $body_bytes_sent $upstream_status $upstream_bytes_received'; {}", PASSES.replace("server {", &format!("server {{ http2 on; access_log {} l; {outer}", log.display())).replace("LINES", &format!("{also} {lines}")).replace("127.0.0.1:9", &up.to_string()));
+                        let _ = std::fs::remove_file(&log);
+                        let config = Arc::new(built(&http));
+                        assert_eq!(config.servers[0].locations[0].level.short.is_some(), short, "{told}");
+                        let (mut client, server) = ends().await;
+                        let task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                        if h2 { client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0]].concat()).await.unwrap(); }
+                        PASSED.set((0, 0));
+                        let (mut heads, wait) = (Vec::new(), Duration::from_secs(5));
+                        for stream in [1, 3, 5] {
+                            if h2 {
+                                let mut frame = headers_frame(&[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")]);
+                                frame[8] = stream;
+                                client.write_all(&frame).await.unwrap();
+                                let (mut fields, mut body) = (Vec::new(), Vec::new());
+                                loop {
+                                    let mut head = [0; 9];
+                                    tokio::time::timeout(wait, client.read_exact(&mut head)).await.expect(&told).unwrap();
+                                    let mut frame = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+                                    client.read_exact(&mut frame).await.unwrap();
+                                    match head[3] { 0 => body.extend(frame), 1 => fields.extend(crate::h2::block_fields(&frame)), 3 | 7 => panic!("{told}"), _ => continue }
+                                    if head[4] & 1 != 0 { break }
+                                }
+                                assert_eq!(body, b"ok", "{told}");
+                                fields.iter_mut().filter(|f| f.0 == b"date").for_each(|f| f.1 = vec![b'x'; f.1.len()]);
+                                heads.push(fields);
+                            } else {
+                                client.write_all(ASKED.as_bytes()).await.unwrap();
+                                let mut got = Vec::new();
+                                while !got.ends_with(b"\r\n\r\nok") { assert!(tokio::time::timeout(wait, client.read_buf(&mut got)).await.expect(&told).unwrap() > 0, "{told}"); }
+                                let text = String::from_utf8(got).unwrap();
+                                let after = want.replace('|', "\r\n");
+                                assert!(text.ends_with(&format!("{after}\r\nok")), "{told} {text}");
+                                heads.push(text.split("\r\n").map(|l| if l.starts_with("Date: ") { (b"date".to_vec(), vec![b'x'; l.len()]) } else { (l.as_bytes().to_vec(), Vec::new()) }).collect());
+                            }
+                        }
+                        assert_eq!(PASSED.get(), if short { (2, 0) } else { (0, 0) }, "{told}");
+                        drop(client);
+                        task.await.unwrap();
+                        let logged = std::fs::read_to_string(&log).unwrap();
+                        assert_eq!(logged.lines().count(), 3, "{told}");
+                        seen.push((heads, logged));
+                    }
+                    assert_eq!(seen[1], seen[0], "{outer} {lines} h2={h2}");
+                }
+            }
+        });
+        std::fs::remove_file(&log).unwrap();
     }
 
     async fn over_tls(config: &Arc<Config>, name: &str, (client, server): (TcpStream, TcpStream)) -> (Stream, tokio::task::JoinHandle<()>) {
