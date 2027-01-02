@@ -383,10 +383,34 @@ impl Buffers {
         self.full.iter().scan(0, |end, b| { *end += b.1; Some(*end) }).take_while(|&end| end <= upto).last().unwrap_or(0)
     }
 
+    pub fn parts(&self, ends: &mut [usize]) -> usize {
+        let Some(s) = self.sizes else { return 0 };
+        let (mut busy, mut end, mut n) = (0, 0, 0);
+        for &(size, data) in &self.full {
+            if busy > 0 && busy + size > s.busy {
+                n += 1;
+                busy = 0;
+            }
+            if n == ends.len() { return n }
+            busy += size;
+            end += data;
+            ends[n] = end;
+        }
+        n + usize::from(busy > 0)
+    }
+
     pub fn written(&mut self, end: usize) {
-        let n = self.leave(end);
-        self.data.drain(..end);
-        for (i, b) in self.full.drain(..n).enumerate() { self.free.insert(i + usize::from(self.held > 0), b.0); }
+        self.written_parts(&[end]);
+    }
+
+    pub fn written_parts(&mut self, ends: &[usize]) {
+        let mut from = 0;
+        for &end in ends {
+            let n = self.leave(end - from);
+            for (i, b) in self.full.drain(..n).enumerate() { self.free.insert(i + usize::from(self.held > 0), b.0); }
+            from = end;
+        }
+        self.data.drain(..from);
         self.fill();
     }
 
@@ -741,6 +765,36 @@ mod tests {
         assert!(lent == x[..9000] && b.ready == 0);
         b.returned();
         assert_eq!(b.room(), usize::MAX);
+    }
+
+    #[test]
+    fn parts_written_together_are_those_written_one_by_one() {
+        let x: Vec<u8> = (0..60000).map(|i| (i % 251) as u8).collect();
+        for sizes in [SIZES, Sizes { first: 1000, count: 5, size: 300, busy: 700 }, Sizes { first: 200, count: 9, size: 1000, busy: 1000 }] {
+            for came in [1, 103, 104, 105, 904, 1204, 1205, 2104, 5000, 9200] {
+                for most in [1, 2, 3, 16] {
+                    let [mut one, mut all] = [(); 2].map(|()| buffers(Body::new(None, false), Some(sizes), 96));
+                    for from in [0, came, 2 * came] {
+                        for b in [&mut one, &mut all] {
+                            let n = b.room().min(came);
+                            b.take(&x[from..from + n]);
+                        }
+                        let mut ends = [0; 16];
+                        let n = all.parts(&mut ends[..most]);
+                        let mut at = 0;
+                        for &end in &ends[..n] {
+                            assert_eq!(one.part(false), end - at);
+                            one.written(end - at);
+                            at = end;
+                        }
+                        assert!(n == most || one.ready == 0);
+                        all.written_parts(&ends[..n]);
+                        assert!(one.data == all.data);
+                        assert_eq!((one.ready, one.held, one.room, &one.free, &one.full), (all.ready, all.held, all.room, &all.free, &all.full));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
