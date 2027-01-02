@@ -2915,9 +2915,7 @@ mod tests {
                     drop(client);
                     task.await.unwrap();
                     let wanted = match case.passed { _ if !short => (0, 0), _ if case.name == "two in one packet" => (2, 0), (2, 0) if logs && !silent => (1, 0), (1, 1) if logs => (1, 0), passed => passed };
-                    let missed = wanted == (1, 1);
-                    let right = if missed { went.0 > 0 && went.1 == 1 } else { went == wanted };
-                    if !right || !given[1][0].starts_with(&format!("HTTP/1.1 {} ", case.status)) { wrong.push(format!("{name}, short {short}: {went:?} and not {wanted:?}, {:?}", given[1][0])); }
+                    if went != wanted || !given[1][0].starts_with(&format!("HTTP/1.1 {} ", case.status)) { wrong.push(format!("{name}, short {short}: {went:?} and not {wanted:?}, {:?}", given[1][0])); }
                     let access = std::fs::read(dir.join("access")).unwrap().escape_ascii().to_string();
                     assert_eq!(access.matches("\\n").count(), if silent { 0 } else { given.len() }, "{name} {access}");
                     let error = String::from_utf8_lossy(&std::fs::read(dir.join("error")).unwrap()).into_owned();
@@ -2926,9 +2924,7 @@ mod tests {
                         let rest = rest.split_once(": ").unwrap().1;
                         format!("{level} {}", if rest.starts_with('*') { rest.split_once(' ').unwrap().1 } else { rest })
                     }).collect();
-                    let mut heard = told.take();
-                    if case.passed == (1, 1) { heard.dedup(); heard.sort(); heard.dedup(); }
-                    both.push((given, access, errors, heard));
+                    both.push((given, access, errors, told.take()));
                 }
                 let (given, _, _, heard) = &both[0];
                 if case.name == "one value, added" { for line in ["X-User: u", "X-Always: u", "X-Around: <u>", "X-Around-Always: a u b", "X-Fixed: 1"] { assert!(given[1].iter().any(|l| l == &format!("{line}\\r")), "{line} {given:?}"); } }
@@ -3174,7 +3170,7 @@ mod tests {
     type Acts = &'static [&'static [Act]];
 
     #[derive(Clone, Copy)]
-    struct Bad { name: &'static str, lines: &'static str, check: Acts, page: Acts, ends: Ends, status: u16, least: u32, again: bool }
+    struct Bad { name: &'static str, lines: &'static str, check: Acts, page: Acts, ends: Ends, status: u16, least: u32 }
 
     #[derive(Debug, Default)]
     struct Script { check: Acts, page: Acts, conns: [usize; 2], open: [usize; 2], drops: bool, events: Vec<(&'static str, String)> }
@@ -3360,10 +3356,9 @@ mod tests {
         (!marks.is_empty()).then(|| marks.join(", "))
     }
 
-    fn judged(bad: Bad, one: bool, ours: (Ending, (u32, u32), Vec<(&'static str, String)>), mut usual: (Ending, (u32, u32), Vec<(&'static str, String)>)) -> Option<String> {
+    fn judged(bad: Bad, one: bool, ours: (Ending, (u32, u32), Vec<(&'static str, String)>), usual: (Ending, (u32, u32), Vec<(&'static str, String)>)) -> Option<String> {
         let wrongs = [wrong(&bad, &ours, true), wrong(&bad, &usual, false)];
         let checks = [ours.0.checks, usual.0.checks];
-        if bad.again { usual.0.checks = ours.0.checks; }
         (wrongs != [None, None] || ours.0 != usual.0).then(|| format!("{} {:?} one {one} checks {checks:?} {wrongs:?}\n  {ours:?}\n  {usual:?}", bad.name, bad.ends))
     }
 
@@ -3376,7 +3371,7 @@ mod tests {
         assert!(differ.is_empty(), "{}", differ.join("\n"));
     }
 
-    const PLAINLY: Bad = Bad { name: "", lines: "", check: &[&[Act::Sends(YES)]], page: &[&[Act::Sends(GIVES)]], ends: Ends::Stays, status: 200, least: 2, again: false };
+    const PLAINLY: Bad = Bad { name: "", lines: "", check: &[&[Act::Sends(YES)]], page: &[&[Act::Sends(GIVES)]], ends: Ends::Stays, status: 200, least: 2 };
     const IN_TIME: &str = "proxy_read_timeout 300ms;";
 
     #[test]
@@ -3421,7 +3416,7 @@ mod tests {
         let big: &'static str = format!("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nX-Big: {}\r\nContent-Length: 6\r\n\r\npage ID", "x".repeat(2000)).leak();
         let long: &'static str = format!("HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 3006\r\n\r\npage ID{}", "y".repeat(3000)).leak();
         let (big, long): (Acts, Acts) = (vec![&*vec![Sends(big)].leak()].leak(), vec![&*vec![Sends(long)].leak()].leak());
-        let of = |name, lines, page, status| Bad { name, lines, page, status, again: true, ..PLAINLY };
+        let of = |name, lines, page, status| Bad { name, lines, page, status, ..PLAINLY };
         side_by_side(&[
             of("page closes once", "", &[&[Closes], &[Sends(GIVES)]], 200),
             of("page resets once", "", &[&[Resets], &[Sends(GIVES)]], 200),
@@ -3430,17 +3425,15 @@ mod tests {
             of("page too late", IN_TIME, &[&[Waits(900)]], 504),
             of("page too late in the head", IN_TIME, &[&[Sends(HEAD), Waits(900)]], 504),
             of("page too late in the body", IN_TIME, &[&[Sends(BODY), Waits(900)]], 200),
-            Bad { again: false, ..of("page answers after 50 ms", "", &[&[Waits(50), Sends(GIVES)]], 200) },
+            of("page answers after 50 ms", "", &[&[Waits(50), Sends(GIVES)]], 200),
             of("page head over the buffer", "proxy_buffer_size 1k;", big, 502),
-        ], &[false, true]);
-        side_by_side(&[
             of("page closes", "", &[&[Closes]], 502),
             of("page resets", "", &[&[Resets]], 502),
             of("page closes in the head", "", &[&[Sends(HEAD), Waits(30), Closes]], 502),
             of("page resets in the head", "", &[&[Sends(HEAD), Waits(30), Resets]], 502),
             of("page answer over the buffer", "proxy_buffer_size 1k;", long, 200),
-            Bad { least: 1, ..of("page connection closed meanwhile", "", &[&[Sends(GIVES)]], 200) },
-        ], &[false]);
+        ], &[false, true]);
+        side_by_side(&[Bad { least: 1, ..of("page connection closed meanwhile", "", &[&[Sends(GIVES)]], 200) }], &[false]);
     }
 
     #[test]
@@ -3449,7 +3442,7 @@ mod tests {
         let _busy = super::super::tests::serving_on();
         let mut cases = Vec::new();
         for ends in [Ends::Closes, Ends::Resets] {
-            let of = |name, of, check, page, status, least| Bad { name, lines: IN_TIME, check, page, ends: ends(of), status, least, again: status == 499 };
+            let of = |name, of, check, page, status, least| Bad { name, lines: IN_TIME, check, page, ends: ends(of), status, least };
             cases.push(of("leaves the check", Of::Check, &[&[Waits(150), Sends(YES)]], PLAINLY.page, 499, 1));
             cases.push(of("leaves the check, which refuses", Of::Check, &[&[Waits(150), Sends(REFUSES)]], PLAINLY.page, 403, 1));
             cases.push(of("leaves the check, which never answers", Of::Check, &[&[Waits(900)]], PLAINLY.page, 500, 1));
@@ -3464,13 +3457,16 @@ mod tests {
         use Act::{Sends, Waits};
         let _alone = super::super::tests::alone();
         let mut differ = Vec::new();
-        const CASES: [(&str, Ends, Acts, u16); 3] = [
-            ("stops at the check, which refuses", Ends::Stops(Of::Check), &[&[Waits(150), Sends(REFUSES)]], 403),
-            ("stops at the check, which closes", Ends::Stops(Of::Check), &[&[Waits(150), Act::Closes]], 500),
-            ("halts at the check", Ends::Halts(Of::Check), &[&[Waits(900)]], 500),
+        const CASES: [(&str, Ends, Acts, Acts, u16, u32); 6] = [
+            ("stops at the check, which refuses", Ends::Stops(Of::Check), &[&[Waits(150), Sends(REFUSES)]], PLAINLY.page, 403, 1),
+            ("stops at the check, which closes", Ends::Stops(Of::Check), &[&[Waits(150), Act::Closes]], PLAINLY.page, 500, 1),
+            ("halts at the check", Ends::Halts(Of::Check), &[&[Waits(900)]], PLAINLY.page, 500, 1),
+            ("stops at the check, which says yes", Ends::Stops(Of::Check), &[&[Waits(150), Sends(YES)]], PLAINLY.page, 200, 1),
+            ("stops at the page", Ends::Stops(Of::Page), PLAINLY.check, &[&[Waits(150), Sends(GIVES)]], 200, 2),
+            ("halts at the page", Ends::Halts(Of::Page), PLAINLY.check, &[&[Waits(900)]], 499, 2),
         ];
-        for (name, ends, check, status) in CASES {
-            let bad = Bad { name, check, ends, status, least: 1, ..PLAINLY };
+        for (name, ends, check, page, status, least) in CASES {
+            let bad = Bad { name, check, page, ends, status, least, ..PLAINLY };
             for one in [false, true] {
                 let [ours, usual] = [true, false].map(|short| {
                     super::super::SHUTTING.store(false, std::sync::atomic::Ordering::SeqCst);
