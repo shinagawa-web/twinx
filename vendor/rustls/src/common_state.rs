@@ -16,8 +16,8 @@ use crate::msgs::enums::{AlertLevel, KeyUpdateRequest};
 use crate::msgs::fragmenter::MessageFragmenter;
 use crate::msgs::handshake::{CertificateChain, HandshakeMessagePayload, ProtocolName};
 use crate::msgs::message::{
-    Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage, OutboundPlainMessage,
-    PlainMessage,
+    HEADER_SIZE, Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage,
+    OutboundPlainMessage, PlainMessage, PrefixedPayload,
 };
 use crate::record_layer::PreEncryptAction;
 use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
@@ -816,6 +816,32 @@ impl CommonState {
 
 #[cfg(feature = "std")]
 impl CommonState {
+    /// twinx patch: see `ConnectionCommon::in_place`.
+    pub(crate) fn in_place(&self, len: usize) -> Option<(usize, usize, usize)> {
+        let ready = matches!(self.protocol, Protocol::Tcp)
+            && self.negotiated_version == Some(ProtocolVersion::TLSv1_3)
+            && !self.is_handshaking()
+            && self.record_layer.is_encrypting()
+            && !self.write_failed
+            && self.sendable_tls.apply_limit(len) == len;
+        let tail = self.record_layer.in_place_room().filter(|_| ready)?;
+        Some((HEADER_SIZE, self.message_fragmenter.max_fragment_len(), tail))
+    }
+
+    /// twinx patch: whether the current keys may encrypt `records` more records and, after
+    /// them, a key update.
+    pub(crate) fn keys_last_for(&self, records: usize) -> bool {
+        self.record_layer.pre_encrypt_action(records as u64) == PreEncryptAction::Nothing
+    }
+
+    /// twinx patch: encrypt `record` where it is and queue it.
+    pub(crate) fn send_in_place(&mut self, record: Vec<u8>) {
+        let em = self
+            .record_layer
+            .encrypt_in_place(PrefixedPayload::from_record(record));
+        self.queue_tls_message(em);
+    }
+
     /// Send plaintext application data, fragmenting and
     /// encrypting it as it goes out.
     ///

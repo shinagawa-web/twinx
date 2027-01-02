@@ -1,4 +1,6 @@
 use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::mem;
 use core::ops::{Deref, DerefMut, Range};
@@ -601,6 +603,52 @@ impl<Data> ConnectionCommon<Data> {
     /// Returns an object that allows writing plaintext.
     pub fn writer(&mut self) -> Writer<'_> {
         Writer::new(self)
+    }
+
+    /// twinx patch: how records for `write_in_place` are laid out, or `None` if it would refuse
+    /// `len` bytes of application data now.
+    ///
+    /// The bytes before the data, the most bytes of data, and the spare capacity after them.
+    pub fn in_place(&self, len: usize) -> Option<(usize, usize, usize)> {
+        self.core.state.as_ref().ok()?;
+        self.core.common_state.in_place(len)
+    }
+
+    /// twinx patch: encrypt application data in the buffers it is in, one record each, and
+    /// queue them for [`Self::write_tls`].
+    ///
+    /// Returns `false`, with none of them encrypted, if one is not laid out as
+    /// [`Self::in_place`] says or the connection cannot take them all.
+    pub fn write_in_place(&mut self, records: Vec<Vec<u8>>) -> bool {
+        let len = records.iter().map(Vec::len).sum::<usize>();
+        let Some((head, most, tail)) = self
+            .in_place(0)
+            .filter(|(head, ..)| self.in_place(len.saturating_sub(head * records.len())).is_some())
+        else {
+            return false;
+        };
+        let fits = |r: &Vec<u8>| {
+            r.len() > head && r.len() - head <= most && r.capacity() - r.len() >= tail
+        };
+        if !records.iter().all(fits) {
+            return false;
+        }
+
+        let common = &mut self.core.common_state;
+        if !common.keys_last_for(records.len()) && common.record_layer.write_seq() > 0 {
+            common.refresh_traffic_keys_pending = true;
+            if !self.core.maybe_refresh_traffic_keys() {
+                return false;
+            }
+        }
+        let common = &mut self.core.common_state;
+        if !common.keys_last_for(records.len()) {
+            return false;
+        }
+        for record in records {
+            common.send_in_place(record);
+        }
+        true
     }
 
     /// This function uses `io` to complete any outstanding IO for

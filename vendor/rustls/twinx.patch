@@ -1,3 +1,141 @@
+diff --git a/src/common_state.rs b/src/common_state.rs
+index 304c6f5..7133402 100644
+--- a/src/common_state.rs
++++ b/src/common_state.rs
+@@ -16,8 +16,8 @@ use crate::msgs::enums::{AlertLevel, KeyUpdateRequest};
+ use crate::msgs::fragmenter::MessageFragmenter;
+ use crate::msgs::handshake::{CertificateChain, HandshakeMessagePayload, ProtocolName};
+ use crate::msgs::message::{
+-    Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage, OutboundPlainMessage,
+-    PlainMessage,
++    HEADER_SIZE, Message, MessagePayload, OutboundChunks, OutboundOpaqueMessage,
++    OutboundPlainMessage, PlainMessage, PrefixedPayload,
+ };
+ use crate::record_layer::PreEncryptAction;
+ use crate::suites::{PartiallyExtractedSecrets, SupportedCipherSuite};
+@@ -816,6 +816,32 @@ impl CommonState {
+ 
+ #[cfg(feature = "std")]
+ impl CommonState {
++    /// twinx patch: see `ConnectionCommon::in_place`.
++    pub(crate) fn in_place(&self, len: usize) -> Option<(usize, usize, usize)> {
++        let ready = matches!(self.protocol, Protocol::Tcp)
++            && self.negotiated_version == Some(ProtocolVersion::TLSv1_3)
++            && !self.is_handshaking()
++            && self.record_layer.is_encrypting()
++            && !self.write_failed
++            && self.sendable_tls.apply_limit(len) == len;
++        let tail = self.record_layer.in_place_room().filter(|_| ready)?;
++        Some((HEADER_SIZE, self.message_fragmenter.max_fragment_len(), tail))
++    }
++
++    /// twinx patch: whether the current keys may encrypt `records` more records and, after
++    /// them, a key update.
++    pub(crate) fn keys_last_for(&self, records: usize) -> bool {
++        self.record_layer.pre_encrypt_action(records as u64) == PreEncryptAction::Nothing
++    }
++
++    /// twinx patch: encrypt `record` where it is and queue it.
++    pub(crate) fn send_in_place(&mut self, record: Vec<u8>) {
++        let em = self
++            .record_layer
++            .encrypt_in_place(PrefixedPayload::from_record(record));
++        self.queue_tls_message(em);
++    }
++
+     /// Send plaintext application data, fragmenting and
+     /// encrypting it as it goes out.
+     ///
+diff --git a/src/conn.rs b/src/conn.rs
+index 2487900..323fd8b 100644
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -1,4 +1,6 @@
+ use alloc::boxed::Box;
++#[cfg(feature = "std")]
++use alloc::vec::Vec;
+ use core::fmt::Debug;
+ use core::mem;
+ use core::ops::{Deref, DerefMut, Range};
+@@ -603,6 +605,52 @@ impl<Data> ConnectionCommon<Data> {
+         Writer::new(self)
+     }
+ 
++    /// twinx patch: how records for `write_in_place` are laid out, or `None` if it would refuse
++    /// `len` bytes of application data now.
++    ///
++    /// The bytes before the data, the most bytes of data, and the spare capacity after them.
++    pub fn in_place(&self, len: usize) -> Option<(usize, usize, usize)> {
++        self.core.state.as_ref().ok()?;
++        self.core.common_state.in_place(len)
++    }
++
++    /// twinx patch: encrypt application data in the buffers it is in, one record each, and
++    /// queue them for [`Self::write_tls`].
++    ///
++    /// Returns `false`, with none of them encrypted, if one is not laid out as
++    /// [`Self::in_place`] says or the connection cannot take them all.
++    pub fn write_in_place(&mut self, records: Vec<Vec<u8>>) -> bool {
++        let len = records.iter().map(Vec::len).sum::<usize>();
++        let Some((head, most, tail)) = self
++            .in_place(0)
++            .filter(|(head, ..)| self.in_place(len.saturating_sub(head * records.len())).is_some())
++        else {
++            return false;
++        };
++        let fits = |r: &Vec<u8>| {
++            r.len() > head && r.len() - head <= most && r.capacity() - r.len() >= tail
++        };
++        if !records.iter().all(fits) {
++            return false;
++        }
++
++        let common = &mut self.core.common_state;
++        if !common.keys_last_for(records.len()) && common.record_layer.write_seq() > 0 {
++            common.refresh_traffic_keys_pending = true;
++            if !self.core.maybe_refresh_traffic_keys() {
++                return false;
++            }
++        }
++        let common = &mut self.core.common_state;
++        if !common.keys_last_for(records.len()) {
++            return false;
++        }
++        for record in records {
++            common.send_in_place(record);
++        }
++        true
++    }
++
+     /// This function uses `io` to complete any outstanding IO for
+     /// this connection.
+     ///
+diff --git a/src/crypto/cipher.rs b/src/crypto/cipher.rs
+index b5a6046..8c46404 100644
+--- a/src/crypto/cipher.rs
++++ b/src/crypto/cipher.rs
+@@ -157,6 +157,21 @@ pub trait MessageEncrypter: Send + Sync {
+     /// Return the length of the ciphertext that results from encrypting plaintext of
+     /// length `payload_len`
+     fn encrypted_payload_len(&self, payload_len: usize) -> usize;
++
++    /// twinx patch: the bytes `encrypt_in_place` appends to a payload, or `None` if it cannot.
++    fn in_place_room(&self) -> Option<usize> {
++        None
++    }
++
++    /// twinx patch: like `encrypt`, for a plaintext that is already where it is encrypted.
++    fn encrypt_in_place(
++        &mut self,
++        _payload: PrefixedPayload,
++        _typ: ContentType,
++        _seq: u64,
++    ) -> Result<OutboundOpaqueMessage, Error> {
++        Err(Error::EncryptError)
++    }
+ }
+ 
+ impl dyn MessageEncrypter {
 diff --git a/src/crypto/mod.rs b/src/crypto/mod.rs
 index e26f50b..86aae78 100644
 --- a/src/crypto/mod.rs
@@ -17,6 +155,40 @@ index e26f50b..86aae78 100644
          Err(Error::General(
              "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into(),
          ))
+diff --git a/src/crypto/ring/tls13.rs b/src/crypto/ring/tls13.rs
+index ef488b6..517804f 100644
+--- a/src/crypto/ring/tls13.rs
++++ b/src/crypto/ring/tls13.rs
+@@ -209,10 +209,27 @@ impl MessageEncrypter for Tls13MessageEncrypter {
+         let total_len = self.encrypted_payload_len(msg.payload.len());
+         let mut payload = PrefixedPayload::with_capacity(total_len);
+ 
++        payload.extend_from_chunks(&msg.payload);
++        // twinx patch
++        self.encrypt_in_place(payload, msg.typ, seq)
++    }
++
++    // twinx patch
++    fn in_place_room(&self) -> Option<usize> {
++        Some(self.encrypted_payload_len(0))
++    }
++
++    // twinx patch
++    fn encrypt_in_place(
++        &mut self,
++        mut payload: PrefixedPayload,
++        typ: ContentType,
++        seq: u64,
++    ) -> Result<OutboundOpaqueMessage, Error> {
++        let total_len = self.encrypted_payload_len(payload.as_ref().len());
+         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
+         let aad = aead::Aad::from(make_tls13_aad(total_len));
+-        payload.extend_from_chunks(&msg.payload);
+-        payload.extend_from_slice(&msg.typ.to_array());
++        payload.extend_from_slice(&typ.to_array());
+ 
+         self.enc_key
+             .seal_in_place_append_tag(nonce, aad, &mut payload)
 diff --git a/src/msgs/enums.rs b/src/msgs/enums.rs
 index 450c495..b70d3ac 100644
 --- a/src/msgs/enums.rs
@@ -29,6 +201,80 @@ index 450c495..b70d3ac 100644
      pub(crate) fn rank(self) -> u8 {
          use NamedGroup::*;
          match self {
+diff --git a/src/msgs/fragmenter.rs b/src/msgs/fragmenter.rs
+index 4863677..993026e 100644
+--- a/src/msgs/fragmenter.rs
++++ b/src/msgs/fragmenter.rs
+@@ -52,6 +52,11 @@ impl MessageFragmenter {
+         })
+     }
+ 
++    /// twinx patch: the most bytes of payload in one fragment.
++    pub(crate) fn max_fragment_len(&self) -> usize {
++        self.max_frag
++    }
++
+     /// Set the maximum fragment size that will be produced.
+     ///
+     /// This includes overhead. A `max_fragment_size` of 10 will produce TLS fragments
+diff --git a/src/msgs/message/outbound.rs b/src/msgs/message/outbound.rs
+index 810c066..f286dc9 100644
+--- a/src/msgs/message/outbound.rs
++++ b/src/msgs/message/outbound.rs
+@@ -221,6 +221,12 @@ impl PrefixedPayload {
+         Self(prefixed_payload)
+     }
+ 
++    /// twinx patch: takes a buffer that begins with `HEADER_SIZE` bytes for the record's head.
++    pub(crate) fn from_record(record: Vec<u8>) -> Self {
++        debug_assert!(record.len() >= HEADER_SIZE);
++        Self(record)
++    }
++
+     pub fn extend_from_slice(&mut self, slice: &[u8]) {
+         self.0.extend_from_slice(slice)
+     }
+diff --git a/src/record_layer.rs b/src/record_layer.rs
+index 0106daf..d4f7efb 100644
+--- a/src/record_layer.rs
++++ b/src/record_layer.rs
+@@ -2,9 +2,12 @@ use alloc::boxed::Box;
+ use core::cmp::min;
+ 
+ use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
++use crate::enums::ContentType;
+ use crate::error::Error;
+ use crate::log::trace;
+-use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
++use crate::msgs::message::{
++    InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
++};
+ 
+ #[derive(PartialEq)]
+ enum DirectionState {
+@@ -117,6 +120,22 @@ impl RecordLayer {
+             .unwrap()
+     }
+ 
++    /// twinx patch: like `encrypt_outgoing`, for application data that is already in its record.
++    pub(crate) fn encrypt_in_place(&mut self, payload: PrefixedPayload) -> OutboundOpaqueMessage {
++        debug_assert!(self.encrypt_state == DirectionState::Active);
++        assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
++        let seq = self.write_seq;
++        self.write_seq += 1;
++        self.message_encrypter
++            .encrypt_in_place(payload, ContentType::ApplicationData, seq)
++            .unwrap()
++    }
++
++    /// twinx patch: see `MessageEncrypter::in_place_room`.
++    pub(crate) fn in_place_room(&self) -> Option<usize> {
++        self.message_encrypter.in_place_room()
++    }
++
+     /// Prepare to use the given `MessageEncrypter` for future message encryption.
+     /// It is not used until you call `start_encrypting`.
+     pub(crate) fn prepare_message_encrypter(
 diff --git a/src/server/hs.rs b/src/server/hs.rs
 index 9991e5e..daf3d9d 100644
 --- a/src/server/hs.rs

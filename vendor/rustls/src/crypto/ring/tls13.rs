@@ -209,10 +209,27 @@ impl MessageEncrypter for Tls13MessageEncrypter {
         let total_len = self.encrypted_payload_len(msg.payload.len());
         let mut payload = PrefixedPayload::with_capacity(total_len);
 
+        payload.extend_from_chunks(&msg.payload);
+        // twinx patch
+        self.encrypt_in_place(payload, msg.typ, seq)
+    }
+
+    // twinx patch
+    fn in_place_room(&self) -> Option<usize> {
+        Some(self.encrypted_payload_len(0))
+    }
+
+    // twinx patch
+    fn encrypt_in_place(
+        &mut self,
+        mut payload: PrefixedPayload,
+        typ: ContentType,
+        seq: u64,
+    ) -> Result<OutboundOpaqueMessage, Error> {
+        let total_len = self.encrypted_payload_len(payload.as_ref().len());
         let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
         let aad = aead::Aad::from(make_tls13_aad(total_len));
-        payload.extend_from_chunks(&msg.payload);
-        payload.extend_from_slice(&msg.typ.to_array());
+        payload.extend_from_slice(&typ.to_array());
 
         self.enc_key
             .seal_in_place_append_tag(nonce, aad, &mut payload)

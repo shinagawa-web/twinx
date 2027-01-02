@@ -3429,6 +3429,122 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         });
     }
 
+    fn records_of(room: (usize, usize, usize), data: &[u8]) -> Vec<Vec<u8>> {
+        data.chunks(room.1).map(|d| {
+            let mut record = Vec::with_capacity(room.0 + d.len() + room.2);
+            record.resize(room.0, 0);
+            record.extend_from_slice(d);
+            record
+        }).collect()
+    }
+
+    fn joined(suite: rustls::SupportedCipherSuite, version: &'static rustls::SupportedProtocolVersion) -> (rustls::ServerConnection, rustls::ClientConnection) {
+        let given = Arc::new(CryptoProvider { cipher_suites: vec![suite], ..(*provider()).clone() });
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
+        let cert = rustls::pki_types::CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(given.clone()).with_protocol_versions(&[version]).unwrap().with_no_client_auth().with_single_cert(vec![cert], key).unwrap();
+        let (mut server, mut client) = (rustls::ServerConnection::new(Arc::new(server)).unwrap(), rustls::ClientConnection::new(client_suites((false, false, [true, true]), Commanded { suites: Some(vec![u16::from(suite.suite())]), ..Commanded::default() }, None, None).unwrap(), ServerName::try_from("localhost").unwrap()).unwrap());
+        assert!(server.in_place(1).is_none() && !server.write_in_place(records_of((5, 16384, 17), b"early")));
+        while server.is_handshaking() || client.is_handshaking() {
+            over(&mut client, &mut server);
+            assert!(!server.is_handshaking() || server.in_place(1).is_none());
+            over(&mut server, &mut client);
+        }
+        (server, client)
+    }
+
+    fn over<A, B>(from: &mut rustls::ConnectionCommon<A>, to: &mut rustls::ConnectionCommon<B>) -> (Vec<(u8, usize)>, Vec<u8>) where B: rustls::SideData {
+        let (mut wire, mut plain) = (Vec::new(), Vec::new());
+        while from.wants_write() { from.write_tls(&mut wire).unwrap(); }
+        let (mut rest, mut records) = (&wire[..], Vec::new());
+        while !rest.is_empty() {
+            let len = 5 + usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            records.push((rest[0], len));
+            rest = &rest[len..];
+        }
+        let mut rest = &wire[..];
+        while !rest.is_empty() {
+            to.read_tls(&mut rest).unwrap();
+            let waits = to.process_new_packets().unwrap().plaintext_bytes_to_read();
+            let begun = plain.len();
+            plain.resize(begun + waits, 0);
+            std::io::Read::read_exact(&mut to.reader(), &mut plain[begun..]).unwrap();
+        }
+        (records, plain)
+    }
+
+    #[test]
+    fn records_encrypted_in_place_are_those_of_the_usual_way() {
+        let data: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        for suite in provider().cipher_suites.iter().filter(|s| s.tls13().is_some()) {
+            let ((mut a, mut to_a), (mut b, mut to_b)) = (joined(*suite, &rustls::version::TLS13), joined(*suite, &rustls::version::TLS13));
+            for len in [1, 16_383, 16_384, 16_385, 32_768, 40_000] {
+                let room = a.in_place(len).unwrap();
+                assert!(a.write_in_place(records_of(room, &data[..len])));
+                std::io::Write::write_all(&mut b.writer(), &data[..len]).unwrap();
+                let got = over(&mut a, &mut to_a);
+                assert_eq!(got.1, data[..len]);
+                assert_eq!(got, over(&mut b, &mut to_b));
+            }
+            a.refresh_traffic_keys().unwrap();
+            std::io::Write::write_all(&mut a.writer(), b"before").unwrap();
+            let room = a.in_place(5).unwrap();
+            assert!(a.write_in_place(records_of(room, b"after")));
+            to_a.refresh_traffic_keys().unwrap();
+            over(&mut to_a, &mut a);
+            let room = a.in_place(5).unwrap();
+            assert!(a.write_in_place(records_of(room, b"again")));
+            std::io::Write::write_all(&mut a.writer(), b"last").unwrap();
+            assert_eq!(over(&mut a, &mut to_a).1, b"beforeafteragainlast");
+        }
+    }
+
+    #[test]
+    fn records_that_cannot_be_encrypted_in_place_are_refused_whole() {
+        for suite in &provider().cipher_suites {
+            let tls13 = suite.tls13().is_some();
+            if !tls13 && !format!("{:?}", suite.suite()).contains("_ECDSA_") { continue }
+            let (mut server, mut client) = joined(*suite, if tls13 { &rustls::version::TLS13 } else { &rustls::version::TLS12 });
+            over(&mut server, &mut client);
+            assert_eq!(server.in_place(1).is_some(), tls13);
+            let room = (5, 16384, 17);
+            let good = || records_of(room, b"good").remove(0);
+            let mut tight = good();
+            tight.shrink_to_fit();
+            for bad in [tight, vec![0; 5], Vec::new(), records_of((5, 16385, 17), &[0; 16385]).remove(0)] { assert!(!server.write_in_place(vec![good(), bad])); }
+            server.set_buffer_limit(Some(7));
+            assert!(server.in_place(8).is_none() && !server.write_in_place(vec![good(), good()]));
+            assert!(!server.wants_write());
+            assert_eq!(server.write_in_place(vec![good()]), tls13);
+            server.set_buffer_limit(None);
+            std::io::Write::write_all(&mut server.writer(), b"x").unwrap();
+            assert_eq!(over(&mut server, &mut client).1, if tls13 { &b"goodx"[..] } else { b"x" });
+        }
+    }
+
+    #[test]
+    fn records_in_place_count_for_the_limit_of_a_key_and_bring_its_update() {
+        let Some(suite) = provider().cipher_suites.iter().find_map(|s| s.tls13()) else { panic!() };
+        let limited: &'static rustls::Tls13CipherSuite = Box::leak(Box::new(rustls::Tls13CipherSuite { common: rustls::crypto::CipherSuiteCommon { suite: suite.common.suite, hash_provider: suite.common.hash_provider, confidentiality_limit: 8 }, hkdf_provider: suite.hkdf_provider, aead_alg: suite.aead_alg, quic: suite.quic }));
+        let (mut server, mut client) = joined(rustls::SupportedCipherSuite::Tls13(limited), &rustls::version::TLS13);
+        over(&mut server, &mut client);
+        let (mut updates, mut since) = (0, 0);
+        for n in 0..40u8 {
+            let data = [n; 3];
+            if n % 5 == 4 { std::io::Write::write_all(&mut server.writer(), &data).unwrap(); } else { assert!(server.write_in_place(records_of((5, 1, 17), &data))); }
+            let (records, got) = over(&mut server, &mut client);
+            assert_eq!(got, data);
+            let sent = if n % 5 == 4 { 1 } else { 3 };
+            since += sent;
+            if records.len() > sent { (updates, since) = (updates + 1, sent); }
+            assert!(records.len() <= sent + 1 && since < 8, "{n} {records:?}");
+        }
+        assert!(updates > 10, "{updates}");
+        assert!(!server.write_in_place(records_of((5, 1, 17), &[0; 8])));
+        std::io::Write::write_all(&mut server.writer(), b"usual").unwrap();
+        assert_eq!(over(&mut server, &mut client).1, b"usual");
+    }
+
     #[test]
     fn takes_what_one_pass_gathers_for_one_write() {
         let dir = dir();
@@ -3977,6 +4093,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     pub(crate) async fn pair_over_tls() -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
         late_pair(&dir(), "TLSv1.3", "", (false, false)).await
+    }
+
+    pub(crate) async fn pair_with(protocols: &str, option: &str) -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
+        late_pair(&dir(), protocols, option, (false, false)).await
     }
 
     async fn late_pair(dir: &Path, protocols: &str, option: &str, (h2, takes): (bool, bool)) -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
