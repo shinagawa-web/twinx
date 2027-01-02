@@ -49,7 +49,7 @@ conf('daemon on;');
 waitpid(start(), 0);
 my $old = master();
 kill 'USR2', $old;
-ok(wait_for(sub { -s "$d/nginx.pid" && -e "$d/nginx.pid.oldbin" }),
+ok(wait_for(sub { -e "$d/nginx.pid.oldbin" && -s "$d/nginx.pid" }),
 	'new binary runs');
 my $new = master();
 kill 'QUIT', $new;
@@ -57,7 +57,7 @@ ok(wait_for(sub { !-e "$d/nginx.pid.oldbin" }), 'new binary ends');
 is(answer(), 'one', 'file stays for the old binary');
 
 kill 'USR2', $old;
-ok(wait_for(sub { -s "$d/nginx.pid" && -e "$d/nginx.pid.oldbin" }),
+ok(wait_for(sub { -e "$d/nginx.pid.oldbin" && -s "$d/nginx.pid" }),
 	'new binary runs again');
 $new = master();
 kill 'QUIT', $old;
