@@ -1948,6 +1948,37 @@ impl std::fmt::Debug for Polled {
 
 impl Session {
     fn lets_go(&self, n: usize) -> bool { n as i64 <= self.window.min(self.initial).min(WAITING as i64) }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn whole(&self, answer: &[u8], head_size: usize, to: &mut Vec<u8>) -> Option<Session> {
+        let next = |rest: &[u8], kind: u8| {
+            let (&[a, b, c, came, flags, ref sid @ ..], _) = rest.split_first_chunk::<9>()?;
+            let end = 9 + u32::from_be_bytes([0, a, b, c]) as usize;
+            (came == kind && *sid == self.id.to_be_bytes() && end <= 9 + FRAME && end <= rest.len()).then_some((flags, end))
+        };
+        let (END_HEADERS, head) = next(answer, HEADERS)? else { return None };
+        let (flags, end) = next(&answer[head..], DATA)?;
+        let (block, body, rest) = (&answer[9..head], &answer[head + 9..head + end], &answer[head + end..]);
+        let ends = match flags {
+            END_STREAM => rest.is_empty(),
+            0 => rest.len() == 9 && next(rest, DATA) == Some((END_STREAM, 9)),
+            _ => false,
+        };
+        let recv = self.recv - body.len() as i64;
+        if !ends || head > head_size || recv < MAX_WINDOW / 4 { return None }
+        let mut table = Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 };
+        let decoded = table.block(block, block.len(), (1000, 1 << 20), None).ok()?;
+        if status(decoded.fields()) != Some(200) || decoded.fields().any(|(_, v)| v.iter().any(u8::is_ascii_control)) { return None }
+        let mut lengths = decoded.fields().filter(|f| f.0 == b"content-length").map(|f| f.1);
+        let (length, None) = (lengths.next()?, lengths.next()) else { return None };
+        if !length.iter().all(u8::is_ascii_digit) || std::str::from_utf8(length).ok()?.parse() != Ok(body.len()) { return None }
+        to.reserve(19 + decoded.bytes.len() + 4 * decoded.ends.len() + body.len());
+        to.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        decoded.fields().skip(1).for_each(|(n, v)| [n, b": ", v, b"\r\n"].iter().for_each(|part| to.extend_from_slice(part)));
+        to.extend_from_slice(b"\r\n");
+        to.extend_from_slice(body);
+        Some(Session { id: self.id + 2, recv, ..*self })
+    }
 }
 
 pub fn goes_at_once(conn: &Conn, body: usize) -> bool {
@@ -3214,6 +3245,121 @@ mod tests {
             let (_, end, kept) = exchange(Some(session), get, [frame, head(3, END_STREAM)].concat());
             assert_eq!((end, kept), (End::Failed, None));
         }
+    }
+
+    const ON_THIRD: Session = Session { id: 3, window: 70000, initial: 9, recv: MAX_WINDOW - 2, skipped: 14 };
+
+    fn raw_block(first: &[u8], fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut block = first.to_vec();
+        for (name, value) in fields { block.extend([&[0, name.len() as u8], *name, &[value.len() as u8], *value].concat()); }
+        block
+    }
+
+    fn by_talk(session: Session, frames: &[u8]) -> (Vec<u8>, Option<Session>) {
+        let mut talk = Talk::new(Some(Box::new(session)), (b"", false), (Vec::new(), GET), 4096, Slot::default());
+        talk.got = frames.to_vec();
+        let mut text = Vec::new();
+        let whole = talk.read(&mut text) == Heard::Whole;
+        (text, whole.then(|| talk.over(false)).flatten())
+    }
+
+    fn at_a_glance(session: Session, frames: &[u8], head_size: usize) -> Option<(Vec<u8>, Session)> {
+        let mut to = b"before".to_vec();
+        let next = session.whole(frames, head_size, &mut to);
+        let text = to.strip_prefix(b"before").unwrap();
+        assert!(next.is_some() || text.is_empty(), "{}", frames.escape_ascii());
+        next.map(|next| (text.to_vec(), next))
+    }
+
+    #[test]
+    fn a_whole_simple_answer_becomes_the_text_and_the_session_of_the_usual_path() {
+        let data = |flags: u8, body: &[u8]| framed(DATA, flags, 3, body);
+        let large = vec![b'x'; FRAME];
+        let coded = super::header_block(200, &[(b"content-type", b"text/html"), (b"content-length", b"2"), (b"etag", b"\"a-b\"")]);
+        let raw = raw_block(&[0x88], &[(b"content-length", b"2"), (b"x", b""), (b"x", b" a: \xe9 "), (b"x/y", b"b")]);
+        let many = raw_block(&[0x20, 0x88], &[(b"content-length", b"16384")]);
+        let none = raw_block(&[0x88], &[(b"content-length", b"0")]);
+        let quarter = Session { recv: MAX_WINDOW / 4 + 2, ..ON_THIRD };
+        for (session, block, body) in [(ON_THIRD, &coded, &b"ok"[..]), (ON_THIRD, &raw, b"ok"), (ON_THIRD, &many, &large), (ON_THIRD, &none, b""), (quarter, &coded, b"ok")] {
+            let head = framed(HEADERS, END_HEADERS, 3, block);
+            for ends in [data(END_STREAM, body), [data(0, body), data(END_STREAM, b"")].concat()] {
+                let answer = [head.clone(), ends].concat();
+                let (text, next) = at_a_glance(session, &answer, head.len()).unwrap();
+                let (usual, kept) = by_talk(session, &answer);
+                assert_eq!(text, [b"HTTP/1.1 200 OK", usual.strip_prefix(b"HTTP/1.1 200 ").unwrap()].concat());
+                assert!(kept == Some(next) && next == Session { id: 5, recv: session.recv - body.len() as i64, ..session });
+                for cut in 0..answer.len() { assert_eq!(at_a_glance(session, &answer[..cut], 4096), None, "{cut}"); }
+                assert_eq!(at_a_glance(session, &[&answer[..], b"\0"].concat(), 4096), None);
+                assert_eq!(at_a_glance(session, &answer, head.len() - 1), None);
+            }
+        }
+        let text = at_a_glance(ON_THIRD, &[framed(HEADERS, END_HEADERS, 3, &raw), data(END_STREAM, b"ok")].concat(), 4096).unwrap().0;
+        assert_eq!(text, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx: \r\nx:  a: \xe9 \r\nx/y: b\r\n\r\nok");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_simple_is_left_as_it_was() {
+        let good = raw_block(&[0x88], &[(b"content-length", b"2")]);
+        let (head, last) = (framed(HEADERS, END_HEADERS, 3, &good), framed(DATA, END_STREAM, 3, b"ok"));
+        let (part, end) = (framed(DATA, 0, 3, b"ok"), framed(DATA, END_STREAM, 3, b""));
+        let word = |n: u32| n.to_be_bytes();
+        let refused = |why: &str, session: Session, frames: &[&[u8]]| assert_eq!(at_a_glance(session, &frames.concat(), 4096), None, "{why}");
+        assert!(at_a_glance(ON_THIRD, &[&head[..], &last].concat(), 4096).is_some());
+        for (why, frame) in [
+            ("window update", framed(WINDOW_UPDATE, 0, 0, &word(9))), ("window update of the stream", framed(WINDOW_UPDATE, 0, 3, &word(9))),
+            ("settings", framed(SETTINGS, 0, 0, &[])), ("settings taken", framed(SETTINGS, ACK, 0, &[])), ("ping", framed(PING, 0, 0, &[0; 8])),
+            ("reset", framed(RST_STREAM, 0, 3, &word(0))), ("refused stream", framed(RST_STREAM, 0, 3, &word(REFUSED_STREAM))),
+            ("goaway", framed(GOAWAY, 0, 0, &[word(3), word(0)].concat())), ("push promise", framed(PUSH_PROMISE, END_HEADERS, 3, &word(2))),
+            ("priority", framed(PRIORITY, 0, 3, &[0; 5])), ("unknown", framed(77, 0, 3, b"")),
+            ("early hints", framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[(b":status", b"103")]))),
+        ] {
+            refused(why, ON_THIRD, &[&frame]);
+            refused(why, ON_THIRD, &[&frame, &head, &last]);
+            refused(why, ON_THIRD, &[&head, &frame, &last]);
+            refused(why, ON_THIRD, &[&head, &part, &frame, &end]);
+            refused(why, ON_THIRD, &[&head, &last, &frame]);
+        }
+        let split = [framed(HEADERS, 0, 3, &good[..1]), framed(CONTINUATION, END_HEADERS, 3, &good[1..])].concat();
+        let padded = |kind: u8, flags: u8, payload: &[u8]| framed(kind, flags | PADDED, 3, &[&[1], payload, &[0]].concat());
+        let weighed = framed(HEADERS, END_HEADERS | PRIORITY_FLAG, 3, &[&[0; 5], &good[..]].concat());
+        let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 3, &raw_block(&[], &[(b"x", b"y")]));
+        for (why, frames) in [
+            ("continuation", vec![&split, &last]), ("head without its end", vec![&framed(HEADERS, 0, 3, &good), &last]),
+            ("no body", vec![&framed(HEADERS, END_HEADERS | END_STREAM, 3, &good)]), ("body after the end", vec![&framed(HEADERS, END_HEADERS | END_STREAM, 3, &good), &last]),
+            ("trailers", vec![&head, &part, &trailers]), ("no end", vec![&head, &part]), ("body first", vec![&last, &head]),
+            ("three parts", vec![&head, &framed(DATA, 0, 3, b"o"), &framed(DATA, 0, 3, b"k"), &end]), ("two parts", vec![&head, &framed(DATA, 0, 3, b"o"), &framed(DATA, END_STREAM, 3, b"k")]),
+            ("empty part that does not end", vec![&head, &part, &framed(DATA, 0, 3, b"")]), ("data after the end", vec![&head, &last, &end]),
+            ("padded head", vec![&padded(HEADERS, END_HEADERS, &good), &last]), ("padded body", vec![&head, &padded(DATA, END_STREAM, b"ok")]),
+            ("padded end", vec![&head, &part, &framed(DATA, END_STREAM | PADDED, 3, &[0])]), ("priority in the head", vec![&weighed, &last]),
+            ("head of another stream", vec![&framed(HEADERS, END_HEADERS, 5, &good), &last]), ("body of another stream", vec![&head, &framed(DATA, END_STREAM, 1, b"ok")]),
+            ("end of another stream", vec![&head, &part, &framed(DATA, END_STREAM, 5, b"")]), ("body of no stream", vec![&head, &framed(DATA, END_STREAM, 0, b"ok")]),
+        ] {
+            refused(why, ON_THIRD, &frames.iter().map(|f| &f[..]).collect::<Vec<_>>());
+        }
+        refused("window update due", Session { recv: MAX_WINDOW / 4 + 1, ..ON_THIRD }, &[&head, &last]);
+        refused("more than the window", Session { recv: 1, ..ON_THIRD }, &[&head, &last]);
+        let large = raw_block(&[0x88], &[(b"content-length", b"16385")]);
+        refused("frame too large", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &large), &framed(DATA, END_STREAM, 3, &[b'x'; FRAME + 1])]);
+        let length = (&b"content-length"[..], &b"2"[..]);
+        let fields: [&[(&[u8], &[u8])]; 21] = [
+            &[], &[(b"content-length", b"1")], &[(b"content-length", b"3")], &[(b"content-length", b"")], &[(b"content-length", b"+2")], &[(b"content-length", b"2 ")], &[(b"content-length", b"2, 2")], &[length, length],
+            &[length, (b"x\r\ny", b"a")], &[length, (b"x\0", b"a")], &[length, (b"x\x7f", b"a")], &[length, (b"x y", b"a")], &[length, (b"x:y", b"a")], &[length, (b"x:", b"a")], &[length, (b"X", b"a")], &[length, (b"", b"a")],
+            &[length, (b":status", b"200")], &[length, (b":path", b"/")], &[(b":path", b"/"), length], &[length, (b":", b"a")], &[length, (b"::status", b"200")],
+        ];
+        for fields in fields {
+            refused("field", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], fields)), &last]);
+        }
+        for c in (0..b' ').chain([0x7f]) {
+            refused("control character", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], &[length, (b"x", &[b'a', c, b'b'])])), &last]);
+            refused("control character", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], &[length, (&[b'x', c], b"a")])), &last]);
+        }
+        for first in [&[][..], &[0x89], &[0x8a], &[0x8b], &[0x8d], &[0x8e], &[0x88, 0xbe], &[0x88, 0x80], &[0x21, 0x88], &[0x88, 0xff]] {
+            refused("first bytes", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(first, &[length])), &last]);
+        }
+        for status in [&b"100"[..], b"103", b"201", b"2000", b"20", b"", b"200 OK"] {
+            refused("status", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[(b":status", status), length])), &last]);
+        }
+        refused("status after a field", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[length, (b":status", b"200")])), &last]);
     }
 
     type Plays = fn(u32) -> (Vec<u8>, Option<Vec<u8>>);
