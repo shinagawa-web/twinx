@@ -74,20 +74,21 @@ pub(super) fn install(servers: &mut [Server], mut shared: Shared<'_>) {
 
 pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl_build::ClientSlot], cert_caches: &BuiltCertCaches) {
     for s in servers {
-        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { set_clients(level, clients, cert_caches) }
+        set_clients(&mut s.level, "", clients, cert_caches);
+        for l in &mut s.locations { set_clients(&mut l.level, &l.path, clients, cert_caches) }
     }
 }
 
-fn set_clients(level: &mut Level, clients: &[ssl_build::ClientSlot], cert_caches: &BuiltCertCaches) {
+fn set_clients(level: &mut Level, path: &str, clients: &[ssl_build::ClientSlot], cert_caches: &BuiltCertCaches) {
     for op in &mut level.script {
-        if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), clients, cert_caches) }
+        if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), path, clients, cert_caches) }
     }
-    if let Some((_, inner, _)) = &mut level.limit_except { set_clients(Arc::make_mut(inner), clients, cert_caches) }
+    if let Some((_, inner, _)) = &mut level.limit_except { set_clients(Arc::make_mut(inner), path, clients, cert_caches) }
     for to in [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl] {
         to.tls = to.tls_id.and_then(|id| clients.get(id).cloned());
         to.certificate_cache = to.certificate_cache_id.and_then(|id| cert_caches.get(&id).cloned().flatten());
     }
     level.unguarded = crate::http::unguarded(level);
-    level.short = crate::http::Short::of(level).map(Arc::new);
+    level.short = crate::http::Short::of(level, path).map(Arc::new);
     level.passed = level.proxy.as_ref().and_then(|_| crate::http::passed_level(level)).map(|passed| Arc::new(super::building::Passed(passed)));
 }
