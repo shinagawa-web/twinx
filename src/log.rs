@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub use twinx_engine::log::*;
 
 use crate::conf::Level;
-use crate::vars::{Brief, Render, Request, Sent, Template};
+use crate::vars::{Brief, Part, Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct Log {
@@ -248,9 +248,9 @@ impl AccessLog {
         });
     }
 
-    pub fn brief(&self) -> bool {
+    pub fn brief(&self, kept: impl Fn(&Part) -> bool) -> bool {
         let file = matches!(&self.target, Target::File(log) if log.syslog.is_none());
-        file && self.condition.is_none() && self.gzip.is_none() && Brief::knows(&self.format.line)
+        file && self.condition.is_none() && self.gzip.is_none() && Brief::knows(&self.format.line, kept)
     }
 
     pub fn write_brief(&self, asked: &Brief, tell: impl Fn(&str, &str)) {
