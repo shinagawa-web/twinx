@@ -13249,8 +13249,47 @@ pub(crate) mod tests {
     #[derive(Debug, PartialEq)]
     struct Edge { got: Vec<u8>, line: String, told: Vec<String>, up: String }
 
-    async fn until_quiet(client: &mut tokio::net::TcpStream, got: &mut Vec<u8>) {
-        while let Some(n) = within(Some(Duration::from_millis(300)), client.read_buf(got)).await { assert!(n.unwrap() > 0); }
+    fn queued(at: SocketAddr, from: SocketAddr) -> Option<u64> {
+        let hex = |a: SocketAddr| match a {
+            SocketAddr::V4(a) => format!("{:08X}:{:04X}", u32::from_ne_bytes(a.ip().octets()), a.port()),
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let (at, from) = (hex(at), hex(from));
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let socket = table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|l| l[1] == at && l[2] == from)?;
+        Some(u64::from_str_radix(socket[4].split_once(':').unwrap().1, 16).unwrap())
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let waited = within(Some(Duration::from_secs(20)), async {
+            while !done() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        });
+        waited.await.unwrap_or_else(|| panic!("{what}"));
+    }
+
+    async fn until_taken(server: &tokio::net::TcpStream) {
+        let (at, from) = (server.peer_addr().unwrap(), server.local_addr().unwrap());
+        until("not all was read from the upstream", || arrived(server) && queued(at, from) == Some(0)).await;
+    }
+
+    fn body_passed(answer: &[u8], size: usize) -> usize {
+        answer.len() / size * size - head_end(answer).unwrap()
+    }
+
+    async fn half_passed(client: &mut tokio::net::TcpStream, server: &mut tokio::net::TcpStream, answer: &[u8], size: usize) -> Vec<u8> {
+        let (mut got, body) = (Vec::new(), body_passed(answer, size));
+        let read = async {
+            while head_end(&got).is_none_or(|head| got.len() - head < body) {
+                let n = within(Some(Duration::from_secs(20)), client.read_buf(&mut got)).await.expect("the client waits for more");
+                assert!(n.unwrap() > 0);
+            }
+        };
+        tokio::join!(async { server.write_all(answer).await.unwrap() }, read);
+        until_taken(server).await;
+        while client.try_read_buf(&mut got).is_ok_and(|n| n > 0) {}
+        assert_eq!(got.len() - head_end(&got).unwrap(), body);
+        got
     }
 
     fn without_dates(mut got: Vec<u8>) -> Vec<u8> {
@@ -13314,8 +13353,7 @@ pub(crate) mod tests {
         for (answer, more, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
             let directives = &format!("proxy_read_timeout 1s; {more}");
             let edge = same(edges(directives, HTTP11, |mut client, task, mut server| async move {
-                let mut got = Vec::new();
-                tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                let mut got = half_passed(&mut client, &mut server, answer, size).await;
                 if reset {
                     cuts_when_dropped(&server);
                     drop(server);
@@ -13330,7 +13368,7 @@ pub(crate) mod tests {
             }), directives);
             assert!(edge.told.iter().any(|l| l.contains(want)), "{:?}", edge.told);
             let body = edge.got.len() - head_end(&edge.got).unwrap();
-            assert_eq!(body, answer.len() / size * size - head_end(answer).unwrap(), "{directives}");
+            assert_eq!(body, body_passed(answer, size), "{directives}");
         }
     }
 
@@ -13349,26 +13387,33 @@ pub(crate) mod tests {
         let _busy = serving_on();
         let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
         for ignores in ["", "proxy_ignore_client_abort on;"] {
-            for (answer, off) in [(whole, ""), (whole, OFF), (inside, ""), (inside, SIXTEEN), (inside, OFF)] {
+            for (answer, off, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
                 for reset in [false, true] {
+                    let pieces = match (ignores.is_empty(), reset, size) {
+                        (true, ..) => 0,
+                        (_, false, 16384) => 6,
+                        (_, true, 16384) | (_, false, _) => 2,
+                        (_, true, _) => 1,
+                    };
                     let directives = format!("{ignores} {off}");
                     let edge = same(edges(&directives, HTTP11, |mut client, task, mut server| async move {
-                        let mut got = Vec::new();
-                        tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                        let got = half_passed(&mut client, &mut server, answer, size).await;
+                        let (at, from) = (client.peer_addr().unwrap(), client.local_addr().unwrap());
                         if reset { cuts_when_dropped(&client); }
                         drop(client);
-                        let (mut pieces, mut end) = (0, None);
-                        while end.is_none() && pieces < 10 {
-                            end = within(Some(Duration::from_millis(50)), server.read(&mut [0; 1])).await;
-                            if end.is_none() && server.write_all(&[b'x'; 4096]).await.is_ok() { pieces += 1; }
+                        for left in (0..pieces).rev() {
+                            until_taken(&server).await;
+                            if left == 0 { until("the reset did not reach the proxy", || queued(at, from).is_none()).await; }
+                            assert!(server.try_read(&mut [0; 1]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "{left} pieces early");
+                            server.write_all(&[b'x'; 4096]).await.unwrap();
                         }
-                        if end.is_none() { end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await; }
+                        let end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await;
                         drop(server);
                         within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
-                        (got, format!("{pieces} pieces, {:?}", end.map(|e| e.map_err(|e| e.kind()))))
+                        (got, format!("{:?}", end.map(|e| e.map_err(|e| e.kind()))))
                     }), &format!("{directives} {reset}"));
                     assert_eq!(edge.told.iter().any(|l| l.contains("client prematurely closed connection")), ignores.is_empty(), "{:?}", edge.told);
-                    assert!(edge.up.ends_with("Some(Ok(0))"), "{}", edge.up);
+                    assert_eq!(edge.up, "Some(Ok(0))");
                 }
             }
         }
