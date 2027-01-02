@@ -2939,6 +2939,7 @@ mod tests {
     async fn breaking_over_h2(listener: tokio::net::TcpListener, case: usize, heard: Rc<RefCell<Vec<Vec<Vec<u8>>>>>, (asked, done): (Rc<Cell<usize>>, Rc<Cell<usize>>)) {
         loop {
             let (mut conn, heard, asked, done) = (listener.accept().await.unwrap().0, heard.clone(), asked.clone(), done.clone());
+            conn.set_nodelay(true).unwrap();
             let number = heard.borrow().len();
             heard.borrow_mut().push(Vec::new());
             crate::clock::spawn_local(async move {
@@ -3036,7 +3037,9 @@ mod tests {
                 });
                 let gives = if lines.starts_with("proxy_next") && gives.contains(", ") { "502 502" } else { gives };
                 assert_eq!(usual.lines.len(), 3, "{lines} {name} {usual:?}");
-                if now != usual || usual.lines[1].split('|').next() != Some(gives) { wrong.push(format!("{lines} {name}\n  now {now:?}\nusual {usual:?}")); }
+                let status = |line: usize| usual.lines[line].split('|').next().unwrap();
+                let goes_on = name.ends_with("twice") || status(2) == "200 200";
+                if now != usual || status(1) != gives || !goes_on { wrong.push(format!("{lines} {name}\n  now {now:?}\nusual {usual:?}")); }
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
