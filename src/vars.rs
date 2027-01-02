@@ -1195,6 +1195,7 @@ pub struct Passed<'a> {
     pub status: u16,
     pub times: [std::time::Duration; 3],
     pub bytes: [usize; 3],
+    pub kept: &'a [(&'a str, String)],
 }
 
 pub struct Brief<'a> {
@@ -1222,13 +1223,13 @@ pub struct Brief<'a> {
 }
 
 impl Brief<'_> {
-    pub fn knows(line: &Template) -> bool {
+    pub fn knows(line: &Template, kept: impl Fn(&Part) -> bool) -> bool {
         line.0.iter().all(|part| match part {
             Part::Text(_) => true,
             Part::Var(Var::Http(name)) => ["referer", "user-agent", "host", "x-forwarded-for"].iter().any(|n| name.eq_ignore_ascii_case(n)),
             Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::GzipRatio | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
                 | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength
-                | Var::ServerPort | Var::ServerAddr | Var::ServerName | Var::ServerProtocol | Var::Scheme | Var::RemotePort | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)),
+                | Var::ServerPort | Var::ServerAddr | Var::ServerName | Var::ServerProtocol | Var::Scheme | Var::RemotePort | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)) || kept(part),
         })
     }
 
@@ -1236,6 +1237,7 @@ impl Brief<'_> {
         let now = Now::default();
         for part in &line.0 {
             let var = match part { Part::Text(t) => { out.extend_from_slice(&raw(t)); continue } Part::Var(v) => v };
+            let held;
             let value = match var {
                 Var::Uri => Some(self.uri.as_bytes()),
                 Var::RequestMethod => Some(self.method.as_bytes()),
@@ -1257,6 +1259,10 @@ impl Brief<'_> {
                 Var::ServerProtocol => Some(self.version.as_bytes()),
                 Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
                 Var::UpstreamAddr => self.passed.map(|p| p.addr.as_bytes()),
+                Var::User(name) | Var::Set(name, _) => match self.passed.and_then(|p| p.kept.iter().rfind(|k| k.0 == name)) {
+                    Some((_, value)) => { held = bytes(value); Some(&held[..]) }
+                    None => None,
+                },
                 Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_) if self.passed.is_none() => None,
                 _ => { self.number(var, &now, out); continue }
             };
