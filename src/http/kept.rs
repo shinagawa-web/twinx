@@ -66,11 +66,15 @@ async fn sweeping() {
     }
 }
 
-pub(super) fn open(path: &Path, most: u64) -> std::io::Result<(Arc<File>, Metadata)> {
+pub(super) fn open(path: &Path, fits: impl Fn(u64) -> bool, tested: bool) -> std::io::Result<(Arc<File>, Metadata)> {
     if let Some(got) = KEPT.with_borrow_mut(|kept| kept.get(path)) { return Ok(got) }
+    if tested {
+        let meta = std::fs::metadata(path)?;
+        if meta.is_file() && !fits(meta.len()) { return Err(std::io::ErrorKind::Other.into()) }
+    }
     let (file, meta) = nonblocking(path, None)?;
     let file = Arc::new(file);
-    if meta.len() <= most {
+    if fits(meta.len()) {
         let begin = KEPT.with_borrow_mut(|kept| {
             kept.keep(path, &file, &meta, crate::clock::seconds());
             !kept.files.is_empty() && !std::mem::replace(&mut kept.sweeping, !kept.files.is_empty())
@@ -209,6 +213,57 @@ mod tests {
             ask("body").await;
             std::fs::write(&path, "other").unwrap();
             ask("other").await;
+            assert!(!kept());
+        });
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_large_file_is_kept_for_a_small_range_and_each_change_is_seen() {
+        let _busy = super::super::tests::serving_on();
+        let d = dir("range");
+        let path = d.join("f");
+        std::fs::write(&path, vec![b'a'; 1 << 20]).unwrap();
+        let conf = format!("events {{ }} http {{ access_log off; server {{ listen 80; root {}; location / {{ }} }} }}", d.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&conf, Path::new("t"), &crate::disk::Disk).unwrap(), &d).unwrap());
+        let address: SocketAddr = "0.0.0.0:80".parse().unwrap();
+        crate::stream::block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let server = listener.accept().await.unwrap().0;
+            let _task = crate::clock::spawn_local(serving(config, server.into(), false, (address, address, (address, 0)), Busy::new()));
+            let mut ask = async |range: &str, end: &str| {
+                client.write_all(format!("GET /f HTTP/1.1\r\nHost: a\r\n{range}\r\n").as_bytes()).await.unwrap();
+                let mut got = Vec::new();
+                while !got.ends_with(end.as_bytes()) { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+            };
+            let kept = || KEPT.with_borrow(|kept| kept.files.contains_key(&path));
+            let (small, large) = ("Range: bytes=7-9\r\n", "Range: bytes=7-99999\r\n");
+            let begun = Instant::now();
+            while !kept() {
+                assert!(begun.elapsed() < Duration::from_secs(10));
+                ask(small, "/1048576\r\n\r\naaa").await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            ask(small, "/1048576\r\n\r\naaa").await;
+            KEPT.with_borrow_mut(|kept| kept.files.clear());
+            ask(large, &format!("/1048576\r\n\r\n{}", "a".repeat(99993))).await;
+            ask("", &format!("\r\n\r\n{}", "a".repeat(1 << 20))).await;
+            assert!(!kept());
+            ask(small, "/1048576\r\n\r\naaa").await;
+            assert!(kept());
+            std::fs::write(d.join("new"), vec![b'b'; 1 << 19]).unwrap();
+            std::fs::rename(d.join("new"), &path).unwrap();
+            ask(small, "/524288\r\n\r\nbbb").await;
+            assert!(!kept());
+            while !kept() {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                ask(small, "/524288\r\n\r\nbbb").await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            std::fs::remove_file(&path).unwrap();
+            ask(small, "</html>\r\n").await;
             assert!(!kept());
         });
         std::fs::remove_dir_all(&d).unwrap();

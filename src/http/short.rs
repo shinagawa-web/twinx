@@ -81,6 +81,7 @@ pub struct Files {
     cut: usize,
     most: u64,
     before: Vec<u8>,
+    partial: Vec<u8>,
     kept: Vec<u8>,
     expires: expires::Expires,
     after: Vec<u8>,
@@ -92,7 +93,10 @@ const CLOSE: &str = "Connection: close\r\n";
 
 const OK_LINE: &[u8] = b"HTTP/1.1 200 OK\r\n";
 
-pub struct Asked<'a> { head: bool, pub path: Cow<'a, str>, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, pub close: bool }
+pub struct Asked<'a> { head: bool, pub path: Cow<'a, str>, found: std::cell::OnceCell<String>, dot: bool, pub host: &'a str, host_line: &'a [u8], target: &'a [u8], version: &'static str, referer: Option<&'a [u8]>, agent: Option<&'a [u8]>, tls: bool, unlogged: bool, range: Option<Span>, pub close: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Span { From(u64, Option<u64>), Last(u64) }
 
 pub struct Size { pub status: u16, pub head: usize, pub body: usize }
 
@@ -111,6 +115,34 @@ struct Came { at: usize, owed: crate::fastcgi::Sizes, over: bool }
 struct Written { status: u16, at: usize, length: Option<usize> }
 
 struct More { content: Vec<u8>, came: Came, at: usize, length: Option<usize> }
+
+impl Span {
+    fn of(value: &[u8]) -> Option<Span> {
+        let number = |text: &[u8]| {
+            if text.is_empty() || !text.iter().all(u8::is_ascii_digit) { return None }
+            std::str::from_utf8(text).ok()?.parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64)
+        };
+        let spec = value.get(6..).filter(|_| value[..6].eq_ignore_ascii_case(b"bytes="))?;
+        let (first, last) = spec.split_at(spec.iter().position(|&c| c == b'-')?);
+        match (first, &last[1..]) {
+            (b"", last) => number(last).filter(|&n| n > 0).map(Span::Last),
+            (first, b"") => Some(Span::From(number(first)?, None)),
+            (first, last) => Some(Span::From(number(first)?, Some(number(last)?))).filter(|span| !matches!(span, Span::From(first, Some(last)) if first > last)),
+        }
+    }
+
+    fn part(self, len: u64) -> Option<(u64, u64)> {
+        let (start, end) = match self {
+            Span::From(first, last) => (first, last.map_or(len, |last| len.min(last + 1))),
+            Span::Last(n) => (len.saturating_sub(n), len),
+        };
+        (start < end).then_some((start, end))
+    }
+
+    fn fits(self, len: u64, most: u64) -> bool {
+        self.part(len).is_some_and(|(start, end)| end - start <= most)
+    }
+}
 
 impl Asked<'_> {
     fn uri(&self) -> &str { self.found.get().map_or(&self.path, String::as_str) }
@@ -784,20 +816,20 @@ impl Files {
         let expires = match &level.expires { Some((modified, value)) => expires::read(value.fixed()?, *modified).ok()?, None => expires::Expires::Off };
         Some(Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
-            before: started(level, 200).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
+            before: started(level, 200).into(), partial: started(level, 206).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
             indexed: !level.random_index && level.index.iter().all(|name| name.fixed().is_some()),
         })
     }
 
-    fn open(&self, level: &Level, path: &std::path::Path) -> crate::ofc::Opened {
+    fn open(&self, level: &Level, path: &std::path::Path, range: Option<Span>) -> crate::ofc::Opened {
         match &level.open_file_cache {
-            None => kept::open(path, self.most).map(|(file, meta)| (crate::ofc::Handle::Shared(file), meta)),
+            None => kept::open(path, |len| range.map_or(len <= self.most, |span| span.fits(len, self.most)), range.is_some()).map(|(file, meta)| (crate::ofc::Handle::Shared(file), meta)),
             Some(cache) => cache.open_walked(path, level.open_file_cache_use, crate::clock::seconds() as u64, None, |p| nonblocking(p, None)),
         }
     }
 
     fn tested(&self, level: &Level, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
-        if level.open_file_cache.is_none() { std::fs::metadata(path) } else { self.open(level, path).map(|(_, meta)| meta) }
+        if level.open_file_cache.is_none() { std::fs::metadata(path) } else { self.open(level, path, None).map(|(_, meta)| meta) }
     }
 
     fn index<'a>(&self, level: &'a Level, uri: &str) -> Option<Cow<'a, str>> {
@@ -820,7 +852,7 @@ impl Files {
         let Some(tf) = &level.try_files else {
             if asked.path.ends_with('/') { return self.index(level, &asked.path).map_or(Tried::Left, Tried::Moved) }
             let Some(rest) = asked.path.get(self.cut..) else { return Tried::Left };
-            return self.open(level, &twinx_engine::try_files::under(&self.base, rest)).map_or(Tried::Left, Tried::File)
+            return self.open(level, &twinx_engine::try_files::under(&self.base, rest), asked.range).map_or(Tried::Left, Tried::File)
         };
         for (name, wants_dir) in &tf.files {
             let name = match &name.0[..] {
@@ -828,7 +860,7 @@ impl Files {
                 parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => &asked.path }).collect()),
             };
             let path = twinx_engine::try_files::under(&self.base, &name);
-            let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path).map(|(file, meta)| (Some(file), meta)) };
+            let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path, asked.range).map(|(file, meta)| (Some(file), meta)) };
             match got {
                 Ok((_, meta)) if meta.is_dir() != *wants_dir => {}
                 Ok((Some(file), meta)) if !*wants_dir => {
@@ -861,55 +893,64 @@ impl Files {
         None
     }
 
-    fn read(&self, level: &Level, asked: &Asked, (file, meta): Opened, most: u64, room: &mut Vec<u8>) -> Option<usize> {
-        if !meta.is_file() || !asked.head && meta.len() > most { return None }
+    fn read(&self, level: &Level, asked: &Asked, (file, meta): Opened, most: u64, room: &mut Vec<u8>) -> Option<Size> {
+        if !meta.is_file() { return None }
+        let (start, end) = match asked.range {
+            Some(span) => span.part(meta.len()).filter(|(start, end)| end - start <= most)?,
+            None => (0, meta.len()),
+        };
+        if !asked.head && end - start > most { return None }
         room.clear();
-        self.head(level, asked, &meta, room)?;
+        self.head(level, asked, &meta, asked.range.map(|_| (start, end)), room)?;
         let head = room.len();
         if !asked.head {
-            room.resize(head + meta.len() as usize, 0);
-            file.read_exact_at(&mut room[head..], 0).ok()?;
+            room.resize(head + (end - start) as usize, 0);
+            file.read_exact_at(&mut room[head..], start).ok()?;
         }
         #[cfg(test)]
-        if level.try_files.is_some() || asked.path.as_ptr() != asked.target.as_ptr() { TRIED.set(TRIED.get() + 1) }
-        Some(head)
+        if level.try_files.is_some() || asked.range.is_some() || asked.path.as_ptr() != asked.target.as_ptr() { TRIED.set(TRIED.get() + 1) }
+        Some(Size { status: if asked.range.is_some() { 206 } else { 200 }, head, body: room.len() - head })
     }
 
     fn write(&self, level: &Level, asked: &Asked, file: Opened, stream: &mut Stream, cx: &mut Context) -> Option<(Vec<u8>, Size)> {
         ROOM.with_borrow_mut(|room| {
-            let head = self.read(level, asked, file, self.most, room)?;
-            Some((put(stream, cx, room)?, Size { status: 200, head, body: room.len() - head }))
+            let size = self.read(level, asked, file, self.most, room)?;
+            Some((put(stream, cx, room)?, size))
         })
     }
 
     fn part<T>(&self, level: &Level, asked: &Asked, file: Opened, most: u64, of: impl FnOnce(&[u8], &[u8]) -> Option<T>) -> Option<(T, Size)> {
         ROOM.with_borrow_mut(|room| {
-            let head = self.read(level, asked, file, self.most.min(most), room)?;
-            let (head, data) = room.split_at(head);
-            let size = Size { status: 200, head: head.len() - self.kept.len() + CLOSE.len(), body: data.len() };
+            let size = self.read(level, asked, file, self.most.min(most), room)?;
+            let (head, data) = room.split_at(size.head);
+            let size = Size { head: head.len() - self.kept.len() + CLOSE.len(), ..size };
             Some((of(&head[..head.len() - 4], data)?, size))
         })
     }
 
-    fn head(&self, level: &Level, asked: &Asked, meta: &std::fs::Metadata, out: &mut Vec<u8>) -> Option<()> {
+    fn head(&self, level: &Level, asked: &Asked, meta: &std::fs::Metadata, part: Option<(u64, u64)>, out: &mut Vec<u8>) -> Option<()> {
         const YEAR_10000: u64 = 253_402_300_800;
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         if matches!(self.expires, expires::Expires::Modified(_)) && mtime >= YEAR_10000 { return None }
-        out.extend_from_slice(&self.before);
+        out.extend_from_slice(if part.is_some() { &self.partial } else { &self.before });
         crate::clock::date_line(|line| out.extend_from_slice(line.as_bytes()));
         out.extend_from_slice(b"Content-Type: ");
         out.extend(crate::vars::bytes(&content_type(level, exten(asked.uri()))));
         out.extend_from_slice(b"\r\nContent-Length: ");
-        out.extend_from_slice(digits(&mut [0; 20], meta.len()));
+        out.extend_from_slice(digits(&mut [0; 20], part.map_or(meta.len(), |(start, end)| end - start)));
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(if asked.close { CLOSE.as_bytes() } else { &self.kept });
         out.extend_from_slice(b"Last-Modified: ");
         out.extend_from_slice(expires::http_date(mtime as i64).as_bytes());
         out.extend_from_slice(b"\r\n");
         if level.etag { let _ = write!(out, "ETag: \"{mtime:x}-{:x}\"\r\n", meta.len()); }
-        out.extend_from_slice(b"Accept-Ranges: bytes\r\n");
+        if part.is_none() { out.extend_from_slice(b"Accept-Ranges: bytes\r\n"); }
         if let Some((expires, control)) = expires::headers(self.expires, Some(mtime as i64)) { let _ = write!(out, "Expires: {expires}\r\nCache-Control: {control}\r\n"); }
         out.extend_from_slice(&self.after);
+        if let Some((start, end)) = part {
+            out.truncate(out.len() - 2);
+            let _ = write!(out, "Content-Range: bytes {start}-{}/{}\r\n\r\n", end - 1, meta.len());
+        }
         Some(())
     }
 }
@@ -963,6 +1004,7 @@ fn found<'a, 'b>(config: &'a Config, (listen, tls): (SocketAddr, bool), header_b
     let asked = Asked { tls, ..asked(buf, || route::on_address(config, &listen, false)?.name_flags)? };
     let (server, level, short) = placed(config, (listen, false), &asked, MOST_LINES)?;
     let fits = |server: &Server| { let (number, size) = server.level.large_header_buffers; number > 0 && buf.len() <= size };
+    if asked.range.is_some() && !matches!(short, Short::Files(_)) { return None }
     if buf.len() > header_buffer && !(fits(server) && fits(default_of(config, listen, false))) { return None }
     if tls && server.level.ssl_verify_client > 0 || asked.unlogged && !level.access_log.is_empty() { return None }
     Some((server, level, short, asked))
@@ -1081,7 +1123,7 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
     let (path, dot, rest) = target(whole)?;
     if !rest.is_empty() { return None }
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, close: false };
+    let asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, range: None, close: false };
     let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
@@ -1118,9 +1160,9 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
     let target = &whole[..whole.len() - rest.len()];
     rest = rest.strip_prefix(b" HTTP/1.1\r\n")?;
     let (mut host, mut host_line, mut referer, mut agent, mut seen, mut count, mut odd) = (None, None, None, None, 0u32, 0, false);
-    let mut close = false;
+    let (mut range, mut close) = (None, false);
     loop {
-        if rest == b"\r\n" { return Some(Asked { head, path: path.into(), found: Default::default(), dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, close }) }
+        if rest == b"\r\n" { return Some(Asked { head, path: path.into(), found: Default::default(), dot, host: host?, host_line: host_line?, target, version: "HTTP/1.1", referer, agent, tls: false, unlogged: odd || seen & 0b11 << 4 != 0, range, close }) }
         let plain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
         let mut colon = rest.iter().position(|&c| !plain(c))?;
         if rest[colon] != b':' {
@@ -1138,12 +1180,13 @@ fn asked(buf: &[u8], flags_for: impl Fn() -> Option<NameFlags>) -> Option<Asked<
         if count > MOST_LINES || name.len() >= 13 && name[..13].eq_ignore_ascii_case(b"sec-websocket") { return None }
         if WATCHED_LENGTHS & length_bit(colon) == 0 { continue }
         let Some(known) = WATCHED.iter().position(|n| n.as_bytes().eq_ignore_ascii_case(name)) else { continue };
-        if known > 5 || known != 5 && seen & 1 << known != 0 { return None }
+        if known > 6 || known != 5 && seen & 1 << known != 0 { return None }
         seen |= 1 << known;
         match known {
             0 => (host, host_line) = (Some(plain_host(spaces_off(value))?), Some(spaces_off(value))),
             2 => agent = Some(spaces_off(value)),
             3 => referer = Some(spaces_off(value)),
+            6 => range = Some(Span::of(spaces_off(value))?),
             1 => {
                 close = spaces_off(value).eq_ignore_ascii_case(b"close");
                 if !close && !spaces_off(value).eq_ignore_ascii_case(b"keep-alive") { return None }
@@ -1955,6 +1998,109 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_range_is_answered_and_logged_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, len: usize, step: usize, at: u64| {
+            let new = dir.join("new");
+            std::fs::write(&new, (0..len).map(|n| (n * step % 251) as u8).collect::<Vec<_>>()).unwrap();
+            std::fs::File::options().write(true).open(&new).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(at)).unwrap();
+            std::fs::rename(&new, dir.join(name)).unwrap();
+        };
+        for (name, len) in [("empty.txt", 0), ("a.html", 5), ("m", 1 << 20)] { put(name, len, 1, 1_000_000_000); }
+        let built = |name: &str, lines: &str| {
+            let also = if name == "usual" { "access_log /dev/null p;" } else { "" };
+            let config = built(&format!("log_format p '$pipe'; log_format l '$request $uri $status $body_bytes_sent $bytes_sent $connection_requests $request_length'; server {{ root {0}; location / {{ access_log {0}/{name}.log l; {also} {lines} }} }}", dir.display()));
+            Arc::new(config)
+        };
+        let log = |name: &str| {
+            let path = dir.join(format!("{name}.log"));
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(0).unwrap();
+            text
+        };
+        let undated = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>().split_inclusive("\r\n").filter(|line| !line.starts_with("Date: ")).collect::<String>();
+        let date = "Sun, 09 Sep 2001 01:46:40 GMT";
+        let cases = [
+            ("m", "Range: bytes=1000-5095", 206, Some(4096)), ("m", "range:BYTES=0-0 ", 206, Some(1)), ("m", "Range: bytes=1048570-", 206, Some(6)), ("m", "Range: bytes=1048570-9999999", 206, Some(6)),
+            ("m", "Range: bytes=1048575-9223372036854775807", 206, Some(1)), ("m", "Range: bytes=-7", 206, Some(7)), ("m", "Range: bytes=-16384", 206, Some(16384)), ("m", "Range: bytes=-16385", 206, Some(16385)),
+            ("m", "Range: bytes=5-32772", 206, Some(32768)), ("m", "Range: bytes=5-32773", 206, Some(32769)), ("m", "Range: bytes=0-", 206, Some(1 << 20)), ("m", "Range: bytes=-9999999", 206, Some(1 << 20)),
+            ("a.html", "Range: bytes=0-4", 206, Some(5)), ("a.html", "Range: bytes=0-", 206, Some(5)), ("a.html", "Range: bytes=0-99", 206, Some(5)), ("a.html", "Range: bytes=-9", 206, Some(5)), ("a.html", "Range: bytes=4-4\r\nConnection: close", 206, Some(1)),
+            ("m", "Range: bytes=1048576-", 416, None), ("a.html", "Range: bytes=5-9", 416, None), ("m", "Range: bytes=5-1", 416, None), ("m", "Range: bytes=-0", 416, None), ("m", "Range: bytes=a-b", 416, None), ("m", "Range: bytes=1", 416, None), ("m", "Range: bytes=-", 416, None),
+            ("m", "Range: bytes=+1-2", 416, None), ("m", "Range: bytes=1-2x", 416, None), ("m", "Range: bytes=0-9223372036854775808", 416, None), ("m", "Range: bytes=99999999999999999999-", 416, None), ("empty.txt", "Range: bytes=0-", 200, None), ("empty.txt", "Range: bytes=0-5", 200, None), ("empty.txt", "Range: bytes=-5", 200, None),
+            ("m", "Range: bytes=0-1,4-5", 206, None), ("a.html", "Range: bytes=0-3,0-3", 200, None), ("m", "Range: bytes= 1-2", 206, None), ("m", "Range: lines=0-1", 200, None), ("m", "Range: bytes=", 200, None), ("m", "Range:", 200, None),
+            ("m", &format!("Range: bytes=0-1\r\nIf-Range: {date}"), 206, None), ("m", "Range: bytes=0-1\r\nIf-Range: Sun, 09 Sep 2001 01:46:41 GMT", 200, None), ("m", "If-Range: W/\"3b9aca00-100000\"\r\nRange: bytes=0-1", 200, None),
+            ("m", "Range: bytes=0-1\r\nIf-None-Match: *", 304, None), ("m", &format!("Range: bytes=0-1\r\nIf-Modified-Since: {date}"), 304, None), ("m", "Range: bytes=0-1\r\nIf-Match: \"x\"", 412, None), ("m", "Range: bytes=0-1\r\nIf-Unmodified-Since: Sun, 09 Sep 2001 01:46:39 GMT", 412, None),
+            ("none", "Range: bytes=0-1", 404, None),
+        ];
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ends = async || {
+                let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                (client, listener.accept().await.unwrap().0)
+            };
+            for (lines, most) in [("", 32768), ("sendfile on;", 16384), ("expires 1h; add_header X-A \u{e9}; add_header X-B 1 always; keepalive_timeout 5 9;", 32768), ("expires modified 1h; etag off; server_tokens off;", 32768), ("open_file_cache max=9;", 32768), ("try_files $uri =404;", 32768), ("max_ranges 1;", 0)] {
+                let configs = ["short", "usual"].map(|name| (name, built(name, lines)));
+                for (path, header, status, part) in cases {
+                    for method in ["GET", "HEAD"] {
+                        let asked = format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n{header}\r\n\r\n");
+                        loop {
+                            let second = crate::clock::seconds();
+                            let mut got = Vec::new();
+                            for (name, config) in &configs {
+                                TRIED.set(0);
+                                let answer = undated(answered_bytes(config, &asked, ends().await).await);
+                                assert_eq!(TRIED.take() == 1, *name == "short" && part.is_some_and(|part| part <= most), "{name} {lines} {asked}");
+                                got.push((answer, log(name)));
+                            }
+                            if crate::clock::seconds() != second { continue }
+                            let several = header.contains(',');
+                            if several && most > 0 { got.iter_mut().for_each(|(answer, _)| answer.truncate(12)); }
+                            if !(several && most == 0) { assert!(got[0].0.starts_with(&format!("HTTP/1.1 {status} ")[..12]), "{lines} {asked} {}", &got[0].0[..got[0].0.len().min(300)]); }
+                            assert!(got[0] == got[1], "{lines} {asked}");
+                            if let Some(part) = part {
+                                let sent = if method == "GET" { part } else { 0 };
+                                assert!(got[0].1.contains(&format!(" 206 {sent} ")), "{}", got[0].1);
+                                assert!(got[0].0.contains(&format!("\r\nContent-Length: {part}\r\n")) && !got[0].0.contains("Accept-Ranges"), "{asked}");
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            let mut got = Vec::new();
+            for name in ["short", "usual"] {
+                put("m", 1 << 20, 1, 1_000_000_000);
+                let (mut client, server) = ends().await;
+                let task = crate::clock::spawn_local(serving(built(name, "add_header X-A 1;"), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                let mut answers = Vec::new();
+                TRIED.set(0);
+                for (asked, body) in [("GET /m HTTP/1.1\r\nRange: bytes=1000-5095", 4096), ("HEAD /m HTTP/1.1\r\nRange: bytes=-9", 0), ("", 0), ("GET /m HTTP/1.1\r\nRange: bytes=1000-5095", 1000), ("GET /a.html HTTP/1.1", 5), ("GET /m HTTP/1.1\r\nRange: bytes=0-0", 1)] {
+                    if asked.is_empty() { put("m", 2000, 3, 1_000_000_001); continue }
+                    client.write_all(format!("{asked}\r\nHost: a\r\n\r\n").as_bytes()).await.unwrap();
+                    let mut answer = Vec::new();
+                    while answer.windows(4).position(|w| w == b"\r\n\r\n").is_none_or(|at| answer.len() < at + 4 + body) { assert!(client.read_buf(&mut answer).await.unwrap() > 0); }
+                    answers.push(undated(answer));
+                }
+                drop(client);
+                task.await.unwrap();
+                assert_eq!(TRIED.take(), if name == "short" { 4 } else { 0 });
+                got.push((answers, log(name)));
+            }
+            assert!(got[0] == got[1]);
+            assert!(got[0].0[2].contains("\r\nContent-Range: bytes 1000-1999/2000\r\n\r\n"), "{}", got[0].0[2]);
+            assert_eq!(got[0].1.lines().count(), 5);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (http, short) in [("server { location / { } }", true), (&PASSES.replace("LINES", ""), false), (&RECORDS.replace("LINES", ""), false), ("server { location / { return 200 ok; } }", false)] {
+            let asked = ["Host", "Range: bytes=0-1\r\nHost", "Range: bytes=0-1\r\nRange: bytes=0-1\r\nHost"].map(|lines| ASKED.replace("Host", lines));
+            assert_eq!(asked.map(|asked| taken(http, &asked)), [true, short, false], "{http}");
+        }
     }
 
     #[test]
