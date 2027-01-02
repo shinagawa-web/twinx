@@ -823,11 +823,11 @@ fn no_tries() -> Tries {
     TRIES.with_borrow_mut(Vec::pop).unwrap_or_else(|| (String::new(), String::new(), Vec::with_capacity(1), Vec::with_capacity(1)))
 }
 
-fn recycle_tries((addrs, statuses, times, bytes): (Option<String>, Option<String>, Option<Vec<[Option<u128>; 3]>>, Option<Vec<[u64; 3]>>)) {
+pub(crate) fn recycle_tries((addrs, statuses, times, bytes): crate::vars::Tried) {
     let (Some(mut addrs), Some(mut statuses), Some(mut times), Some(mut bytes)) = (addrs, statuses, times, bytes) else { return };
     if addrs.capacity() > 128 || statuses.capacity() > 128 || times.capacity() > 4 || bytes.capacity() > 4 { return }
     (addrs.clear(), statuses.clear(), times.clear(), bytes.clear());
-    TRIES.with_borrow_mut(|spare| if spare.len() < 32 { spare.push((addrs, statuses, times, bytes)) });
+    let _ = TRIES.try_with(|spare| { let mut spare = spare.borrow_mut(); if spare.len() < 32 { spare.push((addrs, statuses, times, bytes)) } });
 }
 
 fn asking(room: usize) -> String {
@@ -4719,8 +4719,7 @@ impl Seen {
 
 fn pass_states(resp: &mut Response, to: &mut Request) {
     if resp.upstream_addr.is_none() { return }
-    let now = Sent { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..Sent::default() };
-    to.keep_states(&now);
+    to.keep_states((resp.upstream_addr.take(), resp.upstream_status.take(), resp.upstream_time.take(), resp.upstream_bytes.take()));
 }
 
 #[derive(Clone, Copy)]
@@ -18035,6 +18034,121 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(got.split_once("\r\n\r\n").map(|a| a.1), Some(body), "{target}");
         }
         assert_eq!(escape_uri(&crate::vars::text(b"/\xff\xc3\xa9")), "/%FF%C3%A9");
+    }
+
+    #[test]
+    fn what_earlier_upstreams_did_reads_the_same_after_every_way_on() {
+        const ONE: &str = "\
+            /auth\n\
+            X-Got: LIVE|200|T|T|T|0|43|29\n\
+            X-Now: LIVE|200|T|T|-|0|43|0\n\
+            /auth LIVE|200|T|T|T|5|43|29\n\
+            /check LIVE|200|T|T|T|0|43|29\n\
+            /nested\n\
+            X-Got: LIVE : LIVE|404 : 200|T : T|T : T|T : T|0 : 0|47 : 43|31 : 29\n\
+            X-Now: LIVE|200|T|T|-|0|43|0\n\
+            /nested LIVE|200|T|T|T|5|43|29\n\
+            /to LIVE : LIVE|404 : 200|T : T|T : T|T : T|0 : 0|47 : 43|31 : 29\n\
+            /err\n\
+            X-Now: LIVE : LIVE|404 : 200|T : T|T : T|T : -|0 : 0|47 : 43|31 : 0\n\
+            /to LIVE : LIVE|404 : 200|T : T|T : T|T : T|0 : 5|47 : 43|31 : 29\n\
+            /accel\n\
+            X-Now: LIVE : LIVE|200 : 200|T : T|T : T|T : -|0 : 0|61 : 43|32 : 0\n\
+            /to LIVE : LIVE|200 : 200|T : T|T : T|T : T|0 : 5|61 : 43|32 : 29\n\
+            /twice\n\
+            X-Now: LIVE : LIVE : LIVE|404 : 200 : 200|T : T : T|T : T : T|T : T : -|0 : 0 : 0|47 : 61 : 43|31 : 32 : 0\n\
+            /to LIVE : LIVE : LIVE|404 : 200 : 200|T : T : T|T : T : T|T : T : T|0 : 0 : 5|47 : 61 : 43|31 : 32 : 29\n\
+            /mirrored\n\
+            X-Now: LIVE|200|T|T|-|0|43|0\n\
+            /mirrored LIVE|200|T|T|T|5|43|29\n\
+            /to LIVE : LIVE|404 : 200|T : T|T : T|T : T|0 : 0|47 : 43|31 : 29\n\
+            /page\n\
+            X-Now: LIVE|200|T|T|-|0|97|0\n\
+            /page LIVE|200|T|T|T|33|97|31\n\
+            /part LIVE|200|T|T|T|32|96|31\n\
+            /to LIVE : LIVE|404 : 200|T : T|T : T|T : T|0 : 5|47 : 43|31 : 29\n";
+        const SEVERAL: &str = "\
+            /auth\n\
+            X-Got: DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 0|0, 43|0, 29\n\
+            X-Now: DEAD, LIVE|502, 200|-, T|-, T|T, -|0, 0|0, 43|0, 0\n\
+            /auth DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 5|0, 43|0, 29\n\
+            /check DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 0|0, 43|0, 29\n\
+            /nested\n\
+            X-Got: DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 0|0, 47 : 0, 43|0, 31 : 0, 29\n\
+            X-Now: DEAD, LIVE|502, 200|-, T|-, T|T, -|0, 0|0, 43|0, 0\n\
+            /nested DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 5|0, 43|0, 29\n\
+            /to DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 0|0, 47 : 0, 43|0, 31 : 0, 29\n\
+            /err\n\
+            X-Now: DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, -|0, 0 : 0, 0|0, 47 : 0, 43|0, 31 : 0, 0\n\
+            /to DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 5|0, 47 : 0, 43|0, 31 : 0, 29\n\
+            /accel\n\
+            X-Now: DEAD, LIVE : DEAD, LIVE|502, 200 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, -|0, 0 : 0, 0|0, 61 : 0, 43|0, 32 : 0, 0\n\
+            /to DEAD, LIVE : DEAD, LIVE|502, 200 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 5|0, 61 : 0, 43|0, 32 : 0, 29\n\
+            /twice\n\
+            X-Now: DEAD, LIVE : DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200 : 502, 200|-, T : -, T : -, T|-, T : -, T : -, T|T, T : T, T : T, -|0, 0 : 0, 0 : 0, 0|0, 47 : 0, 61 : 0, 43|0, 31 : 0, 32 : 0, 0\n\
+            /to DEAD, LIVE : DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200 : 502, 200|-, T : -, T : -, T|-, T : -, T : -, T|T, T : T, T : T, T|0, 0 : 0, 0 : 0, 5|0, 47 : 0, 61 : 0, 43|0, 31 : 0, 32 : 0, 29\n\
+            /mirrored\n\
+            X-Now: DEAD, LIVE|502, 200|-, T|-, T|T, -|0, 0|0, 43|0, 0\n\
+            /mirrored DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 5|0, 43|0, 29\n\
+            /to DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 0|0, 47 : 0, 43|0, 31 : 0, 29\n\
+            /page\n\
+            X-Now: DEAD, LIVE|502, 200|-, T|-, T|T, -|0, 0|0, 97|0, 0\n\
+            /page DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 33|0, 97|0, 31\n\
+            /part DEAD, LIVE|502, 200|-, T|-, T|T, T|0, 32|0, 96|0, 31\n\
+            /to DEAD, LIVE : DEAD, LIVE|502, 404 : 502, 200|-, T : -, T|-, T : -, T|T, T : T, T|0, 0 : 0, 5|0, 47 : 0, 43|0, 31 : 0, 29\n";
+        const ALL: &str = "$upstream_addr|$upstream_status|$upstream_connect_time|$upstream_header_time|$upstream_response_time|$upstream_response_length|$upstream_bytes_received|$upstream_bytes_sent";
+        let _busy = serving_on();
+        let (live, _told) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let Ok(n @ 1..) = s.read(&mut chunk) else { return };
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let answer = match String::from_utf8(req).unwrap().split(' ').nth(1).unwrap() {
+                "/lost" => "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno",
+                "/moved" => "HTTP/1.1 200 OK\r\nX-Accel-Redirect: /to\r\nContent-Length: 0\r\n\r\n",
+                "/page" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 33\r\n\r\n<!--# include virtual=\"/part\" -->",
+                "/part" => "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 32\r\n\r\n<!--# include virtual=\"/err\" -->",
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            };
+            let _ = s.write_all(answer.as_bytes());
+        });
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let times = regex::Regex::new(r"\d+\.\d{3}\b").unwrap();
+        let log = files("upstream-states").join("log");
+        for (servers, expected) in [(format!("server {live};"), ONE), (format!("server {dead} max_fails=0; server {live} backup;"), SEVERAL)] {
+            let http = format!("log_format f '$uri {ALL}'; access_log {} f; log_subrequest on; upstream u {{ {servers} }} server {{ proxy_set_header Host h; add_header X-Got $got always; add_header X-Now '{ALL}' always; \
+                set $got ''; proxy_intercept_errors on; \
+                location /auth {{ auth_request /check; auth_request_set $got '{ALL}'; proxy_pass http://u/ok; }} location /check {{ proxy_pass http://u/ok; }} \
+                location /nested {{ auth_request /err; auth_request_set $got '{ALL}'; proxy_pass http://u/ok; }} \
+                location /err {{ error_page 404 = /to; proxy_pass http://u/lost; }} location /to {{ proxy_pass http://u/ok; }} \
+                location /accel {{ proxy_pass http://u/moved; }} location /twice {{ error_page 404 = /accel; proxy_pass http://u/lost; }} \
+                location /mirrored {{ mirror /err; proxy_pass http://u/ok; }} \
+                location /page {{ ssi on; proxy_pass http://u/page; }} location /part {{ ssi on; proxy_pass http://u/part; }} }}", log.display());
+            let mut got = String::new();
+            for (target, lines) in [("/auth", 2), ("/nested", 2), ("/err", 1), ("/accel", 1), ("/twice", 1), ("/mirrored", 2), ("/page", 3)] {
+                std::fs::write(&log, "").unwrap();
+                let head = block_on(async {
+                    let (mut client, task) = served_by(&http).await;
+                    client.write_all(format!("GET {target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    let mut all = Vec::new();
+                    client.read_to_end(&mut all).await.unwrap();
+                    task.await.unwrap();
+                    for _ in 0..500 {
+                        if std::fs::read_to_string(&log).unwrap().lines().count() >= lines { break }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    String::from_utf8(all).unwrap()
+                });
+                let logged = std::fs::read_to_string(&log).unwrap();
+                let mut logged: Vec<&str> = logged.lines().collect();
+                logged.sort_unstable();
+                let shown = head.lines().filter(|l| l.starts_with("X-Got") || l.starts_with("X-Now"));
+                for line in [target].into_iter().chain(shown).chain(logged) { got += &format!("{line}\n"); }
+            }
+            let got = times.replace_all(&got.replace(&live.to_string(), "LIVE").replace(&dead.to_string(), "DEAD"), "T").into_owned();
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
