@@ -265,11 +265,24 @@ impl Plain {
     pub fn gone(&self) -> bool { Arc::strong_count(&self.course) == 1 }
 
     pub fn read(&mut self, buf: &mut Vec<u8>, most: usize) -> usize {
-        let (want, before, piece) = (self.left().min(most as u64) as usize, buf.len(), crate::http::PIECE as usize);
+        let (want, before) = (self.left().min(most as u64) as usize, buf.len());
         buf.reserve(want);
         let got = crate::http::read_behind(&self.file, buf, want, self.start + self.at);
-        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
+        let whole = self.took(got, want);
         buf.truncate(before + whole);
+        whole
+    }
+
+    pub fn read_apart(&mut self, buf: &mut Vec<u8>, most: usize, part: usize, gap: usize) -> usize {
+        let (want, before) = (self.left().min(most as u64) as usize, buf.len());
+        let got = crate::http::read_apart_behind(&self.file, buf, want, self.start + self.at, (part, gap));
+        if !matches!(got, Ok(n) if n == want) { buf.truncate(before); }
+        self.took(got, want)
+    }
+
+    fn took(&mut self, got: std::io::Result<usize>, want: usize) -> usize {
+        let piece = crate::http::PIECE as usize;
+        let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };
         self.at += whole as u64;
         if whole == 0 {
             let asked = self.left().min(piece as u64) as usize;
@@ -690,6 +703,16 @@ pub async fn reset_until<F: Future>(timer: &mut Timer, deadline: impl Fn() -> Op
 
 pub async fn read_into<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, time: Option<Duration>) -> usize {
     until(|| time.and_then(|t| Instant::now().checked_add(t)), lend(s, buf, usize::MAX)).await.and_then(Result::ok).unwrap_or(0)
+}
+
+thread_local! { static DROPPED: RefCell<Box<[std::mem::MaybeUninit<u8>]>> = RefCell::new(Box::new_uninit_slice(65536)); }
+
+pub fn poll_past<S: AsyncRead + Unpin, T>(s: &mut S, cx: &mut Context<'_>, max: usize, take: impl FnOnce(&[u8]) -> T) -> Poll<Option<T>> {
+    DROPPED.with_borrow_mut(|buf| {
+        let room = buf.len().min(max.max(1));
+        let mut buf = ReadBuf::uninit(&mut buf[..room]);
+        Pin::new(s).poll_read(cx, &mut buf).map(|got| got.ok().filter(|()| !buf.filled().is_empty()).map(|()| take(buf.filled())))
+    })
 }
 
 pub async fn read_until<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, timer: &mut Timer, deadline: impl Fn() -> Option<Instant>) -> std::io::Result<usize> {

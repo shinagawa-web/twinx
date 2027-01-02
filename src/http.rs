@@ -1464,22 +1464,22 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                     u32::try_from(in_memory(level.body_buffer, length.is_none(), buf.len().min(room), room)).unwrap_or(u32::MAX)
                 };
                 let spills = length.filter(|&n| n > 0 && !unbuffered(level, false) && (level.body_in_file_only || n > room as u64 || (origin.is_some() && n > level.body_buffer)));
-                let mut spill: Option<Spill> = None;
+                let (mut spill, mut passed): (Option<Spill>, Option<Result<bool, u16>>) = (None, None);
                 let mut decoded = Decoded::default();
                 loop {
                     if let Some(s) = spill.as_mut() {
-                        match s.write(&r, level, &mut buf) {
+                        match passed.take().unwrap_or_else(|| s.write(&r, level, &mut buf)) {
                             Ok(false) => {}
                             Ok(true) => if let Some(s) = spill.take() { if origin.is_none() { r.length += s.length as usize; } break s.done(&mut r); },
                             Err(status) => { if let Some(s) = spill.take() { s.remove(level); } break Err(status); }
                         }
-                    } else if let Some(n) = spills.filter(|&n| buf.len() as u64 > level.body_buffer && (buf.len() as u64) < n) {
-                        spill = Some(Spill::open(&r, level, Some(n)));
+                    } else if let Some(n) = spills.filter(|&n| (server.level.unused_body || buf.len() as u64 > level.body_buffer) && (buf.len() as u64) < n) {
+                        spill = Some(if server.level.unused_body { Spill::nowhere(Some(n)) } else { Spill::open(&r, level, Some(n)) });
                         continue;
                     } else { match if length.is_none() { decoded.take(&buf, level.max_body) } else { take_body(&buf, length, level.max_body) } {
-                        Ok(None) if length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
+                        Ok(None) if length.is_none() && server.level.unused_body || length.is_none() && buf.len() as u64 > level.body_buffer && !unbuffered(level, true) && (level.body_in_file_only || buf.len() as u64 > room as u64
                             || (origin.is_some() && decoded.body.len() as u64 > level.body_buffer)) => {
-                            let mut s = Spill::open(&r, level, None);
+                            let mut s = if server.level.unused_body { Spill::nowhere(None) } else { Spill::open(&r, level, None) };
                             s.resume(&r, level, &mut buf, std::mem::take(&mut decoded));
                             spill = Some(s);
                             continue;
@@ -1489,14 +1489,14 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                             if origin.is_none() { r.length += used; }
                             let raw = if length.is_none() && origin.is_none() { &buf[..used] } else { &[] };
                             let fits = used as u64 <= room as u64 && (origin.is_none() || body.len() as u64 <= level.body_buffer);
-                            let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
+                            let kept = if !body.is_empty() && unbuffered(level, length.is_none()) { r.body = body.into(); Ok(()) } else if server.level.unused_body && !fits { r.body_file = Some(crate::vars::BodyFile::dropped(body.len() as u64)); Ok(()) } else { keep_body(&mut r, level, body, fits, raw) };
                             buf.drain(..used);
                             break kept;
                         }
                         Err(status) => break Err(status),
                     } }
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
-                    if read_into(&mut stream, &mut buf, wait).await == 0 {
+                    passed = match read_on(&mut stream, &mut buf, level, &mut spill).await.flatten() { Some(step) => step, None => {
                         let spilled = spill.as_ref().map_or(0, |s| s.length - s.left);
                         if let Some(s) = spill.take() { s.remove(level); }
                         if !origin.as_ref().and_then(|o| o.expired.as_ref()).is_some_and(|e| e.load(Ordering::Relaxed)) && wait.is_none_or(|w| asked.elapsed() < w) {
@@ -1508,7 +1508,7 @@ async fn turn(steps: &Handover, spare: &mut Spare) -> Option<Client> {
                         }
                         r.shared.timedout.set(true);
                         break Err(408);
-                    }
+                    } };
                     if !matches!(stream, Stream::Pipe(_)) { crate::tls::past_early(&mut r.ssl); }
                 }
             }
@@ -1660,12 +1660,27 @@ fn chunks(buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(Vec<u8>, u
     chunks_onto(&mut body, buf, d, had, max).map(|(used, ended)| (body, used, ended))
 }
 
-fn chunks_onto(body: &mut Vec<u8>, buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(usize, bool), u16> {
+trait Sink {
+    fn put(&mut self, data: &[u8]);
+    fn count(&self) -> u64;
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, data: &[u8]) { self.extend_from_slice(data) }
+    fn count(&self) -> u64 { self.len() as u64 }
+}
+
+impl Sink for u64 {
+    fn put(&mut self, data: &[u8]) { *self += data.len() as u64 }
+    fn count(&self) -> u64 { *self }
+}
+
+fn chunks_onto(body: &mut impl Sink, buf: &[u8], d: &mut Dechunk, had: u64, max: u64) -> Result<(usize, bool), u16> {
     let mut at = 0;
     while at < buf.len() {
         if d.part == ChunkPart::Data {
             let n = d.size.min((buf.len() - at) as u64) as usize;
-            body.extend_from_slice(&buf[at..at + n]);
+            body.put(&buf[at..at + n]);
             (at, d.size) = (at + n, d.size - n as u64);
             if d.size == 0 { d.part = ChunkPart::AfterData; }
             continue;
@@ -1687,7 +1702,7 @@ fn chunks_onto(body: &mut Vec<u8>, buf: &[u8], d: &mut Dechunk, had: u64, max: u
             (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::Trailer | ChunkPart::TrailerHeader, b'\n') => return Err(400),
             (p @ (ChunkPart::Extension | ChunkPart::LastExtension | ChunkPart::TrailerHeader), _) => p,
             (ChunkPart::ExtensionLf, b'\n') => {
-                if (had + body.len() as u64).saturating_add(d.size) > max { return Err(413); }
+                if (had + body.count()).saturating_add(d.size) > max { return Err(413); }
                 ChunkPart::Data
             }
             (ChunkPart::AfterData, b'\r') => ChunkPart::AfterDataLf,
@@ -1797,16 +1812,38 @@ struct Spill {
     left: u64,
     chunked: Option<u64>,
     dechunk: Dechunk,
+    dropped: bool,
 }
 
 impl Spill {
+    fn nowhere(length: Option<u64>) -> Spill {
+        let n = length.unwrap_or(0);
+        Spill { path: PathBuf::new(), file: None, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default(), dropped: true }
+    }
+
+    fn wants(&self) -> usize {
+        if self.chunked.is_some() { usize::MAX } else { usize::try_from(self.left).unwrap_or(usize::MAX) }
+    }
+
+    fn pass_over(&mut self, data: &[u8], max: u64, rest: &mut Vec<u8>) -> Result<bool, u16> {
+        let Some(had) = self.chunked else {
+            self.left -= data.len() as u64;
+            return Ok(self.left == 0);
+        };
+        let mut count = 0;
+        let (used, ended) = chunks_onto(&mut count, data, &mut self.dechunk, had, max).inspect_err(|_| rest.extend_from_slice(data))?;
+        rest.extend_from_slice(&data[used..]);
+        (self.length, self.chunked) = (self.length + used as u64, Some(had + count));
+        Ok(ended)
+    }
+
     fn open(r: &Request, level: &Level, length: Option<u64>) -> Spill {
         let (file, path) = match open_new(&level.body_temp_path, &level.body_temp_levels) {
             Ok((file, path)) => (Some(file), path),
             Err(e) => { error_log(level, r, &e); (None, PathBuf::new()) }
         };
         let n = length.unwrap_or(0);
-        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default() }
+        Spill { path, file, length: n, left: n, chunked: length.is_none().then_some(0), dechunk: Dechunk::default(), dropped: false }
     }
 
     fn resume(&mut self, r: &Request, level: &Level, buf: &mut Vec<u8>, decoded: Decoded) {
@@ -1838,14 +1875,26 @@ impl Spill {
     }
 
     fn done(self, r: &mut Request) -> Result<(), u16> {
+        if self.dropped {
+            r.body_file = Some(crate::vars::BodyFile::dropped(self.chunked.unwrap_or(self.length)));
+            return Ok(());
+        }
         let Some(file) = self.file else { let _ = std::fs::remove_file(&self.path); return Err(500) };
         r.body_file = Some((self.path, file).into());
         Ok(())
     }
 
     fn remove(self, level: &Level) {
-        if !level.body_in_file_only || level.body_clean { let _ = std::fs::remove_file(&self.path); }
+        if !self.dropped && (!level.body_in_file_only || level.body_clean) { let _ = std::fs::remove_file(&self.path); }
     }
+}
+
+fn read_on<'a>(stream: &'a mut Stream, buf: &'a mut Vec<u8>, level: &'a Level, spill: &'a mut Option<Spill>) -> impl Future<Output = Option<Option<Option<Result<bool, u16>>>>> + 'a {
+    let wait = (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout);
+    crate::stream::until(move || wait.and_then(|w| Instant::now().checked_add(w)), std::future::poll_fn(move |cx| match spill.as_mut().filter(|s| s.dropped) {
+        Some(s) => crate::stream::poll_past(stream, cx, s.wants(), |data| s.pass_over(data, level.max_body, buf)).map(|step| step.map(Some)),
+        None => std::pin::pin!(crate::stream::lend(stream, buf, usize::MAX)).poll(cx).map(|got| got.is_ok_and(|n| n > 0).then_some(None)),
+    }))
 }
 
 fn in_memory(buffer: u64, chunked: bool, preread: usize, room: usize) -> u64 {
@@ -1853,6 +1902,17 @@ fn in_memory(buffer: u64, chunked: bool, preread: usize, room: usize) -> u64 {
     if chunked { return preread + buffer }
     let head = if preread > 0 { room as u64 } else { 0 };
     (preread + (buffer + buffer / 4).saturating_sub(1)).max(head)
+}
+
+pub(crate) fn no_level_uses_the_body(server: &Server) -> bool {
+    std::iter::once(&server.level).chain(server.locations.iter().map(|l| &l.level)).all(|level| !uses_body(level))
+}
+
+fn uses_body(level: &Level) -> bool {
+    let proxied = level.proxy.is_some() && (level.grpc || if level.scgi { level.scgi_pass_request_body } else if level.uwsgi { level.uwsgi_pass_request_body } else { level.proxy_pass_request_body });
+    proxied || level.fastcgi.is_some() && level.fastcgi_pass_request_body || mirrored(level) || level.dav_methods & 1 != 0 || level.body_in_file_only || level.ssi
+        || level.script.iter().any(|op| matches!(op, Op::If(_, _, inner, _) if uses_body(inner)))
+        || level.limit_except.as_ref().is_some_and(|(_, inner, _)| uses_body(inner))
 }
 
 fn mirrored(level: &Level) -> bool {
@@ -2051,10 +2111,11 @@ impl Response {
 }
 
 pub(crate) const PIECE: u64 = 32768;
+const LARGER: u64 = 4 * PIECE;
 const LARGE: u64 = 256 << 10;
 
 #[derive(Debug)]
-struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
+struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, cached: bool, keep: crate::kept::Keep }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -2098,7 +2159,7 @@ impl FileBody {
 
 fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     match e.source.take() {
-        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0, keep: Default::default() }))),
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0, cached: true, keep: Default::default() }))),
         None => (Some(e.body.clone()), None),
     }
 }
@@ -2164,6 +2225,23 @@ pub(crate) fn read_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usi
     got
 }
 
+pub(crate) fn read_apart_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usize, from: u64, (part, gap): (usize, usize)) -> std::io::Result<usize> {
+    let begun = buf.len();
+    let places = len.div_ceil(part);
+    buf.reserve(len + gap * places);
+    let spare = &mut buf.spare_capacity_mut()[..len + gap * places];
+    let mut parts = Vec::with_capacity(places);
+    for place in spare.chunks_mut(gap + part) {
+        let (head, data) = place.split_at_mut(gap);
+        head.fill(std::mem::MaybeUninit::new(0));
+        parts.push(libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() });
+    }
+    let got = usize::try_from(unsafe { libc::preadv(std::os::fd::AsRawFd::as_raw_fd(file), parts.as_ptr(), places as libc::c_int, from as libc::off_t) });
+    let got = got.map_err(|_| std::io::Error::last_os_error());
+    if matches!(got, Ok(n) if n == len) { unsafe { buf.set_len(begun + len + gap * places) } }
+    got
+}
+
 async fn send_plain(stream: &mut Stream, file: Box<FileBody>, head: &[u8], mut pace: Pace, (r, level): (&Request, &Level)) -> (bool, (usize, usize), Vec<(String, String)>) {
     let FileBody { file, path, start, len, .. } = *file;
     let (plain, mut following) = crate::stream::Plain::new(file, start, len);
@@ -2205,6 +2283,11 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
         if !whole { return (false, (0, 0), Vec::new()) }
     }
     let direct = plain && sends_files(stream);
+    if matches!(stream, Stream::Server(_, None)) && !file.cached && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 && file.len > PIECE {
+        let mut passed = 0;
+        let written = tokio::select! { biased; written = send_growing(stream, &mut file, head, (&mut pace, &mut passed), asked) => written, () = halted() => false };
+        return (written, (pace.sent, passed), Vec::new())
+    }
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
     let (mut parts, none) = (resp.parts.iter(), &[][..]);
@@ -2267,6 +2350,60 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
     };
     let written = tokio::select! { biased; written = written => written, () = halted() => false };
     (written, (pace.sent, passed), trailers)
+}
+
+#[cfg(test)]
+thread_local! { static PIECES: RefCell<Vec<(usize, Option<usize>)>> = const { RefCell::new(Vec::new()) } }
+
+async fn send_growing(stream: &mut Stream, file: &mut FileBody, mut head: &[u8], (pace, passed): (&mut Pace, &mut usize), asked: (&Request, &Level)) -> bool {
+    let (mut buf, mut most) = (Vec::new(), PIECE);
+    while file.len > 0 {
+        if most > PIECE && !has_room(stream, file.len.min(most) as usize) { most = PIECE; }
+        let n = file.len.min(most) as usize;
+        let larger = n > PIECE as usize;
+        if buf.capacity() < n || !larger && buf.capacity() > PIECE as usize { buf = Vec::with_capacity(n); }
+        buf.clear();
+        if larger {
+            if !matches!(read_behind(&file.file, &mut buf, n, file.start), Ok(got) if got == n) {
+                most = PIECE;
+                continue
+            }
+        } else if !file.read_spare(0, &mut buf, n, asked) { return false }
+        (file.start, file.len) = (file.start + n as u64, file.len - n as u64);
+        if file.len == 0 && asked.1.tcp_nodelay { set_nodelay(stream, asked.0); }
+        let before = pace.sent;
+        let now = send_now(stream, &[head, &buf], pace).await;
+        let sent = match now {
+            Some(sent) => sent,
+            None => {
+                let taken = pace.sent - before;
+                let (led, held) = (taken.min(head.len()), taken.saturating_sub(head.len()));
+                if larger && held == n { buf = Vec::new(); }
+                let left = buf.get(held..).unwrap_or_default();
+                #[cfg(test)]
+                PIECES.with_borrow_mut(|p| p.push((n, Some(buf.capacity()))));
+                send_watched(stream, &[&head[led..], left], pace, send_timeout(asked.1)).await
+            }
+        };
+        #[cfg(test)]
+        if now.is_some() { PIECES.with_borrow_mut(|p| p.push((n, None))); }
+        *passed += (pace.sent - before).saturating_sub(head.len()).min(n);
+        if !sent { return false }
+        most = if now.is_some() { LARGER } else { PIECE };
+        head = &[];
+    }
+    true
+}
+
+fn has_room(stream: &Stream, len: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    stream.socket(|s| {
+        let mut info = [0u32; 9];
+        let mut size = size_of_val(&info) as libc::socklen_t;
+        let got = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MEMINFO, info.as_mut_ptr().cast(), &mut size) };
+        let (most, queued) = (info[3] as usize, info[5] as usize);
+        got == 0 && most.saturating_sub(queued) >= len + len / 16
+    }).unwrap_or(false)
 }
 
 async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &mut FileBody, mut parts: std::slice::Iter<'_, (Vec<u8>, u64, u64)>, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
@@ -4143,6 +4280,13 @@ fn slice_checked(level: &Level, r: &Request, resp: &Response, (start, etag): (u6
     Ok((end, complete))
 }
 
+fn relengthens(level: &Level, r: &Request, resp: &mut Response, sent: u64) -> bool {
+    if r.shared.subrequest { return false }
+    let gunzips = level.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) && !gzip_ok(r, level, Some(resp));
+    let zips = sent >= level.gzip_min_length && gzips(level, resp) && gzip_ok(r, level, Some(resp));
+    gunzips || zips || adds(level, resp) || ssis(level, resp) || subs(level, resp) && patterns(level, r, resp).is_some()
+}
+
 async fn sliced(level: &Level, r: &Request, prefix: &str, moved: bool) -> Response {
     let size = level.slice;
     let start = size * (slice_start(r) / size);
@@ -4168,18 +4312,20 @@ async fn sliced(level: &Level, r: &Request, prefix: &str, moved: bool) -> Respon
         (first.body, first.cached, first.told) = (Vec::new(), None, Some(Some(complete as usize)));
         return first
     }
+    let whole = wanted.is_some_and(|w| relengthens(level, r, &mut first, next - start + w.1.saturating_sub(next.max(w.0))));
     let got = first.cached.take().map_or_else(|| std::mem::take(&mut first.body), |c| c.to_vec());
     let end = wanted.map_or(complete, |w| w.1);
     let mut at = start;
     if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); }
     let window = wanted.unwrap_or((at, end));
-    first.body = if at == start { windowed(got, start, window) } else { Vec::new() };
-    if let Some((from, to)) = wanted {
+    first.body = if whole { got } else if at == start { windowed(got, start, window) } else { Vec::new() };
+    if let Some((from, to)) = wanted.filter(|_| !whole) {
         first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1).into()));
-        (first.status, first.ranges) = (206, false);
+        first.status = 206;
     }
+    first.ranges = wanted.is_none();
     if next < end {
-        first.told = Some(Some((window.1 - window.0) as usize));
+        first.told = Some(Some((window.1 - window.0) as usize).filter(|_| !whole));
         first.slices = Some(Box::new(Slices { prefix: prefix.to_string(), moved, next, end, window, etag, coders: Vec::new() }));
     }
     first
@@ -5436,7 +5582,7 @@ async fn exchange_from(stream: &mut Stream, server: &Server, first: &Request, pa
     let add_apart = !adding || !subbing && !gzips(level, &resp);
     let piecewise = [200, 206].contains(&resp.status) && add_apart && sub_apart && !including && !(level.gunzip && gzipped(&resp));
     if resp.slices.is_some() {
-        let held = if piecewise && (resp.status == 206 || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
+        let held = if piecewise && (!resp.ranges || header(r, "range").is_none()) { level.postpone_output } else { u64::MAX };
         Box::pin(held_slices(level, r, &mut resp, held)).await;
     }
     let large = resp.file.is_some() && resp.len() as u64 > PIECE && r.method != "HEAD";
@@ -7256,7 +7402,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0, keep: Default::default() }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0, cached: false, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -7296,7 +7442,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0, keep: Default::default() }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0, cached: false, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
@@ -7581,7 +7727,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
-    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, keep: crate::kept::Keep::of(&meta) }));
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, cached: false, keep: crate::kept::Keep::of(&meta) }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
@@ -13248,8 +13394,47 @@ pub(crate) mod tests {
     #[derive(Debug, PartialEq)]
     struct Edge { got: Vec<u8>, line: String, told: Vec<String>, up: String }
 
-    async fn until_quiet(client: &mut tokio::net::TcpStream, got: &mut Vec<u8>) {
-        while let Some(n) = within(Some(Duration::from_millis(300)), client.read_buf(got)).await { assert!(n.unwrap() > 0); }
+    fn queued(at: SocketAddr, from: SocketAddr) -> Option<u64> {
+        let hex = |a: SocketAddr| match a {
+            SocketAddr::V4(a) => format!("{:08X}:{:04X}", u32::from_ne_bytes(a.ip().octets()), a.port()),
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let (at, from) = (hex(at), hex(from));
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        let socket = table.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|l| l[1] == at && l[2] == from)?;
+        Some(u64::from_str_radix(socket[4].split_once(':').unwrap().1, 16).unwrap())
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let waited = within(Some(Duration::from_secs(20)), async {
+            while !done() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        });
+        waited.await.unwrap_or_else(|| panic!("{what}"));
+    }
+
+    async fn until_taken(server: &tokio::net::TcpStream) {
+        let (at, from) = (server.peer_addr().unwrap(), server.local_addr().unwrap());
+        until("not all was read from the upstream", || arrived(server) && queued(at, from) == Some(0)).await;
+    }
+
+    fn body_passed(answer: &[u8], size: usize) -> usize {
+        answer.len() / size * size - head_end(answer).unwrap()
+    }
+
+    async fn half_passed(client: &mut tokio::net::TcpStream, server: &mut tokio::net::TcpStream, answer: &[u8], size: usize) -> Vec<u8> {
+        let (mut got, body) = (Vec::new(), body_passed(answer, size));
+        let read = async {
+            while head_end(&got).is_none_or(|head| got.len() - head < body) {
+                let n = within(Some(Duration::from_secs(20)), client.read_buf(&mut got)).await.expect("the client waits for more");
+                assert!(n.unwrap() > 0);
+            }
+        };
+        tokio::join!(async { server.write_all(answer).await.unwrap() }, read);
+        until_taken(server).await;
+        while client.try_read_buf(&mut got).is_ok_and(|n| n > 0) {}
+        assert_eq!(got.len() - head_end(&got).unwrap(), body);
+        got
     }
 
     fn without_dates(mut got: Vec<u8>) -> Vec<u8> {
@@ -13313,8 +13498,7 @@ pub(crate) mod tests {
         for (answer, more, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
             let directives = &format!("proxy_read_timeout 1s; {more}");
             let edge = same(edges(directives, HTTP11, |mut client, task, mut server| async move {
-                let mut got = Vec::new();
-                tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                let mut got = half_passed(&mut client, &mut server, answer, size).await;
                 if reset {
                     cuts_when_dropped(&server);
                     drop(server);
@@ -13329,7 +13513,7 @@ pub(crate) mod tests {
             }), directives);
             assert!(edge.told.iter().any(|l| l.contains(want)), "{:?}", edge.told);
             let body = edge.got.len() - head_end(&edge.got).unwrap();
-            assert_eq!(body, answer.len() / size * size - head_end(answer).unwrap(), "{directives}");
+            assert_eq!(body, body_passed(answer, size), "{directives}");
         }
     }
 
@@ -13348,26 +13532,33 @@ pub(crate) mod tests {
         let _busy = serving_on();
         let (whole, inside) = (&half_in_whole_buffers(), &half_inside_a_buffer());
         for ignores in ["", "proxy_ignore_client_abort on;"] {
-            for (answer, off) in [(whole, ""), (whole, OFF), (inside, ""), (inside, SIXTEEN), (inside, OFF)] {
+            for (answer, off, size) in [(whole, "", 1), (whole, OFF, 1), (inside, "", 4096), (inside, SIXTEEN, 16384), (inside, OFF, 1)] {
                 for reset in [false, true] {
+                    let pieces = match (ignores.is_empty(), reset, size) {
+                        (true, ..) => 0,
+                        (_, false, 16384) => 6,
+                        (_, true, 16384) | (_, false, _) => 2,
+                        (_, true, _) => 1,
+                    };
                     let directives = format!("{ignores} {off}");
                     let edge = same(edges(&directives, HTTP11, |mut client, task, mut server| async move {
-                        let mut got = Vec::new();
-                        tokio::join!(async { server.write_all(answer).await.unwrap() }, until_quiet(&mut client, &mut got));
+                        let got = half_passed(&mut client, &mut server, answer, size).await;
+                        let (at, from) = (client.peer_addr().unwrap(), client.local_addr().unwrap());
                         if reset { cuts_when_dropped(&client); }
                         drop(client);
-                        let (mut pieces, mut end) = (0, None);
-                        while end.is_none() && pieces < 10 {
-                            end = within(Some(Duration::from_millis(50)), server.read(&mut [0; 1])).await;
-                            if end.is_none() && server.write_all(&[b'x'; 4096]).await.is_ok() { pieces += 1; }
+                        for left in (0..pieces).rev() {
+                            until_taken(&server).await;
+                            if left == 0 { until("the reset did not reach the proxy", || queued(at, from).is_none()).await; }
+                            assert!(server.try_read(&mut [0; 1]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock), "{left} pieces early");
+                            server.write_all(&[b'x'; 4096]).await.unwrap();
                         }
-                        if end.is_none() { end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await; }
+                        let end = within(Some(Duration::from_secs(5)), server.read(&mut [0; 1])).await;
                         drop(server);
                         within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
-                        (got, format!("{pieces} pieces, {:?}", end.map(|e| e.map_err(|e| e.kind()))))
+                        (got, format!("{:?}", end.map(|e| e.map_err(|e| e.kind()))))
                     }), &format!("{directives} {reset}"));
                     assert_eq!(edge.told.iter().any(|l| l.contains("client prematurely closed connection")), ignores.is_empty(), "{:?}", edge.told);
-                    assert!(edge.up.ends_with("Some(Ok(0))"), "{}", edge.up);
+                    assert_eq!(edge.up, "Some(Ok(0))");
                 }
             }
         }
@@ -15536,7 +15727,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
         table[usize::from(b'X')] = b'Y';
         let coder = Some(Box::new(Coder::recode(&table)));
-        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0, keep: Default::default() }));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0, cached: false, keep: Default::default() }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
         let r = request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1;
         range(&r, &Level::default(), &mut resp);
@@ -15553,7 +15744,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
         std::fs::write(&path, b"..0123456789").unwrap();
         for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
-            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0, keep: Default::default() }));
+            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0, cached: false, keep: Default::default() }));
             let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
             let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
             range(&r, &Level::default(), &mut resp);
@@ -15887,6 +16078,259 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, true), (true, false), (false, false), (false, false), (false, false), (false, false)]);
+    }
+
+    #[test]
+    fn a_body_nothing_can_use_is_dropped_and_any_other_is_kept() {
+        let unused = |directives: &str| {
+            let text = format!("events {{ }} http {{ map $uri $plain {{ default a; }} log_format f '$request_length'; {directives} }}");
+            crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap().servers[0].level.unused_body
+        };
+        const OFF: &str = "location / { proxy_pass http://127.0.0.1:1; proxy_pass_request_body off; }";
+        let server = |more: &str| unused(&format!("server {{ {OFF} {more} }}"));
+        for more in ["", "location /r { return 200 a; }", "error_page 502 /r; location /r { return 200 a; }", "client_body_in_file_only off;",
+            "location /m { mirror /x; mirror_request_body off; }", "location /s { scgi_pass 127.0.0.1:1; scgi_pass_request_body off; }",
+            "location /u { uwsgi_pass 127.0.0.1:1; uwsgi_pass_request_body off; }", "location /f { fastcgi_pass 127.0.0.1:1; fastcgi_pass_request_body off; }",
+            "location /i { if ($arg_a) { return 200 a; } }"] {
+            assert!(server(more), "{more}");
+        }
+        for more in ["location /p { proxy_pass http://127.0.0.1:1; }", "error_page 502 @p; location @p { proxy_pass http://127.0.0.1:1; }",
+            "mirror /x; location /x { return 200 a; }", "client_body_in_file_only on;", "client_body_in_file_only clean;", "add_header X $request_body;", "add_header X ${request_body}a;", "add_header X $Request_Body;",
+            "set $x $request_body_file;", "if ($request_body) { return 200 a; }", "location /d { dav_methods PUT; }", "location /h { ssi on; }",
+            "location /s { scgi_pass 127.0.0.1:1; }", "location /u { uwsgi_pass 127.0.0.1:1; }", "location /g { grpc_pass 127.0.0.1:1; }", "location /f { fastcgi_pass 127.0.0.1:1; proxy_pass_request_body off; }",
+            "location /i { proxy_pass_request_body off; if ($arg_a) { proxy_pass http://127.0.0.1:1; } } location /j { if ($arg_a) { proxy_pass http://127.0.0.1:1; } }",
+            "location /l { limit_except GET { proxy_pass http://127.0.0.1:1; } }"] {
+            assert!(!server(more), "{more}");
+        }
+        for http in ["log_format b '$request_body';", "map $request_body $y { default a; }", "map $uri $y { default $request_body_file; }"] {
+            assert!(!unused(&format!("{http} server {{ {OFF} }}")), "{http}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_body_is_counted_to_its_end_and_what_follows_it_is_kept() {
+        let mut s = Spill::nowhere(None);
+        let mut rest = Vec::new();
+        let sent = b"5;a=b\r\nhello\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\nGET /";
+        for piece in sent[..sent.len() - 5].chunks(4) { assert!(rest.is_empty()); let _ = s.pass_over(piece, 8, &mut rest); }
+        assert_eq!((s.length, s.chunked, rest.is_empty()), (sent.len() as u64 - 5, Some(8), true));
+        let mut s = Spill::nowhere(None);
+        assert_eq!((s.pass_over(sent, 8, &mut rest), &rest[..], s.length), (Ok(true), &b"GET /"[..], sent.len() as u64 - 5));
+        let (_, mut r) = request("POST / HTTP/1.1\n\n");
+        assert!(s.done(&mut r).is_ok());
+        assert_eq!(r.body_file.take().unwrap().len(), 8);
+        assert_eq!(Spill::nowhere(None).pass_over(sent, 7, &mut rest), Err(413));
+        assert_eq!(Spill::nowhere(None).pass_over(b"z\r\n", 7, &mut rest), Err(400));
+        let mut s = Spill::nowhere(Some(6));
+        assert_eq!((s.pass_over(b"abcd", 9, &mut rest), s.wants(), s.pass_over(b"ef", 9, &mut rest)), (Ok(false), 2, Ok(true)));
+    }
+
+    struct BodyWay { client: tokio::net::TcpStream, task: JoinHandle<()>, socket: std::net::TcpStream, log: PathBuf, kept: Option<PathBuf>, got: Vec<u8> }
+
+    impl BodyWay {
+        async fn new(up: SocketAddr, keeps: bool, directives: &str) -> BodyWay {
+            let (log, kept) = (log_path("body-way"), keeps.then(|| log_path("body-kept")));
+            let (temp, other) = match &kept {
+                Some(dir) => (dir.display().to_string(), format!("location /kept {{ proxy_pass http://{up}; }}")),
+                None => ("/dev/null/none".into(), String::new()),
+            };
+            let (client, task, socket) = served_and_watched(&format!("log_format f '$status $request_length $content_length'; access_log {} f; error_log /dev/null; \
+                client_body_buffer_size 16k; client_max_body_size 1000000; client_body_temp_path {temp}; {directives} \
+                server {{ location / {{ proxy_pass http://{up}; proxy_pass_request_body off; proxy_pass_header Date; }} location /next {{ access_log off; return 200 next; }} {other} }}", log.display())).await;
+            BodyWay { client, task, socket, log, kept, got: Vec::new() }
+        }
+
+        async fn all_read(&self) {
+            let unread = || {
+                let mut waiting: libc::c_int = 0;
+                assert_eq!(unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&self.socket), libc::FIONREAD, &mut waiting) }, 0);
+                waiting > 0
+            };
+            while !arrived(&self.client) || unread() { tokio::time::sleep(Duration::from_millis(1)).await; }
+        }
+
+        async fn logged(&self) -> String {
+            loop {
+                let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+                if text.ends_with('\n') { return text }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn answer(&mut self, end: &str) -> String {
+            loop {
+                if let Some(at) = memchr::memmem::find(&self.got, end.as_bytes()) { return String::from_utf8(self.got.drain(..at + end.len()).collect()).unwrap() }
+                assert!(self.client.read_buf(&mut self.got).await.unwrap() > 0, "{}", String::from_utf8_lossy(&self.got));
+            }
+        }
+
+        async fn end(self) {
+            drop(self.client);
+            self.task.await.unwrap();
+            let _ = std::fs::remove_file(&self.log);
+            if let Some(dir) = &self.kept { let _ = std::fs::remove_dir_all(dir); }
+        }
+    }
+
+    async fn not_asked(up: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(5), up.accept()).await.is_err()
+    }
+
+    async fn asked_once(up: &tokio::net::TcpListener) -> String {
+        let (mut conn, mut seen) = (up.accept().await.unwrap().0, Vec::new());
+        while head_end(&seen).is_none() { assert!(conn.read_buf(&mut seen).await.unwrap() > 0); }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nDate: Sat, 02 Jan 2027 00:00:00 GMT\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+        conn.read_to_end(&mut seen).await.unwrap();
+        String::from_utf8(seen).unwrap()
+    }
+
+    fn posted(size: usize, chunked: bool) -> Vec<u8> {
+        let body = vec![b'x'; size];
+        if !chunked { return [format!("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\n\r\n").as_bytes(), &body].concat() }
+        let mut sent = b"POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.chunks(7000) { sent.extend([format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat()); }
+        sent.extend(b"0\r\nX-Trailer: y\r\n\r\n");
+        sent
+    }
+
+    const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    #[test]
+    fn whole_path_of_a_dropped_body_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            for (size, chunked) in [0, 1, 16383, 16385, 20481, 24000, 1_000_000].into_iter().flat_map(|n| [(n, false), (n, true)]) {
+                let sent = posted(size, chunked);
+                let head = head_end(&sent).unwrap();
+                for cut in [None, Some(head + (sent.len() - head) / 2), Some(sent.len() - 1)] {
+                    let case = format!("{size} {chunked} {cut:?}");
+                    let went = async |keeps: bool| {
+                        let mut way = BodyWay::new(addr, keeps, "").await;
+                        if let Some(cut) = cut.filter(|&cut| cut < sent.len()) {
+                            way.client.write_all(&sent[..cut]).await.unwrap();
+                            way.all_read().await;
+                            assert!(not_asked(&up).await, "{case} {keeps}");
+                            way.client.write_all(&sent[cut..]).await.unwrap();
+                        } else {
+                            way.client.write_all(&[&sent, NEXT].concat()).await.unwrap();
+                        }
+                        let asked = asked_once(&up).await;
+                        let answer = way.answer("\r\n\r\nok").await;
+                        if cut.is_some_and(|cut| cut < sent.len()) { way.client.write_all(NEXT).await.unwrap(); }
+                        assert!(way.answer("\r\n\r\nnext").await.starts_with("HTTP/1.1 200 "), "{case} {keeps}");
+                        assert!(not_asked(&up).await, "{case} {keeps}");
+                        let log = way.logged().await;
+                        assert!(way.kept.as_ref().is_none_or(|dir| size < 24000 || dir.exists()), "{case}");
+                        way.end().await;
+                        (answer, asked, log)
+                    };
+                    let both = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await;
+                    let (dropped, kept) = both.unwrap_or_else(|| panic!("{case}"));
+                    assert_eq!(dropped, kept, "{case}");
+                    assert!(dropped.0.starts_with("HTTP/1.1 200 ") && dropped.1.starts_with("POST /a HTTP/1.1\r\n") && dropped.1.ends_with("\r\n\r\n"), "{case} {dropped:?}");
+                    assert!(dropped.2.starts_with(&format!("200 {} ", sent.len())), "{case} {}", dropped.2);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn whole_path_of_a_dropped_body_that_fails_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            let (long, chunks) = (posted(1_000_000, false), posted(1_000_000, true));
+            let started = |size: usize, then: &[u8]| {
+                let mut sent = posted(size, true);
+                sent.truncate(sent.len() - b"0\r\nX-Trailer: y\r\n\r\n".len());
+                sent.extend(then);
+                sent
+            };
+            for (name, sent, leaves, status) in [
+                ("too long", b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 1000001\r\n\r\n".to_vec(), false, 413),
+                ("first chunk too long", started(0, b"f4241\r\n"), false, 413),
+                ("later chunk too long", started(900_000, b"186a1\r\n"), false, 413),
+                ("first chunk malformed", started(0, b"z\r\n"), false, 400),
+                ("later chunk malformed", started(100_000, b"z\r\n"), false, 400),
+                ("stops", long[..500_000].to_vec(), false, 408),
+                ("stops in chunks", chunks[..500_000].to_vec(), false, 408),
+                ("leaves", long[..500_000].to_vec(), true, 400),
+                ("leaves in chunks", chunks[..500_000].to_vec(), true, 400),
+            ] {
+                let went = async |keeps: bool| {
+                    let mut way = BodyWay::new(addr, keeps, if status == 408 { "client_body_timeout 1s;" } else { "" }).await;
+                    way.client.write_all(&sent).await.unwrap();
+                    let mut answer = Vec::new();
+                    if leaves {
+                        way.all_read().await;
+                        way.client.shutdown().await.unwrap();
+                    }
+                    way.client.read_to_end(&mut answer).await.unwrap();
+                    let log = way.logged().await;
+                    way.end().await;
+                    assert!(not_asked(&up).await, "{name} {keeps}");
+                    let answer = String::from_utf8(answer).unwrap();
+                    (answer.lines().filter(|l| !l.starts_with("Date: ")).collect::<Vec<_>>().join("\n"), log)
+                };
+                let both = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await;
+                let (dropped, kept) = both.unwrap_or_else(|| panic!("{name}"));
+                assert_eq!(dropped, kept, "{name}");
+                assert!(dropped.1.starts_with(&format!("{status} ")), "{name} {dropped:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn whole_path_of_a_dropped_body_over_http2_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            let went = async |keeps: bool| {
+                let mut way = BodyWay::new(addr, keeps, "http2 on;").await;
+                way.client.write_all(&[crate::h2::PREFACE, b"\0\0\0\x04\0\0\0\0\0", &[0, 0, 6, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 0x84, 0x41, 1, b'a']].concat()).await.unwrap();
+                let (mut left, mut windows, mut got) = (1_000_000, [65535_i64; 2], Vec::new());
+                let (mut answer, mut asked, mut ended) = (Vec::new(), None, false);
+                while !ended {
+                    while got.len() >= 9 {
+                        let n = usize::from(got[0]) << 16 | usize::from(got[1]) << 8 | usize::from(got[2]);
+                        if got.len() < 9 + n { break }
+                        let frame: Vec<u8> = got.drain(..9 + n).collect();
+                        let number = |at: usize| i64::from(u32::from_be_bytes(frame[at..at + 4].try_into().unwrap()));
+                        match frame[3] {
+                            0 | 1 => { answer.push(frame[9..].to_vec()); ended |= frame[4] & 1 != 0; }
+                            4 => for at in (9..9 + n).step_by(6).filter(|&at| frame[at..at + 2] == [0, 4]) { windows[1] += number(at + 2) - 65535; },
+                            8 => windows[usize::from(number(5) != 0)] += number(9),
+                            kind => panic!("{kind} {frame:?}"),
+                        }
+                    }
+                    let n = (left - 1).min(16384).min(windows[0]).min(windows[1]);
+                    if left == 1 && windows.iter().all(|&w| w > 0) {
+                        way.all_read().await;
+                        assert!(not_asked(&up).await, "{keeps}");
+                        way.client.write_all(&[0, 0, 1, 0, 1, 0, 0, 0, 1, b'x']).await.unwrap();
+                        left = 0;
+                        asked = Some(asked_once(&up).await);
+                    } else if n > 0 {
+                        let size = (n as u32).to_be_bytes();
+                        way.client.write_all(&[&size[1..], &[0, 0, 0, 0, 0, 1], &vec![b'x'; n as usize]].concat()).await.unwrap();
+                        (left, windows) = (left - n, windows.map(|w| w - n));
+                    } else if !ended {
+                        assert!(way.client.read_buf(&mut got).await.unwrap() > 0, "{keeps} {left}");
+                    }
+                }
+                let log = way.logged().await;
+                assert!(way.kept.as_ref().is_none_or(|dir| dir.exists()));
+                way.end().await;
+                (answer, asked, log)
+            };
+            let (dropped, kept) = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await.unwrap();
+            assert_eq!(dropped, kept);
+            assert!(dropped.0.concat().ends_with(b"ok") && dropped.2.starts_with("200 "), "{dropped:?}");
+        });
     }
 
     #[test]
@@ -18051,6 +18495,53 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         length(100);
         load(&r, &config.servers[0].level, &mut resp);
         assert!(resp.body.is_empty() && resp.cut.unwrap().malformed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_over_tls_goes_out_in_larger_pieces_while_the_client_takes_them() {
+        let _busy = serving_on();
+        let (dir, data) = (files("larger-pieces"), letters(4 << 20));
+        let path = dir.join("f");
+        let (small, large) = (PIECE as usize, LARGER as usize);
+        let send = |len: usize, to: usize, slow: bool| {
+            std::fs::write(&path, &data[..len]).unwrap();
+            let (config, r, resp) = unread(&dir, "GET /f HTTP/1.0\n\n");
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(to as u64).unwrap();
+            PIECES.take();
+            let (sent, got) = block_on(async {
+                let (mut s, mut client) = crate::tls::tests::pair_over_tls().await;
+                if slow { s.socket(|s| s.set_send_buffer_size(200_000)).unwrap().unwrap(); }
+                let reads = crate::clock::spawn_local(async move {
+                    if slow { tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let mut got = Vec::new();
+                    let _ = client.read_to_end(&mut got).await;
+                    got
+                });
+                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), (None, |_, _| Vec::new())).await;
+                let _ = s.shutdown().await;
+                drop(s);
+                (sent, reads.await.unwrap())
+            });
+            assert!(got[..4] == *b"head" && got[4..] == data[..got.len() - 4], "{len} {to}");
+            (sent, got.len() - 4, PIECES.take())
+        };
+        for len in [1, small - 1, small, small + 1, 2 * small, large - 1, large, large + 1, small + large, small + large + 1, 2 * large, 3 * large + 7, 1 << 20] {
+            let (sent, got, _) = send(len, len, false);
+            assert_eq!((sent, got), ((true, (4 + len, len), Vec::new()), len));
+        }
+        let (.., pieces) = send(small + 2 * large + 5, small + 2 * large + 5, false);
+        assert_eq!(pieces, [(small, None), (large, None), (large, None), (5, None)]);
+        let (sent, got, pieces) = send(4 << 20, 4 << 20, true);
+        assert!(sent.0 && got == 4 << 20 && pieces.iter().any(|p| p.0 == large), "{pieces:?}");
+        let waits: Vec<_> = pieces.iter().enumerate().filter_map(|(i, p)| Some((i, p.1?))).collect();
+        assert!(!waits.is_empty() && waits.iter().all(|&(i, held)| held <= small && pieces.get(i + 1).is_none_or(|p| p.0 <= small)), "{pieces:?}");
+        for (to, kept, read) in [(100_000, 98_304, 1696), (small, small, 0), (small + large, small + large, 0), (250_000, 229_376, 20_624)] {
+            let (sent, got, _) = send(1 << 20, to, false);
+            assert_eq!((sent, got), ((false, (4 + kept, kept), Vec::new()), kept));
+            let log = std::fs::read_to_string(dir.join("errors")).unwrap();
+            assert!(log.lines().last().unwrap().contains(&format!("pread() read only {read} of 32768 from ")), "{log}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -157,6 +157,7 @@ level! {
     pub passed: K::Passed,
     pub short: K::Short,
     pub unguarded: bool,
+    pub unused_body: bool,
 }
 
 impl<K: kind::Kind> LevelOf<K> {
