@@ -2826,7 +2826,7 @@ mod tests {
             page("a space before the variable", "auth_request /check; add_header X-User ' $user'; proxy_set_header X-User ' $user';"),
             Pair { passed: (1, 0), ..plain("HEAD", "HEAD /p HTTP/1.1\r\nHost: s.t:80\r\n\r\n") },
             Pair { passed: (0, 0), ..plain("a body", "POST /p HTTP/1.1\r\nHost: s.t:80\r\nContent-Length: 4\r\n\r\nbody") },
-            Pair { passed: (1, 0), asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\n\r\n", ..page("X-Forwarded-For once", "auth_request /check; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Real-IP $remote_addr;") },
+            Pair { asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\n\r\n", ..page("X-Forwarded-For once", "auth_request /check; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Real-IP $remote_addr;") },
             Pair { passed: (1, 0), asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n", ..page("X-Forwarded-For twice", "auth_request /check; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Real-IP $remote_addr;") },
             Pair { passed: (1, 0), ..plain("X-Forwarded-For twice, passed on", "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n") },
             Pair { asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\n\r\n", ..page("X-Forwarded-For once without a log", "auth_request /check; access_log off; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;") },
