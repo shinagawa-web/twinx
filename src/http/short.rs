@@ -1075,7 +1075,7 @@ pub fn over_h3(config: &Config, listen: SocketAddr) -> bool {
 pub(crate) enum Framed { Whole(usize, (Vec<u8>, Vec<u8>)), Proxied(usize) }
 
 pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<Framed> {
-    let started = crate::clock::Stamp::now();
+        let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
     if let Short::Proxy(_) = short { return addrs.3.as_ref().is_none_or(|s| !s.early).then_some(Framed::Proxied(level.http2_chunk_size)) }
     let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
@@ -2877,6 +2877,169 @@ mod tests {
             let failed: Vec<_> = usual.0.iter().filter(|((name, ..), line)| !name.starts_with("204") && !name.starts_with("304") && !name.starts_with("500") && !line.contains(" HTTP/1.1 200 ")).map(|((name, ..), _)| *name).collect();
             assert_eq!(failed, ["100 first", "content-length not a number"]);
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves { Never, Closes, Resets }
+
+    enum Does { Sends(Vec<u8>), Pauses, Closes, Resets }
+
+    struct Broken { name: &'static str, gives: &'static str, does: Vec<Vec<Does>>, leaves: Leaves, taken: bool }
+
+    fn broken_over_h2(stream: u8) -> Vec<Broken> {
+        use Does::{Closes, Pauses, Resets, Sends};
+        let whole = || h2_answer(stream);
+        let (head, in_body) = (whole().len() - 20, whole().len() - 6);
+        let begins = |n: usize| Sends(whole()[..n].to_vec());
+        let reset = |code: u8| h2_frame(3, 0, stream, &[0, 0, 0, code]);
+        let goaway = |last: u8, code: u8| h2_frame(7, 0, 0, &[0, 0, 0, last, 0, 0, 0, code]);
+                let started = |then: Vec<u8>| [&whole()[..head], &h2_frame(0, 0, stream, b"hello"), &then].concat();
+        let case = |name, gives, does| Broken { name, gives, does, leaves: Leaves::Never, taken: false };
+        let left = |name, gives, does, leaves| Broken { name, gives, does: vec![does], leaves, taken: false };
+        vec![
+            case("closes before the answer", "200 502, 200", vec![vec![Closes]]),
+            case("closes later before the answer", "200 502, 200", vec![vec![Pauses, Closes]]),
+            case("resets before the answer", "200 502, 200", vec![vec![Resets]]),
+            case("resets later before the answer", "200 502, 200", vec![vec![Pauses, Resets]]),
+            case("closes twice", "502 502, 502", vec![vec![Closes], vec![Closes]]),
+            case("resets twice", "502 502, 502", vec![vec![Resets], vec![Resets]]),
+            case("closes in the head", "200 502, 200", vec![vec![begins(12), Pauses, Closes]]),
+            case("resets in the head", "200 502, 200", vec![vec![begins(12), Pauses, Resets]]),
+            case("closes after the head", "200 200", vec![vec![begins(head), Pauses, Closes]]),
+            case("resets after the head", "200 200", vec![vec![begins(head), Pauses, Resets]]),
+            case("closes in the body", "200 200", vec![vec![begins(in_body), Pauses, Closes]]),
+            case("closes in the body at once", "200 200", vec![vec![begins(in_body), Closes]]),
+            case("resets in the body", "200 200", vec![vec![begins(in_body), Pauses, Resets]]),
+            case("closes between two DATA", "200 200", vec![vec![Sends(started(Vec::new())), Pauses, Closes]]),
+            case("REFUSED_STREAM", "502 502", vec![vec![Sends(reset(7))]]),
+            case("REFUSED_STREAM twice", "502 502", vec![vec![Sends(reset(7))], vec![Sends(reset(7))]]),
+            case("INTERNAL_ERROR", "502 502", vec![vec![Sends(reset(2))]]),
+            case("REFUSED_STREAM in the body", "200 200", vec![vec![Sends(started(reset(7)))]]),
+            case("INTERNAL_ERROR in the body", "200 200", vec![vec![Sends(started(reset(2)))]]),
+            case("INTERNAL_ERROR later in the body", "200 200", vec![vec![Sends(started(Vec::new())), Pauses, Sends(reset(2))]]),
+            case("GOAWAY, then the answer", "200 200", vec![vec![Sends([goaway(stream, 0), whole()].concat())]]),
+            case("GOAWAY, then the answer later", "200 200", vec![vec![Sends(goaway(stream, 0)), Pauses, Sends(whole())]]),
+            case("GOAWAY, then closes", "200 502, 200", vec![vec![Sends(goaway(stream, 0)), Pauses, Closes]]),
+            case("GOAWAY without the request", "502 502", vec![vec![Sends(goaway(1, 0)), Pauses, Closes]]),
+            case("GOAWAY with an error", "200 502, 200", vec![vec![Sends(goaway(stream, 2)), Pauses, Closes]]),
+            case("GOAWAY right behind the answer", "200 200", vec![vec![Sends([whole(), goaway(stream, 0)].concat())]]),
+            Broken { taken: true, ..case("GOAWAY behind the answer later", "200 200", vec![vec![Sends(whole()), Pauses, Sends(goaway(stream, 0))]]) },
+            Broken { taken: true, ..case("closes behind the answer later", "200 200", vec![vec![Sends(whole()), Pauses, Closes]]) },
+            case("silent", "504 504", vec![vec![]]),
+            case("silent in the head", "504 504", vec![vec![begins(12)]]),
+            case("silent in the body", "200 200", vec![vec![begins(in_body)]]),
+            left("the client closes", "499 -", vec![], Leaves::Closes),
+            left("the client resets", "499 -", vec![], Leaves::Resets),
+            left("the client closes in the head", "499 -", vec![begins(12)], Leaves::Closes),
+            left("the client closes in the body", "499 200", vec![begins(in_body)], Leaves::Closes),
+            left("the client resets in the body", "499 200", vec![begins(in_body)], Leaves::Resets),
+        ]
+    }
+
+    async fn breaking_over_h2(listener: tokio::net::TcpListener, case: usize, heard: Rc<RefCell<Vec<Vec<Vec<u8>>>>>, (asked, done): (Rc<Cell<usize>>, Rc<Cell<usize>>)) {
+        loop {
+            let (mut conn, heard, asked, done) = (listener.accept().await.unwrap().0, heard.clone(), asked.clone(), done.clone());
+            let number = heard.borrow().len();
+            heard.borrow_mut().push(Vec::new());
+            crate::clock::spawn_local(async move {
+                let (mut got, mut greeted) = (Vec::new(), false);
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !greeted && got.starts_with(crate::h2::PREFACE) { got.drain(..crate::h2::PREFACE.len()); greeted = true; }
+                    while let Some(head) = got.first_chunk::<9>().copied().filter(|_| greeted) {
+                        let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                        if got.len() < end { break }
+                        heard.borrow_mut()[number].push(got.drain(..end).collect());
+                        if head[3] != 1 { continue }
+                        let turn = asked.replace(asked.get() + 1);
+                        let does = broken_over_h2(head[8]).swap_remove(case).does.into_iter().nth(turn.wrapping_sub(1));
+                        let mut ends = false;
+                        for step in does.unwrap_or_else(|| vec![Does::Sends(h2_answer(head[8]))]) {
+                            match step {
+                                Does::Sends(bytes) => { let _ = conn.write_all(&bytes).await; }
+                                Does::Pauses => tokio::time::sleep(Duration::from_millis(10)).await,
+                                Does::Closes => ends = true,
+                                Does::Resets => { socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap(); ends = true; }
+                            }
+                        }
+                        if ends { drop(conn); done.set(done.get() + 1); return }
+                        done.set(done.get() + 1);
+                    }
+                }
+                heard.borrow_mut()[number].push(Vec::new());
+            });
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Broke { answers: Vec<(Vec<String>, bool)>, lines: Vec<String>, errors: Vec<String>, heard: Vec<Vec<Vec<u8>>> }
+
+    async fn broke_over_h2(case: usize, lines: &str, short: bool) -> Broke {
+        let Broken { name, leaves, taken, .. } = broken_over_h2(1).swap_remove(case);
+        let (log, errors) = (super::super::tests::log_path("h2-broken"), super::super::tests::log_path("h2-broken-errors"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = listener.local_addr().unwrap();
+        let limit = if name.starts_with("silent") { "proxy_read_timeout 200ms;" } else { "" };
+        OVER_H2.set(short);
+        let config = Arc::new(built(&format!("log_format l '$status $upstream_status|$request $body_bytes_sent $bytes_sent $upstream_addr $upstream_response_length $upstream_bytes_sent $upstream_bytes_received'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; error_log {} info; location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {limit} {lines} }} }}", errors.display(), log.display())));
+        OVER_H2.set(false);
+        assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
+        let (heard, asked, done) = (Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let _backend = crate::clock::spawn_local(breaking_over_h2(listener, case, heard.clone(), (asked.clone(), done.clone())));
+        let pause = || tokio::time::sleep(Duration::from_millis(5));
+        let (mut kept, mut answers) = (None, Vec::new());
+        for turn in 0..3 {
+            let (mut client, task) = match kept.take() {
+                Some(kept) => kept,
+                None => {
+                    let (client, server) = ends().await;
+                    (client, crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new())))
+                }
+            };
+            let (before, conns) = (asked.get(), heard.borrow().len());
+            PASSED.set((0, 0));
+            client.write_all(ASKED.as_bytes()).await.unwrap();
+            let leaves = if turn == 1 { leaves } else { Leaves::Never };
+            let (mut text, mut closed) = (Vec::new(), false);
+            if leaves == Leaves::Never { while !closed && !is_whole(&text) { closed = client.read_buf(&mut text).await.unwrap() == 0; } }
+            while asked.get() == before || done.get() < asked.get() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            pause().await;
+            closed |= client.try_read_buf(&mut text).is_ok_and(|n| n == 0);
+            if leaves == Leaves::Resets { socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO)).unwrap(); }
+            if closed || leaves != Leaves::Never || turn == 2 { drop(client); task.await.unwrap(); pause().await; } else { kept = Some((client, task)); }
+            let (took, handed) = PASSED.get();
+            match turn {
+                _ if !short => assert_eq!((took, handed), (0, 0), "{name}"),
+                0 => assert_eq!((took, handed), (0, 0), "{name}"),
+                1 => assert_eq!((took, handed), if taken { (1, 0) } else { (0, 1) }, "{name}"),
+                _ => assert_eq!(took + handed, u32::from(heard.borrow().len() == conns), "{name}"),
+            }
+            answers.push((undated(&text), closed));
+        }
+        let heard = heard.borrow().clone();
+        let read = |log| super::super::tests::logged(log).replace(&up.to_string(), "UP");
+        Broke {
+            answers, heard,
+            lines: read(&log).lines().map(String::from).collect(),
+            errors: read(&errors).lines().map(|l| l.splitn(3, ' ').last().unwrap().to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_broken_connection_of_a_backend_asked_over_http2_on_the_short_path_ends_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let mut wrong = Vec::new();
+        for lines in ["", "proxy_next_upstream off;"] {
+            for (case, Broken { name, gives, .. }) in broken_over_h2(1).into_iter().enumerate() {
+                let (usual, now) = crate::stream::block_on(async {
+                    let limited = |short| tokio::time::timeout(Duration::from_secs(20), broke_over_h2(case, lines, short));
+                    (limited(false).await.expect(name), limited(true).await.expect(name))
+                });
+                let gives = if lines.starts_with("proxy_next") && gives.contains(", ") { "502 502" } else { gives };
+                assert_eq!(usual.lines.len(), 3, "{lines} {name} {usual:?}");
+                if now != usual || usual.lines[1].split('|').next() != Some(gives) { wrong.push(format!("{lines} {name}\n  now {now:?}\nusual {usual:?}")); }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
