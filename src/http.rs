@@ -2051,10 +2051,11 @@ impl Response {
 }
 
 pub(crate) const PIECE: u64 = 32768;
+const LARGER: u64 = 4 * PIECE;
 const LARGE: u64 = 256 << 10;
 
 #[derive(Debug)]
-struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, keep: crate::kept::Keep }
+struct FileBody { file: crate::ofc::Handle, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, cached: bool, keep: crate::kept::Keep }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -2098,7 +2099,7 @@ impl FileBody {
 
 fn from_cache(e: &mut crate::cache::Found) -> (Option<Arc<Vec<u8>>>, Option<Box<FileBody>>) {
     match e.source.take() {
-        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0, keep: Default::default() }))),
+        Some(crate::cache::Source { file, path, start, len }) => (None, Some(Box::new(FileBody { file: file.into(), path, start, len, coder: None, directio: 0, cached: true, keep: Default::default() }))),
         None => (Some(e.body.clone()), None),
     }
 }
@@ -2205,6 +2206,11 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
         if !whole { return (false, (0, 0), Vec::new()) }
     }
     let direct = plain && sends_files(stream);
+    if matches!(stream, Stream::Server(_, None)) && !file.cached && !chunked && through.is_none() && file.coder.is_none() && file.directio == 0 && resp.parts.is_empty() && resp.lead.is_empty() && pace.rate == 0 && file.len > PIECE {
+        let mut passed = 0;
+        let written = tokio::select! { biased; written = send_growing(stream, &mut file, head, (&mut pace, &mut passed), asked) => written, () = halted() => false };
+        return (written, (pace.sent, passed), Vec::new())
+    }
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { resp.parts.iter().map(|p| p.2).fold(file.len, u64::max).min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending, length) = (send_timeout(asked.1), Some(ending), resp.lead.len() + file.len as usize + resp.parts.iter().map(|p| p.0.len() + p.2 as usize).sum::<usize>());
     let (mut parts, none) = (resp.parts.iter(), &[][..]);
@@ -2267,6 +2273,60 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
     };
     let written = tokio::select! { biased; written = written => written, () = halted() => false };
     (written, (pace.sent, passed), trailers)
+}
+
+#[cfg(test)]
+thread_local! { static PIECES: RefCell<Vec<(usize, Option<usize>)>> = const { RefCell::new(Vec::new()) } }
+
+async fn send_growing(stream: &mut Stream, file: &mut FileBody, mut head: &[u8], (pace, passed): (&mut Pace, &mut usize), asked: (&Request, &Level)) -> bool {
+    let (mut buf, mut most) = (Vec::new(), PIECE);
+    while file.len > 0 {
+        if most > PIECE && !has_room(stream, file.len.min(most) as usize) { most = PIECE; }
+        let n = file.len.min(most) as usize;
+        let larger = n > PIECE as usize;
+        if buf.capacity() < n || !larger && buf.capacity() > PIECE as usize { buf = Vec::with_capacity(n); }
+        buf.clear();
+        if larger {
+            if !matches!(read_behind(&file.file, &mut buf, n, file.start), Ok(got) if got == n) {
+                most = PIECE;
+                continue
+            }
+        } else if !file.read_spare(0, &mut buf, n, asked) { return false }
+        (file.start, file.len) = (file.start + n as u64, file.len - n as u64);
+        if file.len == 0 && asked.1.tcp_nodelay { set_nodelay(stream, asked.0); }
+        let before = pace.sent;
+        let now = send_now(stream, &[head, &buf], pace).await;
+        let sent = match now {
+            Some(sent) => sent,
+            None => {
+                let taken = pace.sent - before;
+                let (led, held) = (taken.min(head.len()), taken.saturating_sub(head.len()));
+                if larger && held == n { buf = Vec::new(); }
+                let left = buf.get(held..).unwrap_or_default();
+                #[cfg(test)]
+                PIECES.with_borrow_mut(|p| p.push((n, Some(buf.capacity()))));
+                send_watched(stream, &[&head[led..], left], pace, send_timeout(asked.1)).await
+            }
+        };
+        #[cfg(test)]
+        if now.is_some() { PIECES.with_borrow_mut(|p| p.push((n, None))); }
+        *passed += (pace.sent - before).saturating_sub(head.len()).min(n);
+        if !sent { return false }
+        most = if now.is_some() { LARGER } else { PIECE };
+        head = &[];
+    }
+    true
+}
+
+fn has_room(stream: &Stream, len: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    stream.socket(|s| {
+        let mut info = [0u32; 9];
+        let mut size = size_of_val(&info) as libc::socklen_t;
+        let got = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_MEMINFO, info.as_mut_ptr().cast(), &mut size) };
+        let (most, queued) = (info[3] as usize, info[5] as usize);
+        got == 0 && most.saturating_sub(queued) >= len + len / 16
+    }).unwrap_or(false)
 }
 
 async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 3], &[u8]), file: &mut FileBody, mut parts: std::slice::Iter<'_, (Vec<u8>, u64, u64)>, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
@@ -7257,7 +7317,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0, keep: Default::default() }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: to - from, coder: None, directio: 0, cached: false, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -7297,7 +7357,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0, keep: Default::default() }));
+    let file = Some(Box::new(FileBody { file, path, start: from, len: size - from, coder: None, directio: 0, cached: false, keep: Default::default() }));
     Some(Response { status: 200, ctype: Some(ctype), headers: headers.into_iter().map(field).collect(), file, lead, ranges: true, ..Response::default() })
 }
 
@@ -7582,7 +7642,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         None => (file, 0),
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
-    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, keep: crate::kept::Keep::of(&meta) }));
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, cached: false, keep: crate::kept::Keep::of(&meta) }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
@@ -15537,7 +15597,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let mut table: [u8; 256] = std::array::from_fn(|i| i as u8);
         table[usize::from(b'X')] = b'Y';
         let coder = Some(Box::new(Coder::recode(&table)));
-        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0, keep: Default::default() }));
+        let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 0, len: 20, coder, directio: 0, cached: false, keep: Default::default() }));
         let mut resp = Response { status: 200, ranges: true, file, ..Response::default() };
         let r = request("GET / HTTP/1.0\nRange: bytes=0-9, 10-19\n\n").1;
         range(&r, &Level::default(), &mut resp);
@@ -15554,7 +15614,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let path = std::env::temp_dir().join(format!("twinx-lead-range-{}", std::process::id()));
         std::fs::write(&path, b"..0123456789").unwrap();
         for (asked, wanted) in [("0-1,3-6", ["ab", "d012"]), ("5-6,1-2", ["12", "bc"]), ("4-4,0-12", ["0", "abcd012345678"])] {
-            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0, keep: Default::default() }));
+            let file = Some(Box::new(FileBody { file: std::fs::File::open(&path).unwrap().into(), path: path.clone(), start: 2, len: 10, coder: None, directio: 0, cached: false, keep: Default::default() }));
             let mut resp = Response { status: 200, ranges: true, lead: b"abcd".to_vec(), file, ..Response::default() };
             let r = request(&format!("GET / HTTP/1.0\nRange: bytes={asked}\n\n")).1;
             range(&r, &Level::default(), &mut resp);
@@ -17937,6 +17997,53 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         length(100);
         load(&r, &config.servers[0].level, &mut resp);
         assert!(resp.body.is_empty() && resp.cut.unwrap().malformed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_over_tls_goes_out_in_larger_pieces_while_the_client_takes_them() {
+        let _busy = serving_on();
+        let (dir, data) = (files("larger-pieces"), letters(4 << 20));
+        let path = dir.join("f");
+        let (small, large) = (PIECE as usize, LARGER as usize);
+        let send = |len: usize, to: usize, slow: bool| {
+            std::fs::write(&path, &data[..len]).unwrap();
+            let (config, r, resp) = unread(&dir, "GET /f HTTP/1.0\n\n");
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(to as u64).unwrap();
+            PIECES.take();
+            let (sent, got) = block_on(async {
+                let (mut s, mut client) = crate::tls::tests::pair_over_tls().await;
+                if slow { s.socket(|s| s.set_send_buffer_size(200_000)).unwrap().unwrap(); }
+                let reads = crate::clock::spawn_local(async move {
+                    if slow { tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let mut got = Vec::new();
+                    let _ = client.read_to_end(&mut got).await;
+                    got
+                });
+                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), (None, |_, _| Vec::new())).await;
+                let _ = s.shutdown().await;
+                drop(s);
+                (sent, reads.await.unwrap())
+            });
+            assert!(got[..4] == *b"head" && got[4..] == data[..got.len() - 4], "{len} {to}");
+            (sent, got.len() - 4, PIECES.take())
+        };
+        for len in [1, small - 1, small, small + 1, 2 * small, large - 1, large, large + 1, small + large, small + large + 1, 2 * large, 3 * large + 7, 1 << 20] {
+            let (sent, got, _) = send(len, len, false);
+            assert_eq!((sent, got), ((true, (4 + len, len), Vec::new()), len));
+        }
+        let (.., pieces) = send(small + 2 * large + 5, small + 2 * large + 5, false);
+        assert_eq!(pieces, [(small, None), (large, None), (large, None), (5, None)]);
+        let (sent, got, pieces) = send(4 << 20, 4 << 20, true);
+        assert!(sent.0 && got == 4 << 20 && pieces.iter().any(|p| p.0 == large), "{pieces:?}");
+        let waits: Vec<_> = pieces.iter().enumerate().filter_map(|(i, p)| Some((i, p.1?))).collect();
+        assert!(!waits.is_empty() && waits.iter().all(|&(i, held)| held <= small && pieces.get(i + 1).is_none_or(|p| p.0 <= small)), "{pieces:?}");
+        for (to, kept, read) in [(100_000, 98_304, 1696), (small, small, 0), (small + large, small + large, 0), (250_000, 229_376, 20_624)] {
+            let (sent, got, _) = send(1 << 20, to, false);
+            assert_eq!((sent, got), ((false, (4 + kept, kept), Vec::new()), kept));
+            let log = std::fs::read_to_string(dir.join("errors")).unwrap();
+            assert!(log.lines().last().unwrap().contains(&format!("pread() read only {read} of 32768 from ")), "{log}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
