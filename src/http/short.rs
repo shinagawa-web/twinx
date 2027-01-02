@@ -107,7 +107,11 @@ pub struct Files {
     after: Vec<u8>,
     plain: bool,
     indexed: bool,
+    zips: Option<Zips>,
 }
+
+#[derive(Debug)]
+struct Zips { other: bool, unlike: Vec<String>, index: bool, asked_first: bool }
 
 const CLOSE: &str = "Connection: close\r\n";
 
@@ -191,13 +195,13 @@ impl<'a> Asked<'a> {
 impl Short {
     pub fn of(level: &Level, path: &str) -> Option<Short> {
         let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
-            && !level.gzip && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
+            && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
             && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
             && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.slice == 0
             && !level.keepalive_disable_safari && !level.reset_timedout_connection && !level.keepalive_timeout.is_zero();
         let idle = level.script.iter().all(idle);
         let files = level.proxy.is_none() && level.fastcgi.is_none() && idle;
-        if !plain || !files && (level.expires.is_some() || level.try_files.is_some()) { return None }
+        if !plain || !files && (level.gzip || level.expires.is_some() || level.try_files.is_some()) { return None }
         if level.proxy.is_some() { return Direct::of(level, path).map(Short::Proxy) }
         if level.fastcgi.is_some() { return Records::of(level).map(Short::Fastcgi) }
         if idle { Files::of(level).map(Short::Files) } else { Text::of(level).map(Arc::new).map(Short::Text) }
@@ -223,6 +227,28 @@ impl Short {
             }
             Short::Proxy(_) | Short::Fastcgi(_) => None,
         }
+    }
+}
+
+impl Zips {
+    fn of(level: &Level) -> Option<Zips> {
+        if !level.gzip { return None }
+        let typed = |ext: &str| gzip_typed(level, &content_type(level, ext));
+        let other = typed("");
+        let mut unlike: Vec<String> = match &level.types {
+            Some(types) => types.keys().filter(|ext| typed(ext) != other).cloned().collect(),
+            None => ["html", "gif", "jpg"].into_iter().filter(|ext| typed(ext) != other).map(String::from).collect(),
+        };
+        unlike.sort_unstable();
+        let mut zips = Zips { other, unlike, index: false, asked_first: false };
+        zips.index = !level.index.is_empty() && level.index.iter().all(|name| name.fixed().is_some_and(|name| zips.touches(name)));
+        zips.asked_first = level.try_files.as_ref().is_some_and(|tf| matches!(tf.files.first(), Some((name, false)) if matches!(name.0[..], [Part::Var(_)])));
+        Some(zips)
+    }
+
+    fn touches(&self, uri: &str) -> bool {
+        let ext = exten(uri);
+        self.other != (!ext.is_empty() && self.unlike.iter().any(|unlike| unlike.eq_ignore_ascii_case(ext)))
     }
 }
 
@@ -1015,7 +1041,21 @@ impl Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
             before: started(level, 200).into(), partial: started(level, 206).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
             indexed: !level.random_index && level.index.iter().all(|name| name.fixed().is_some()),
+            zips: Zips::of(level),
         })
+    }
+
+    fn zipped(&self, uri: &str) -> bool {
+        self.zips.as_ref().is_some_and(|zips| zips.touches(uri))
+    }
+
+    fn leaves(&self, level: &Level, path: &str) -> bool {
+        let Some(zips) = &self.zips else { return false };
+        match (path.ends_with('/'), &level.try_files) {
+            (true, None) => zips.index,
+            (true, Some(_)) => false,
+            (false, tries) => (tries.is_none() || zips.asked_first) && zips.touches(path),
+        }
     }
 
     fn open(&self, level: &Level, path: &std::path::Path, range: Option<Span>) -> crate::ofc::Opened {
@@ -1057,10 +1097,11 @@ impl Files {
                 parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => &asked.path }).collect()),
             };
             let path = twinx_engine::try_files::under(&self.base, &name);
-            let got = if *wants_dir && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path, asked.range).map(|(file, meta)| (Some(file), meta)) };
+            let zipped = !*wants_dir && self.zipped(&name);
+            let got = if (*wants_dir || zipped) && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path, asked.range).map(|(file, meta)| (Some(file), meta)) };
             match got {
                 Ok((_, meta)) if meta.is_dir() != *wants_dir => {}
-                Ok((Some(file), meta)) if !*wants_dir => {
+                Ok((Some(file), meta)) if !*wants_dir && !zipped => {
                     if let Cow::Owned(name) = name { let _ = asked.found.set(name); }
                     return Tried::File((file, meta))
                 }
@@ -1076,6 +1117,7 @@ impl Files {
     fn settled<'a, 'b>(&'a self, (server, level): (&'a Server, &'a Level), asked: &mut Asked<'b>, fits: impl Fn(&Level) -> bool) -> Option<(&'a Level, &'a Files, Opened)> where 'a: 'b {
         let (mut level, mut files) = (level, self);
         for moves in 0..=MOST_MOVES {
+            if files.leaves(level, &asked.path) { return None }
             if level.try_files.is_none() && !fits(level) && !asked.path.ends_with('/') { return None }
             match files.found(level, asked) {
                 Tried::File(file) => return fits(level).then_some((level, files, file)),
@@ -1105,7 +1147,7 @@ impl Files {
             file.read_exact_at(&mut room[head..], start).ok()?;
         }
         #[cfg(test)]
-        if level.try_files.is_some() || asked.range.is_some() || asked.path.as_ptr() != asked.target.as_ptr() { TRIED.set(TRIED.get() + 1) }
+        if level.gzip || level.try_files.is_some() || asked.range.is_some() || asked.path.as_ptr() != asked.target.as_ptr() { TRIED.set(TRIED.get() + 1) }
         Some(Size { status: if asked.range.is_some() { 206 } else { 200 }, head, body: room.len() - head })
     }
 
@@ -1302,28 +1344,29 @@ fn pseudo(name: &[u8]) -> Option<usize> {
     [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)
 }
 
-fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
+fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (mut fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     if size > first.max(large) { return None }
-    let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 0);
+    let shown = |value: &[u8]| value.iter().all(|c| (b' '..=b'~').contains(c));
+    let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 4);
+    for (name, value) in fields.by_ref().take(4) {
+        if !shown(value) || own[pseudo(name.strip_prefix(b":")?)?].replace(value).is_some() { return None }
+    }
+    let [Some(method @ (b"GET" | b"HEAD")), Some(b"http" | b"https"), Some(whole), Some(host)] = own else { return None };
+    let (path, dot, rest) = target(whole)?;
+    if !rest.is_empty() { return None }
+    let mut asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer: None, agent: None, tls: socket.1, unlogged: false, range: None, close: false };
+    let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
+    if matches!(short, Short::Files(files) if files.leaves(level, path)) { return None }
     for (name, value) in fields {
         count += 1;
-        if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
-        if let Some(name) = name.strip_prefix(b":") {
-            if own[pseudo(name)?].replace(value).is_some() { return None }
-            continue;
-        }
-        if own.contains(&None) { return None }
+        if count > MOST_HEADERS || !shown(value) { return None }
         let Plain::Known(known) = plain_name(name)? else { continue };
         if seen & 1 << known != 0 && name != b"cookie" { return None }
         seen |= 1 << known;
         match known { 2 => agent = Some(value.trim_ascii()), 8 => referer = Some(value.trim_ascii()), _ => {} }
     }
-    let [Some(method @ (b"GET" | b"HEAD")), Some(b"http" | b"https"), Some(whole), Some(host)] = own else { return None };
-    let (path, dot, rest) = target(whole)?;
-    if !rest.is_empty() { return None }
+    (asked.referer, asked.agent) = (referer, agent);
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, range: None, close: false };
-    let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
 }
@@ -1590,7 +1633,7 @@ mod tests {
         ] {
             assert_eq!(taken_over_h2(&format!("server {{ http2 on; location / {{ {lines} return 200 ok; }} }}"), &[], &[]), short, "{lines}");
         }
-        for (location, short) in [("return 200 ok;", true), ("", true), ("gzip on;", false), ("add_header X_A 1;", false), ("add_header X_A 1; return 200 ok;", false), ("proxy_pass http://b;", true),
+        for (location, short) in [("return 200 ok;", true), ("", true), ("gzip on;", true), ("gzip on; return 200 ok;", false), ("add_header X_A 1;", false), ("add_header X_A 1; return 200 ok;", false), ("proxy_pass http://b;", true),
             ("proxy_set_header Host $http_host; proxy_set_header X-A $scheme://$http_host$request_uri; proxy_set_header X-M $request_method; proxy_pass http://b;", true), ("proxy_set_header X-A $http_a; proxy_pass http://b;", false)] {
             let http = format!("upstream b {{ server 127.0.0.1:9; keepalive 2; }} server {{ listen 80; http2 on; location / {{ {location} }} }} server {{ listen 81; location / {{ return 200 ok; }} }}");
             assert_eq!(over_h2(&built(&http), address()), short, "{location}");
@@ -1843,8 +1886,11 @@ mod tests {
         for (name, value) in fields {
             coded.push(0);
             for text in [name, value] {
-                assert!(text.len() < 127);
-                coded.push(text.len() as u8);
+                match text.len() {
+                    len @ ..127 => coded.push(len as u8),
+                    len @ ..255 => coded.extend([127, (len - 127) as u8]),
+                    len => coded.extend([127, ((len - 127) % 128) as u8 | 128, u8::try_from((len - 127) / 128).unwrap()]),
+                }
                 coded.extend_from_slice(text.as_bytes());
             }
         }
@@ -2912,7 +2958,7 @@ mod tests {
     #[test]
     fn a_location_that_only_sends_files_is_short() {
         let file = &ASKED.replace("/ ", "/a.html ");
-        for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;",
+        for lines in ["", "root /x;", "alias /x/;", "add_header X-A 1;", "types { }", "etag off;", "sendfile on;", "aio threads;", "gzip off;", "gzip on;", "gzip on; gzip_types *; gzip_vary on;", "output_buffers 1 1k;", "open_file_cache max=9;", "autoindex on;", "error_page 404 /x;",
             "expires 1h;", "expires -1h;", "expires 0;", "expires epoch;", "expires max;", "expires off;", "expires modified 1h;", "expires modified -1h;", "expires @15h30m;", "expires 1h; add_header Cache-Control public;",
             "try_files $uri =404;", "try_files $uri $uri/ =404;", "try_files $uri $uri.html /x/$uri/y /z /$host;", "try_files $document_uri @n;",
             "if ($request_method = POST) { return 405; }", "if ($request_method = get) { return 405; }", "if ($request_method = \"\") { return 405; }", "if ($request_method ~ ^P) { return 405; }", "if ($request_method ~ ^get$) { return 405; }", "if ($request_method ~* ^post$) { set $x 1; }",
@@ -2922,7 +2968,7 @@ mod tests {
             }
         }
         for lines in [
-            "root /$host;", "alias /$host/;", "gzip_static on;", "gzip on;", "charset utf-8;", "directio 1;", "aio threads=a$host;", "max_ranges 1;", "disable_symlinks on;", "open_file_cache max=9; open_file_cache_min_uses 2;",
+            "root /$host;", "alias /$host/;", "gzip_static on;", "gzip on; gzip_static on;", "gzip on; gunzip on;", "gzip on; return 200 ok;", "gzip on; proxy_pass http://127.0.0.1:1;", "gzip on; fastcgi_pass 127.0.0.1:1;", "charset utf-8;", "directio 1;", "aio threads=a$host;", "max_ranges 1;", "disable_symlinks on;", "open_file_cache max=9; open_file_cache_min_uses 2;",
             "mp4;", "flv;", "empty_gif;", "stub_status;", "proxy_pass http://127.0.0.1:1;", "fastcgi_pass 127.0.0.1:1;", "try_files /$host =404;", "try_files $uri $uri$is_args =404;", "alias /x/; try_files $uri =404;", "try_files $uri =404; proxy_pass http://127.0.0.1:1;", "try_files $uri =404; fastcgi_pass 127.0.0.1:1;", "expires $arg_a;", "expires modified $arg_a;", "expires max; proxy_pass http://127.0.0.1:1;", "expires off; fastcgi_pass 127.0.0.1:1;", "expires off; return 200 ok;", "limit_rate 1k;", "internal;", "allow all;",
             "add_header X $uri;", "add_header Accept-Ranges none;", "add_header Content-Range a;", "add_header Content-Encoding a;", "add_header ETag a;", "add_header Last-Modified a;", "access_log /dev/null combined if=$arg_a;", "set $x 1;",
             "if ($request_method = GET) { return 405; }", "if ($request_method != GET) { return 405; }", "if ($request_method = HEAD) { return 405; }", "if ($request_method != POST) { }", "if ($request_method ~* ^get$) { return 405; }", "if ($request_method !~ ^GET$) { return 405; }", "if ($request_method !~ ^(get|head)$) { return 405; }",
@@ -3206,8 +3252,8 @@ mod tests {
 
     #[test]
     fn a_log_is_written_on_the_short_path_only_when_each_part_of_its_line_is_known_there() {
-        let taken = |log: &str| taken(&format!("log_format p '$pipe'; log_format q '$upstream_cache_status'; log_format c '$http_cookie'; log_format k escape=json '$request $request_length $msec $http_Referer $http_x_forwarded_for $upstream_addr $server_port'; server {{ location / {{ {log} return 200 ok; }} }}"), ASKED);
-        for log in ["access_log /dev/null;", "access_log /dev/null k;", "access_log /dev/null k buffer=1k flush=1s;", "access_log /dev/null; access_log /dev/null k;", "open_log_file_cache max=9; access_log /dev/null;"] {
+        let taken = |log: &str| taken(&format!("log_format p '$pipe'; log_format q '$upstream_cache_status'; log_format c '$http_cookie'; log_format z '$gzip_ratio'; log_format k escape=json '$request $request_length $msec $http_Referer $http_x_forwarded_for $upstream_addr $server_port'; server {{ location / {{ {log} return 200 ok; }} }}"), ASKED);
+        for log in ["access_log /dev/null;", "access_log /dev/null k;", "access_log /dev/null z;", "access_log /dev/null k buffer=1k flush=1s;", "access_log /dev/null; access_log /dev/null k;", "open_log_file_cache max=9; access_log /dev/null;"] {
             assert!(taken(log), "{log}");
         }
         for log in ["access_log /dev/null p;", "access_log /dev/null q;", "access_log /dev/null c;", "access_log /dev/null; access_log /dev/null p;", "access_log /dev/null combined if=$arg_a;", "access_log /dev/null combined gzip;", "access_log /tmp/$host;", "access_log syslog:server=127.0.0.1:1;"] {
@@ -4675,6 +4721,179 @@ mod tests {
                         all.push((seen, std::fs::read_to_string(&log).unwrap()));
                     }
                     assert_eq!(all[1], all[0], "{location} {uri} {framed}");
+                }
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_gzip_leaves_alone_is_answered_and_logged_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-gzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for at in ["dir", "pic"] { std::fs::create_dir_all(dir.join(at)).unwrap(); }
+        for (name, len) in [("p.jpg", 2000), ("pic/i.jpg", 1500), ("a.css", 2000), ("s.css", 5), ("h.html", 2000), ("dir/index.html", 1000), ("c.txt", 2000), ("x.odd", 2000), ("plain", 2000), ("big.jpg", 40000), ("p.jpg.gz", 30)] {
+            std::fs::write(dir.join(name), (0..len).map(|n| b'a' + (n % 7) as u8).collect::<Vec<_>>()).unwrap();
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        }
+        let types = "types { image/jpeg jpg; text/css css; text/html html; 'text/plain; charset=utf-8' txt; 'application/x-odd; charset=utf-8' odd; } default_type application/octet-stream;";
+        let line = "$request $uri $status $body_bytes_sent $bytes_sent $gzip_ratio $request_length";
+        let some = "gzip on; gzip_types text/css text/plain;";
+        let tried = |fallback: &str| format!("{some} gzip_vary on; try_files $uri $uri/ {fallback};");
+        let cases: Vec<(String, &[&str], bool)> = vec![
+            ("gzip on;".into(), &["html"], true), (some.into(), &["html", "css", "txt"], true), (format!("{some} gzip_vary on;"), &["html", "css", "txt"], true),
+            (format!("{some} gzip_min_length 1; etag off; sendfile on;"), &["html", "css", "txt"], true), ("gzip on; gzip_vary on; gzip_types application/x-odd application/octet-stream;".into(), &["html", "odd", ""], true),
+            ("gzip on; gzip_types *; gzip_vary on;".into(), &["html", "css", "txt", "jpg", "odd", ""], true), (format!("{some} open_file_cache max=9;"), &["html", "css", "txt"], true),
+            (tried("=404"), &["html", "css", "txt"], true), (tried("/p.jpg"), &["html", "css", "txt"], true), (tried("/h.html"), &["html", "css", "txt"], true), (format!("open_file_cache max=9; {}", tried("/h.html")), &["html", "css", "txt"], true),
+            (format!("{some} gzip_vary on; gzip_static on;"), &[], false),
+        ];
+        let date = "Sun, 09 Sep 2001 01:46:40 GMT";
+        let asks = [("", "", true), ("accept-encoding", "gzip, br", true), ("accept-encoding", "gzip;q=0", true), ("range", "bytes=2-9", true), ("if-modified-since", date, false)];
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (lines, touched, short) in &cases {
+                let configs = ["short", "usual"].map(|name| {
+                    let also = if name == "usual" { "access_log /dev/null p;" } else { "" };
+                    let http = format!("{types} log_format p '$pipe'; log_format l '{line}'; server {{ http2 on; root {0}; error_log /dev/null; access_log {0}/{name}.log l; {also} index index.html i.jpg; location / {{ {lines} }} }}", dir.display());
+                    let config = Arc::new(built(&http));
+                    assert_eq!(config.servers[0].locations[0].level.short.is_some(), name == "short" && *short, "{lines}");
+                    (name, config)
+                });
+                for path in ["p.jpg", "a.css", "s.css", "h.html", "c.txt", "x.odd", "plain", "big.jpg", "dir/", "pic/", "none"] {
+                    let end = match path {
+                        "dir/" => Some("index.html"), "pic/" => Some("i.jpg"),
+                        "none" => ["p.jpg", "h.html"].into_iter().find(|name| lines.contains(&format!("/{name};"))),
+                        _ => Some(path),
+                    };
+                    let left_alone = end.is_some_and(|name| !touched.contains(&name.rsplit_once('.').map_or("", |(_, ext)| ext)));
+                    for (method, (name, value, plain), framed) in ["GET", "HEAD"].into_iter().flat_map(|m| asks.into_iter().flat_map(move |ask| [(m, ask, false), (m, ask, true)])) {
+                        let said = format!("{lines} {method} {path} {name}: {value} {framed}");
+                        let fits = path != "big.jpg" || name == "range" || method == "HEAD";
+                        let takes = *short && left_alone && plain && fits && !(framed && name == "range");
+                        let mut got = Vec::new();
+                        if path == "big.jpg" && !left_alone && value == "gzip, br" && method == "GET" {
+                            let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                            answered_bytes(&configs[1].1, "GET /big.jpg HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n", (client, listener.accept().await.unwrap().0)).await;
+                            std::fs::write(dir.join("usual.log"), "").unwrap();
+                        }
+                        for (which, config) in &configs {
+                            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                            let server = listener.accept().await.unwrap().0;
+                            TRIED.set(0);
+                            let answer = if framed {
+                                let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                                let path = format!("/{path}");
+                                let mut fields = vec![(":method", method), (":scheme", "http"), (":path", path.as_str()), (":authority", "a")];
+                                if !name.is_empty() { fields.push((name, value)); }
+                                client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(&fields)].concat()).await.unwrap();
+                                let frames = answer_over_h2(&mut client, 1).await;
+                                drop(client);
+                                task.await.unwrap();
+                                let head = frames[0].2.iter().map(|(name, value)| format!("{}: {}\r\n", crate::vars::text(name), crate::vars::text(value))).collect::<String>();
+                                (head, frames[1..].iter().flat_map(|frame| frame.3.clone()).collect::<Vec<u8>>())
+                            } else {
+                                let header = if name.is_empty() { String::new() } else { format!("{name}: {value}\r\n") };
+                                let all = answered_bytes(config, &format!("{method} /{path} HTTP/1.1\r\nHost: a\r\n{header}\r\n"), (client, server)).await;
+                                let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 2;
+                                let head = crate::vars::text(&all[..at]).split_inclusive("\r\n").filter(|line| !line.starts_with("Date: ")).collect::<String>();
+                                (head, all[at..].to_vec())
+                            };
+                            assert_eq!(TRIED.take(), (*which == "short" && takes) as u32, "{which} {said}");
+                            let log = dir.join(format!("{which}.log"));
+                            let logged = std::fs::read_to_string(&log).unwrap();
+                            std::fs::write(&log, "").unwrap();
+                            assert_eq!(logged.lines().count(), 1, "{which} {said}");
+                            got.push((answer, logged));
+                        }
+                        assert!(got[0] == got[1], "{said}\n{}{}{}{}", got[0].0.0, got[0].1, got[1].0.0, got[1].1);
+                        let head = got[0].0.0.to_ascii_lowercase();
+                        if *short && left_alone { assert!(!head.contains("vary:") && !head.contains("content-encoding") && !head.contains("w/") && got[0].1.contains(" - "), "{said} {head} {}", got[0].1); }
+                        let large = !["s.css"].contains(&path);
+                        if *short && end.is_some() && !left_alone && large && plain && name != "range" {
+                            assert_eq!(head.contains("vary: accept-encoding"), lines.contains("gzip_vary on"), "{said} {head}");
+                            assert_eq!(head.contains("content-encoding: gzip"), value == "gzip, br", "{said} {head}");
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const BROWSER: &[(&str, &str)] = &[
+        ("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
+        ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+        ("accept-language", "ja,en-US;q=0.9,en;q=0.8"),
+        ("cache-control", "max-age=0"),
+        ("dnt", "1"),
+        ("priority", "u=0, i"),
+        ("referer", "https://shop.example.com/products?category=furniture&page=1"),
+        ("sec-ch-ua", "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\""),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Windows\""),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-user", "?1"),
+        ("upgrade-insecure-requests", "1"),
+        ("sec-gpc", "1"),
+        ("cookie", "session=7d1f0c52a94e4b0c8f3b6a1e2d5c9087; _ga=GA1.1.1482093377.1764547200; _ga_K3V9X2M1QZ=GS2.1.s1766361600$o4$g1$t1766362211$j52$l0$h0; cart=3f9a1c; theme=light"),
+    ];
+
+    #[test]
+    fn a_file_that_gzip_touches_leaves_before_its_headers_and_is_answered_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-leaves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/dir")).unwrap();
+        for name in ["site.css", "S.CSS", "hero.jpg", "page.html", "odd", "dir/index.html"] { std::fs::write(dir.join("assets").join(name), "abcdefg\n".repeat(512)).unwrap(); }
+        let types = "types { text/css css; image/jpeg jpg; text/html html; } default_type application/octet-stream;";
+        let cases = [
+            ("expires 30d; try_files $uri =404;", ["site.css", "S.CSS", "none.css", "page.html"].as_slice(), ["hero.jpg", "odd"].as_slice()),
+            ("expires 30d; try_files $uri $uri/ /assets/hero.jpg;", &["site.css", "none.css", "page.html"], &["hero.jpg", "odd", "none"]),
+            ("", &["site.css", "S.CSS", "none.css", "page.html", "dir/"], &["hero.jpg", "odd"]),
+            ("gzip_types application/octet-stream;", &["odd", "none", "page.html", "dir/"], &["site.css", "hero.jpg"]),
+            ("gzip_types *;", &["odd", "site.css", "hero.jpg", "dir/"], &[]),
+            ("try_files /assets/hero.jpg $uri =404;", &[], &["site.css", "hero.jpg", "none"]),
+            ("gzip off; try_files $uri =404;", &[], &["site.css", "hero.jpg", "page.html"]),
+        ];
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (lines, leave, stay) in cases {
+                let configs = ["short", "usual"].map(|name| {
+                    let also = if name == "usual" { "access_log /dev/null p;" } else { "" };
+                    let more = if lines.contains("gzip_types") { "" } else { "gzip_types text/css application/javascript;" };
+                    Arc::new(built(&format!("{types} log_format p '$pipe'; gzip on; gzip_vary on; gzip_min_length 1024; server {{ http2 on; root {0}; error_log /dev/null; access_log {0}/{name}.log; {also} add_header X-Content-Type-Options nosniff always; location /assets/ {{ {more} {lines} }} }}", dir.display())))
+                });
+                for (name, left) in leave.iter().map(|name| (name, true)).chain(stay.iter().map(|name| (name, false))) {
+                    let (said, path) = (format!("{lines} {name}"), format!("/assets/{name}"));
+                    let fields = [&[(":method", "GET"), (":scheme", "http"), (":path", path.as_str()), (":authority", "a")], BROWSER].concat();
+                    let read = Cell::new(0);
+                    let counted = fields.iter().map(|(name, value)| { read.set(read.get() + 1); (name.as_bytes(), value.as_bytes()) });
+                    let size = fields.iter().map(|(name, value)| name.len() + value.len()).sum();
+                    assert_eq!(found_h2(&configs[0], address(), (1024, 8192), (counted, size)).is_none(), left, "{said}");
+                    assert_eq!(read.get(), if left { 4 } else { fields.len() }, "{said}");
+                    let mut got = Vec::new();
+                    for (config, which) in configs.iter().zip(["short", "usual"]) {
+                        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                        let server = listener.accept().await.unwrap().0;
+                        TRIED.set(0);
+                        let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                        client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(&fields)].concat()).await.unwrap();
+                        let frames = answer_over_h2(&mut client, 1).await;
+                        drop(client);
+                        task.await.unwrap();
+                        assert_eq!(TRIED.take() > 0, which == "short" && !left, "{which} {said}");
+                        let log = dir.join(format!("{which}.log"));
+                        let logged = std::fs::read_to_string(&log).unwrap();
+                        std::fs::write(&log, "").unwrap();
+                        let untimed = logged.split_once('[').zip(logged.split_once(']')).map(|(before, after)| [before.0, after.1].concat());
+                        let head = frames[0].2.iter().filter(|(name, _)| name != b"expires").cloned().collect::<Vec<_>>();
+                        got.push((head, frames[1..].iter().flat_map(|frame| frame.3.clone()).collect::<Vec<u8>>(), untimed.unwrap()));
+                    }
+                    assert!(got[0] == got[1], "{said}\n{got:?}");
                 }
             }
         });

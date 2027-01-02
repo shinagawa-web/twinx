@@ -1225,7 +1225,7 @@ impl Brief<'_> {
         line.0.iter().all(|part| match part {
             Part::Text(_) => true,
             Part::Var(Var::Http(name)) => ["referer", "user-agent", "host", "x-forwarded-for"].iter().any(|n| name.eq_ignore_ascii_case(n)),
-            Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
+            Part::Var(var) => matches!(var, Var::RemoteAddr | Var::RemoteUser | Var::GzipRatio | Var::TimeLocal | Var::TimeIso8601 | Var::Msec | Var::Request | Var::RequestMethod | Var::Uri | Var::RequestUri
                 | Var::Status | Var::BodyBytesSent | Var::BytesSent | Var::Host | Var::Connection | Var::ConnectionRequests | Var::RequestTime | Var::RequestLength
                 | Var::ServerPort | Var::ServerAddr | Var::ServerName | Var::ServerProtocol | Var::Scheme | Var::RemotePort | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)),
         })
@@ -1250,7 +1250,7 @@ impl Brief<'_> {
                 Var::Http(name) if name.eq_ignore_ascii_case("referer") => self.referer,
                 Var::Http(name) if name.eq_ignore_ascii_case("user-agent") => self.agent,
                 Var::Http(name) if name.eq_ignore_ascii_case("host") => Some(self.host_line),
-                Var::RemoteUser | Var::Http(_) => None,
+                Var::RemoteUser | Var::GzipRatio | Var::Http(_) => None,
                 Var::ServerName => Some(self.server_name.as_bytes()),
                 Var::ServerProtocol => Some(self.version.as_bytes()),
                 Var::Scheme => Some(if self.tls { &b"https"[..] } else { b"http" }),
