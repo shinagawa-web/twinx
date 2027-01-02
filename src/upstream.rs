@@ -532,8 +532,9 @@ impl Upstream {
         self.state.lock()
     }
 
+    // At least one, for the sticky request of an upstream whose servers all drain.
     pub fn tries(&self) -> usize {
-        self.peers.iter().filter(|p| !p.down).count()
+        self.peers.iter().filter(|p| !p.down).count().max(1)
     }
 
     fn lone(&self) -> bool {
@@ -622,7 +623,7 @@ impl Upstream {
 
     fn stickable(&self, i: usize, s: &State, now: u64) -> bool {
         let p = &self.peers[i];
-        (!p.down || p.drain) && !(p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
+        (!p.down || p.drain) && !(self.peers.len() > 1 && p.max_fails > 0 && s.fails >= p.max_fails && now.saturating_sub(s.checked) <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
     }
 
     fn chosen(&self, i: usize, state: &mut [State], tried: &mut [bool], now: u64) -> Option<usize> {
@@ -930,6 +931,8 @@ mod tests {
         let mut one = peers(1, 1);
         (one.peers[0].route, one.peers[0].down, one.peers[0].drain) = (Some("a".into()), true, true);
         one.sticky_route = u.sticky_route.clone();
+        assert_eq!((pick_one(&one, "a"), pick_one(&one, ""), one.tries()), (Some(0), None, 1));
+        one.done(0, true);
         assert_eq!((pick_one(&one, "a"), pick_one(&one, "")), (Some(0), None));
     }
 

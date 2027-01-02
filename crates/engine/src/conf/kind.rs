@@ -15,6 +15,7 @@ pub trait Kind {
     type Proxy: Debug + Clone + Default;
     type Passed: Debug + Clone + Default;
     type Short: Debug + Clone + Default;
+    type Check: Debug + Clone + Default;
     type CertCache: Debug + Clone + Default;
     type ClientTls: Debug + Clone + Default;
     type ServerTls: Debug + Default;
@@ -45,6 +46,7 @@ impl Kind for Plain {
     type Proxy = ();
     type Passed = ();
     type Short = ();
+    type Check = ();
     type CertCache = ();
     type ClientTls = ();
     type ServerTls = ();

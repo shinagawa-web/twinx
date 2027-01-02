@@ -156,6 +156,7 @@ level! {
     pub limit_except: Option<(Vec<String>, Arc<LevelOf<K>>, Written)>,
     pub passed: K::Passed,
     pub short: K::Short,
+    pub check: K::Check,
     pub unguarded: bool,
     pub unused_body: bool,
 }

@@ -76,6 +76,8 @@ pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl_build::Clie
     for s in servers {
         set_clients(&mut s.level, "", clients, cert_caches);
         for l in &mut s.locations { set_clients(&mut l.level, &l.path, clients, cert_caches) }
+        let checks: Vec<_> = std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level)).map(|level| crate::http::Check::found(s, level).map(Arc::new)).collect();
+        for (level, check) in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)).zip(checks) { level.check = check }
     }
 }
 
