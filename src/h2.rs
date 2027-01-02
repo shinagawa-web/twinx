@@ -266,8 +266,7 @@ impl AskedUp {
         let long = if method.len() > MAX_FIELD { Some("method") } else { (path.len() > MAX_FIELD).then_some("URI") };
         let mut head = AskedUp { block: Vec::with_capacity(room), authority: authority.is_some(), length: method.len() + path.len() + 14, long, head_method: method == "HEAD", odd: !plain(method) || !plain(path) };
         if !head.odd && long.is_none() {
-            let place = authority.map(|a| (":authority", a.trim_ascii()));
-            literals(&mut head.block, [(":method", method), (":scheme", scheme)].iter().chain(&place).chain(&[(":path", path)]));
+            pseudo_fields(&mut head.block, method.as_bytes(), scheme.as_bytes(), authority.map(|a| a.trim_ascii().as_bytes()).into_iter(), path.as_bytes());
         }
         head
     }
@@ -711,6 +710,17 @@ fn literals<'a, T: AsRef<[u8]> + 'a>(out: &mut Vec<u8>, fields: impl Iterator<It
 }
 
 const READ_IN_PLACE: usize = 64;
+
+fn pseudo_fields<'a>(out: &mut Vec<u8>, method: &[u8], scheme: &[u8], authorities: impl Iterator<Item = &'a [u8]>, path: &[u8]) {
+    let mut field = |index: u8, held: &[&[u8]], value: &[u8]| match held.iter().position(|h| *h == value) {
+        Some(i) => out.push(0x80 | (index + i as u8)),
+        None => { out.push(index); write_string(out, value, false); }
+    };
+    field(2, &[b"GET", b"POST"], method);
+    field(6, &[b"http", b"https"], scheme);
+    for authority in authorities { field(1, &[], authority); }
+    field(4, &[b"/", b"/index.html"], path);
+}
 
 fn read_frames(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, sid: u32, whole: usize) -> usize {
     #[cfg(test)]
@@ -2099,12 +2109,12 @@ async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, sc
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
     let (method, path) = (std::str::from_utf8(line.next().unwrap_or_default()).unwrap_or_default(), line.next().unwrap_or_default());
-    let mut fields = Vec::with_capacity(3 + head.iter().filter(|&&c| c == b'\n').count());
-    fields.extend([(&b":method"[..], method.as_bytes()), (&b":scheme"[..], scheme.as_bytes()), (&b":path"[..], path)]);
+    let (mut hosts, mut fields) = (Vec::new(), Vec::with_capacity(head.iter().filter(|&&c| c == b'\n').count()));
     for (name, value) in lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))) {
-        if authority && name.eq_ignore_ascii_case(b"host") { fields.insert(2, (b":authority", value)) } else { fields.push((name, value)) }
+        if authority && name.eq_ignore_ascii_case(b"host") { hosts.push(value) } else { fields.push((name, value)) }
     }
     let mut block = Vec::with_capacity(end + 64);
+    pseudo_fields(&mut block, method.as_bytes(), scheme.as_bytes(), hosts.into_iter().rev(), path);
     literals(&mut block, fields.iter());
     let head_method = method == "HEAD";
     buf.drain(..end + 4);
@@ -2680,6 +2690,49 @@ mod tests {
             head.add(name, value);
             assert!(head.sound().is_none(), "{method} {path} {name} {value}");
         }
+    }
+
+    #[test]
+    fn pseudo_fields_go_to_servers_by_their_numbers() {
+        let host = b"\x01\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff";
+        let long = format!("/{}", "a".repeat(202));
+        let long_coded = [&b"\x04\xff\x00\x60"[..], &b"\x63\x18\xc6\x31\x8c".repeat(25), b"\x63"].concat();
+        let methods: [(&str, &[u8]); 4] = [("GET", b"\x82"), ("POST", b"\x83"), ("PUT", b"\x02\x03PUT"), ("PROPFIND", b"\x02\x87\xd7\xb7\x56\xbc\x39\x34\xdf")];
+        let schemes: [(&str, &[u8]); 2] = [("http", b"\x86"), ("https", b"\x87")];
+        let paths: [(&str, &[u8]); 4] = [("/", b"\x84"), ("/index.html", b"\x85"), ("/sample/path", b"\x04\x89\x61\x03\xa6\xba\x0a\xc5\x63\x4c\xff"), (&long, &long_coded)];
+        let authorities: [(Option<&str>, &[u8]); 4] = [(Some("www.example.com"), host), (Some("h"), b"\x01\x01h"), (Some(""), b"\x01\x00"), (None, b"")];
+        let decoded = |block: &[u8]| {
+            let mut t = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
+            let fields = t.decode(block, block.len(), (4, 8192)).unwrap();
+            assert!(t.entries.is_empty());
+            fields
+        };
+        for (method, m) in methods {
+            for (scheme, s) in schemes {
+                for (path, p) in paths {
+                    for (authority, a) in authorities {
+                        let mut head = AskedUp::new(method, scheme, path, authority, 0);
+                        head.add("X-A", "{{");
+                        assert_eq!(head.block, [m, s, a, p, &encoded_literal(b"x-a", b"{{")].concat(), "{method} {scheme} {path} {authority:?}");
+                        let mut old = Vec::new();
+                        let place = authority.map(|a| (":authority", a));
+                        literals(&mut old, [(":method", method), (":scheme", scheme)].iter().chain(&place).chain(&[(":path", path), ("x-a", "{{")]));
+                        assert_eq!(decoded(&head.block), decoded(&old));
+                    }
+                }
+            }
+        }
+        let (mut old, head) = (Vec::new(), AskedUp::new("GET", "http", "/", Some("www.example.com"), 0));
+        literals(&mut old, [(":method", "GET"), (":scheme", "http"), (":authority", "www.example.com"), (":path", "/")].iter());
+        assert_eq!((old.len(), head.block.len()), (53, 17));
+        let text = b"GET / HTTP/1.1\r\nHost: a\r\nX-A: {{\r\nHost: h\r\n\r\n";
+        let (_ours, mut pipe) = tokio::io::duplex(1);
+        let (block, _) = crate::stream::block_on(asked_as_text(&mut pipe, &mut text.to_vec(), "http", true)).unwrap();
+        assert_eq!(block, [&b"\x82\x86\x01\x01h\x01\x01a\x84"[..], &encoded_literal(b"x-a", b"{{")].concat());
+    }
+
+    fn encoded_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
+        [&[0][..], &encoded(name, false), &encoded(value, false)].concat()
     }
 
     #[test]
