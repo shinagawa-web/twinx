@@ -42,7 +42,7 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, h2: Option<(bool, Misses)>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, h2: Option<(bool, Misses)>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8>, asks: bool, late: Vec<Bit> }
 
 #[derive(Debug, Default)]
 struct Misses(AtomicU32);
@@ -54,7 +54,7 @@ pub struct Check { direct: Direct, first: Vec<u8>, head: bool, room: usize }
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
 
 #[derive(Debug)]
-enum Bit { Text(Vec<u8>), Scheme, Host, HostLine, Target, Addr, Forwarded }
+enum Bit { Text(Vec<u8>), Scheme, Host, HostLine, Target, Addr, Forwarded, Kept(String), Line(Vec<u8>, Vec<Bit>) }
 
 pub struct Ahead { up: Arc<Upstream>, tag: usize, conn: Option<Conn>, waited: bool, start: Instant, pub phase: Phase, _held: crate::upstream::Held }
 
@@ -128,6 +128,8 @@ pub struct Answered<'a, 'b> { pub server: &'a Server, pub level: &'a Level, pub 
 
 pub enum Found<'a, 'b> { Answered(Answered<'a, 'b>), Proxied(&'a Server, &'a Level, &'a Direct, Asked<'b>), Scripted(&'a Server, &'a Level, &'a Records, Asked<'b>) }
 
+type Values<'a> = [(&'a str, String)];
+
 pub type Sides<'a> = (SocketAddr, SocketAddr, &'a crate::vars::Texts);
 
 struct Made { status: u16, rest: usize, body: usize, length: usize, more: Option<Box<More>> }
@@ -194,7 +196,7 @@ impl<'a> Asked<'a> {
 
 impl Short {
     pub fn of(level: &Level, path: &str) -> Option<Short> {
-        let plain = level.access_log.iter().all(|log| log.brief()) && level.unguarded && !level.internal && level.limit_except.is_none()
+        let plain = level.access_log.iter().all(|log| log.brief()) && (level.unguarded || asks(level)) && !level.internal && level.limit_except.is_none()
             && !level.gunzip && level.charset.is_none() && !level.ssi && level.sub_filter.is_empty() && level.addition.iter().all(String::is_empty)
             && level.add_trailer.is_empty() && level.userid.enable == crate::userid::Enable::Off && level.post_action.is_none()
             && level.limit_rate.0.is_empty() && level.early_hints.is_empty() && level.slice == 0
@@ -208,7 +210,7 @@ impl Short {
     }
 
     fn over_h2(&self) -> bool {
-        match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(_) => true, Short::Fastcgi(_) => false }
+        match self { Short::Text(text) => text.plain, Short::Files(files) => files.plain, Short::Proxy(direct) => !direct.asks, Short::Fastcgi(_) => false }
     }
 
     fn over_h3(&self) -> bool {
@@ -299,12 +301,36 @@ fn added(level: &Level, code: u16) -> Option<String> {
     Some(lines + "\r\n")
 }
 
+fn asks(level: &Level) -> bool {
+    let plain = |op: &Op| matches!(op, Op::Set(name, _) if matches!(Var::named(name), None | Some(Var::User(_))));
+    level.auth_request.is_some() && level.check.is_some() && level.proxy.is_some() && !level.satisfy_any && !level.proxy_h2
+        && level.real_ip_from.is_empty() && level.limit_req.is_empty() && level.limit_conn.is_empty() && level.access.is_empty() && level.auth_basic.is_none() && level.mirror.is_empty()
+        && level.auth_request_set.iter().all(plain)
+}
+
+fn kept<'a>(level: &Level, part: &'a Part) -> Option<&'a String> {
+    let Part::Var(Var::User(name) | Var::Set(name, _)) = part else { return None };
+    level.auth_request_set.iter().any(|op| matches!(op, Op::Set(to, _) if to == name)).then_some(name)
+}
+
+fn late(level: &Level) -> Option<Vec<Bit>> {
+    level.add_header.iter().map(|(name, value, ..)| {
+        if ["etag", "last-modified"].iter().any(|n| name.eq_ignore_ascii_case(n)) { return None }
+        let bits = value.0.iter().map(|part| match part {
+            Part::Text(text) => (!text.bytes().any(|c| c < b' ' || c == 0x7f)).then(|| Bit::Text(crate::vars::bytes(text))),
+            part => kept(level, part).cloned().map(Bit::Kept),
+        }).collect::<Option<_>>()?;
+        Some(Bit::Line(crate::vars::bytes(&format!("{name}: ")), bits))
+    }).collect()
+}
+
 fn simple(level: &Level) -> bool {
+    known_names(level) && level.add_header.iter().all(|(_, value, ..)| value.fixed().is_some_and(|v| !v.bytes().any(|c| c < b' ' || c == 0x7f)))
+}
+
+fn known_names(level: &Level) -> bool {
     const OWN: &[&str] = &["connection", "keep-alive", "transfer-encoding", "server", "date", "content-type", "content-length", "location"];
-    level.add_header.iter().all(|(name, value, ..)| {
-        name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') && !OWN.iter().any(|n| name.eq_ignore_ascii_case(n))
-            && value.fixed().is_some_and(|v| !v.bytes().any(|c| c < b' ' || c == 0x7f))
-    })
+    level.add_header.iter().all(|(name, ..)| name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') && !OWN.iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
 fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> {
@@ -315,6 +341,8 @@ fn put(stream: &mut Stream, cx: &mut Context, answer: &[u8]) -> Option<Vec<u8>> 
 }
 
 impl Ahead {
+    pub fn is_for(&self, level: &Level) -> bool { self.tag == level as *const Level as usize }
+
     pub fn taken(self, tag: usize, up: &Arc<Upstream>, waited: &mut bool) -> Option<Conn> {
         *waited |= self.waited;
         self.conn.filter(|_| self.tag == tag && Arc::ptr_eq(&self.up, up))
@@ -406,50 +434,9 @@ impl Misses {
     }
 }
 
-impl Direct {
-    fn tries(&self) -> bool { self.h2.as_ref().is_none_or(|(_, misses)| misses.tries()) }
-
-    fn of(level: &Level, path: &str) -> Option<Direct> {
-        let p = level.proxy.as_deref()?;
-        let up = &p.upstream;
-        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && !(level.proxy_h2 && level.proxy_pass_trailers) && level.proxy_http_11
-            && level.proxy_method.is_none() && level.proxy_set_body.is_none()
-            && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
-            && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
-            && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
-        let to = !p.ssl && !p.unix && !p.grpc && p.uri.as_deref().is_none_or(|uri| target(uri.as_bytes()).is_some_and(|(whole, ..)| whole == uri)) && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
-        if !ours || !to { return None }
-        let host = format!("Host: {}\r\n", ProxyHost::new(p.host.clone(), false, false).host);
-        let mut set = Vec::new();
-        for (name, value, _) in &level.proxy_set_header {
-            if value.fixed() == Some("") { continue }
-            if among(PROXY_DROPPED, name.as_bytes()) && !name.eq_ignore_ascii_case("host") { return None }
-            text_on(&mut set, &format!("{name}: "));
-            for part in &value.0 {
-                match part {
-                    Part::Text(text) => text_on(&mut set, text),
-                    Part::Var(Var::Scheme) => set.push(Bit::Scheme),
-                    Part::Var(Var::Host) => set.push(Bit::Host),
-                    Part::Var(Var::Http(name)) if name.eq_ignore_ascii_case("host") => set.push(Bit::HostLine),
-                    Part::Var(Var::RequestUri) => set.push(Bit::Target),
-                    Part::Var(Var::RequestMethod) => text_on(&mut set, "GET"),
-                    Part::Var(Var::RemoteAddr) => set.push(Bit::Addr),
-                    Part::Var(Var::ProxyAddXForwardedFor) => set.push(Bit::Forwarded),
-                    Part::Var(_) => return None,
-                }
-            }
-            text_on(&mut set, "\r\n");
-        }
-        let named = || level.proxy_set_header.iter().map(|h| h.0.clone());
-        let authority = !named().any(|name| name.eq_ignore_ascii_case("host"));
-        if authority { text_on(&mut set, &host); }
-        let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
-        let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
-        Some(Direct { up: up.clone(), h2: level.proxy_h2.then(|| (authority, Misses::default())), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
-    }
-
-    fn given(&self, (host, host_line, target): (&str, &[u8], &[u8]), (peer, tls): (&SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
-        for bit in &self.set {
+impl Bit {
+    fn write(bits: &[Bit], (host, host_line, target): (&str, &[u8], &[u8]), (peer, tls, kept): (&SocketAddr, bool, &Values), to: &mut Vec<u8>, before: &impl Fn(&mut Vec<u8>)) {
+        for bit in bits {
             match bit {
                 Bit::Text(text) => join(to, &[text]),
                 Bit::Scheme => join(to, &[if tls { b"https" } else { b"http" }]),
@@ -461,8 +448,66 @@ impl Direct {
                     before(to);
                     let _ = write!(to, "{}", peer.ip());
                 }
+                Bit::Kept(name) => if let Some((_, value)) = kept.iter().rfind(|k| k.0 == name) { join(to, &[&crate::vars::bytes(value)]) },
+                Bit::Line(name, bits) => {
+                    let from = to.len();
+                    join(to, &[name]);
+                    Bit::write(bits, (host, host_line, target), (peer, tls, kept), to, before);
+                    if to.len() == from + name.len() { to.truncate(from) } else { join(to, &[b"\r\n"]) }
+                }
             }
         }
+    }
+}
+
+impl Direct {
+    fn tries(&self) -> bool { self.h2.as_ref().is_none_or(|(_, misses)| misses.tries()) }
+
+    fn of(level: &Level, path: &str) -> Option<Direct> {
+        let p = level.proxy.as_deref()?;
+        let (up, asks) = (&p.upstream, asks(level));
+        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && (simple(level) || asks && known_names(level)) && !level.grpc && !level.scgi && !level.uwsgi && !(level.proxy_h2 && level.proxy_pass_trailers) && level.proxy_http_11
+            && level.proxy_method.is_none() && level.proxy_set_body.is_none()
+            && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
+            && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
+            && level.proxy_bind.is_none() && level.proxy_limit_rate.0.is_empty() && !level.proxy_force_ranges && !level.proxy_ignore_client_abort && level.proxy_buffering;
+        let to = !p.ssl && !p.unix && !p.grpc && p.uri.as_deref().is_none_or(|uri| target(uri.as_bytes()).is_some_and(|(whole, ..)| whole == uri)) && p.url.is_none() && up.keepalive.is_some() && up.resolving.is_empty() && matches!(up.peers[..], [Peer { addr: Addr::Inet(_), down: false, .. }]);
+        if !ours || !to { return None }
+        let host = format!("Host: {}\r\n", ProxyHost::new(p.host.clone(), false, false).host);
+        let mut set = Vec::new();
+        for (name, value, _) in &level.proxy_set_header {
+            if value.fixed() == Some("") { continue }
+            if among(PROXY_DROPPED, name.as_bytes()) && !name.eq_ignore_ascii_case("host") { return None }
+            let (named, mut line) = (format!("{name}: "), Vec::new());
+            let waits = asks && value.0.iter().any(|part| kept(level, part).is_some());
+            if !waits { text_on(&mut set, &named); }
+            let to = if waits { &mut line } else { &mut set };
+            for part in &value.0 {
+                match part {
+                    part if asks && let Some(name) = kept(level, part) => to.push(Bit::Kept(name.clone())),
+                    Part::Text(text) => text_on(to, text),
+                    Part::Var(Var::Scheme) => to.push(Bit::Scheme),
+                    Part::Var(Var::Host) => to.push(Bit::Host),
+                    Part::Var(Var::Http(name)) if name.eq_ignore_ascii_case("host") => to.push(Bit::HostLine),
+                    Part::Var(Var::RequestUri) => to.push(Bit::Target),
+                    Part::Var(Var::RequestMethod) => text_on(to, "GET"),
+                    Part::Var(Var::RemoteAddr) => to.push(Bit::Addr),
+                    Part::Var(Var::ProxyAddXForwardedFor) => to.push(Bit::Forwarded),
+                    Part::Var(_) => return None,
+                }
+            }
+            if waits { set.push(Bit::Line(crate::vars::bytes(&named), line)) } else { text_on(&mut set, "\r\n") }
+        }
+        let named = || level.proxy_set_header.iter().map(|h| h.0.clone());
+        let authority = !named().any(|name| name.eq_ignore_ascii_case("host"));
+        if authority { text_on(&mut set, &host); }
+        let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
+        let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
+        Some(Direct { up: up.clone(), h2: level.proxy_h2.then(|| (authority, Misses::default())), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: if asks { b"\r\n".to_vec() } else { crate::vars::bytes(&added(level, 200)?) }, asks, late: if asks { late(level)? } else { Vec::new() } })
+    }
+
+    fn given(&self, asked: (&str, &[u8], &[u8]), from: (&SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
+        Bit::write(&self.set, asked, (from.0, from.1, &[]), to, &before);
     }
 
     fn first_line(&self, target: &[u8], to: &mut Vec<u8>) {
@@ -509,11 +554,15 @@ impl Direct {
         Some(())
     }
 
-    fn asking(&self, buf: &[u8], ((host, host_line), peer, tls): ((&str, &[u8]), &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
+    fn asking(&self, buf: &[u8], from: ((&str, &[u8]), &SocketAddr, bool), to: &mut Vec<u8>) -> Option<()> {
+        self.asking_with(buf, from, (None, &[]), to)
+    }
+
+    fn asking_with(&self, buf: &[u8], ((host, host_line), peer, tls): ((&str, &[u8]), &SocketAddr, bool), (line, kept): (Option<&[u8]>, &Values), to: &mut Vec<u8>) -> Option<()> {
         let first = stop(buf)? + 2;
         let target = buf[..first].strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1\r\n")?;
-        self.first_line(target, to);
-        self.given((host, host_line, target), (peer, tls), to, |to| lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| join(to, &[value, b", "])));
+        if let Some(line) = line { join(to, &[line]) } else { self.first_line(target, to) }
+        Bit::write(&self.set, (host, host_line, target), (peer, tls, kept), to, &|to: &mut Vec<u8>| lines(&buf[first..]).filter_map(named_line).filter(|h| forwarded(h.0)).for_each(|(_, value)| join(to, &[value, b", "])));
         let (mut same, mut at) = (first, first);
         for line in lines(&buf[first..]) {
             let colon = line.iter().position(|&c| c == b':')?;
@@ -570,7 +619,9 @@ impl Direct {
         known.is_none_or(|k| (2..5).contains(&k)) && !among(&self.hide, name)
     }
 
-    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> {
+    fn answered(&self, answer: &[u8], to: &mut Vec<u8>) -> Option<usize> { self.answered_with(answer, &[], to) }
+
+    fn answered_with(&self, answer: &[u8], kept: &Values, to: &mut Vec<u8>) -> Option<usize> {
         let (ctype, length, body) = Self::checked(answer, |_, _, _| {})?;
         join(to, &[OK_LINE, self.server]);
         crate::clock::date_line(|line| to.extend_from_slice(line.as_bytes()));
@@ -578,6 +629,7 @@ impl Direct {
         for (name, value) in lines(&answer[OK_LINE.len()..]).filter_map(named_line) {
             if self.passes(passed_once(name), name) { join(to, &[name, b": ", value, b"\r\n"]); }
         }
+        if !self.late.is_empty() { Bit::write(&self.late, ("", b"", b""), (&SocketAddr::from(([0; 4], 0)), false, kept), to, &|_: &mut Vec<u8>| {}); }
         join(to, &[&self.added]);
         Some(answer.len() - body.len())
     }
@@ -601,7 +653,7 @@ impl Direct {
 
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], (&str, &[u8]), &SocketAddr), (stream, phase): (&'f mut Stream, &'f mut Phase), stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let up = &self.up;
-        if !up.uncounted() || !self.tries() { return None }
+        if self.asks || !up.uncounted() || !self.tries() { return None }
         let (tag, held) = (level as *const Level as usize, up.held(0));
         let conn = up.take_for(&up.peers[0].addr, tag, self.h2.is_some());
         if conn.is_none() && (self.h2.is_some() || !up.crowded()) { return None }
@@ -610,6 +662,32 @@ impl Direct {
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
         Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, self.h2.as_ref()), text, (stream, phase), answered, (stays, || None, log))))
+    }
+
+    pub fn pass_checked<'f>(&'f self, level: &'f Level, (check, at): (&'f Check, &'f Level), (buf, host, peer): (&'f [u8], (&'f str, &'f [u8]), &'f SocketAddr), (stream, phase): (&'f mut Stream, &'f mut Phase), stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
+        let (up, from) = (&self.up, (host, peer, matches!(stream, Stream::Server(..))));
+        if !up.uncounted() { return None }
+        let ready = check.ready(at, |text| check.direct.asking_with(buf, from, (Some(&check.first), &[]), text))?;
+        Some(Box::pin(async move {
+            phase.writing();
+            let kept: Vec<(&str, String)> = match check.answer(at, ready).await {
+                Ok(yes) => Check::values(&level.auth_request_set, yes.head()).collect(),
+                Err(mut ahead) => {
+                    ahead.phase = std::mem::take(phase);
+                    return Went::Ahead(ahead)
+                }
+            };
+            let (tag, held, mut text) = (level as *const Level as usize, up.held(0), crate::stream::buffer());
+            let written = self.asking_with(buf, from, (None, &kept), &mut text);
+            let conn = written.and_then(|()| up.take_for(&up.peers[0].addr, tag, false));
+            if written.is_none() || conn.is_none() && !up.crowded() {
+                recycle(text);
+                return Went::Ahead(Box::new(Ahead { up: up.clone(), tag, conn, waited: false, start: crate::clock::tick_instant(), phase: std::mem::take(phase), _held: held }))
+            }
+            let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
+            let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered_with(answer, &kept, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
+            passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, None), text, (stream, phase), answered, (stays, || None, log)).await
+        }))
     }
 }
 
@@ -740,20 +818,28 @@ impl Check {
     }
 
     pub fn ask<'f>(&'f self, level: &'f Level, r: &Request) -> Option<Asking<'f>> {
-        let up = &self.direct.up;
         let bodied = !r.body.is_empty() || r.body_file.is_some() || r.shared.unread.borrow().is_some();
-        if bodied || !up.uncounted() { return None }
+        if bodied { return None }
+        let ready = self.ready(level, |text| self.asking(r, text))?;
+        Some(Box::pin(self.answer(level, ready)))
+    }
+
+    fn ready(&self, level: &Level, write: impl FnOnce(&mut Vec<u8>) -> Option<()>) -> Option<(Vec<u8>, Conn, crate::upstream::Held)> {
+        let up = &self.direct.up;
+        if !up.uncounted() { return None }
         let mut text = crate::stream::buffer();
-        if self.asking(r, &mut text).is_none() { recycle(text); return None }
-        let (tag, held) = (level as *const Level as usize, up.held(0));
-        let Some(conn) = up.take_for(&up.peers[0].addr, tag, false) else { recycle(text); return None };
+        if write(&mut text).is_none() { recycle(text); return None }
+        let held = up.held(0);
+        let Some(conn) = up.take_for(&up.peers[0].addr, level as *const Level as usize, false) else { recycle(text); return None };
+        Some((text, conn, held))
+    }
+
+    async fn answer(&self, level: &Level, (text, conn, held): (Vec<u8>, Conn, crate::upstream::Held)) -> Result<Yes, Box<Ahead>> {
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
-        Some(Box::pin(async move {
-            let answered = |answer: &[u8], _: &mut Vec<u8>| self.allowed(answer).map(|head| Made { status: 200, rest: head.len(), body: 0, length: 0, more: None });
-            let heard = ask((up, Some(conn), held, tag), (wait, self.room, None, Phase::default()), text, std::future::pending(), answered, (|| true, || None)).await?;
-            recycle(heard.text);
-            Ok(Yes { answer: heard.answer, head: heard.made.rest })
-        }))
+        let answered = |answer: &[u8], _: &mut Vec<u8>| self.allowed(answer).map(|head| Made { status: 200, rest: head.len(), body: 0, length: 0, more: None });
+        let heard = ask((&self.direct.up, Some(conn), held, level as *const Level as usize), (wait, self.room, None, Phase::default()), text, std::future::pending(), answered, (|| true, || None)).await?;
+        recycle(heard.text);
+        Ok(Yes { answer: heard.answer, head: heard.made.rest })
     }
 
     pub fn allowed<'a>(&self, answer: &'a [u8]) -> Option<&'a [u8]> {
@@ -775,7 +861,7 @@ impl Check {
         sets.iter().all(|op| matches!(op, Op::Set(_, value) if value.0.iter().all(known)))
     }
 
-    pub fn values<'a>(sets: &'a [Op], head: &'a [u8]) -> impl Iterator<Item = (&'a str, String)> {
+    pub fn values<'a, 'b>(sets: &'a [Op], head: &'b [u8]) -> impl Iterator<Item = (&'a str, String)> {
         sets.iter().filter_map(move |op| {
             let Op::Set(to, value) = op else { return None };
             let mut all = Vec::new();
@@ -1356,7 +1442,7 @@ fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, 
     if !rest.is_empty() { return None }
     let mut asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer: None, agent: None, tls: socket.1, unlogged: false, range: None, close: false };
     let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
-    if matches!(short, Short::Files(files) if files.leaves(level, path)) { return None }
+    if matches!(short, Short::Files(files) if files.leaves(level, path)) || matches!(short, Short::Proxy(direct) if direct.asks) { return None }
     for (name, value) in fields {
         count += 1;
         if count > MOST_HEADERS || !shown(value) { return None }
@@ -2404,6 +2490,121 @@ mod tests {
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         });
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_left_to_the_usual_path_after_a_yes_waits_for_another_yes() {
+        let _busy = super::super::tests::serving_on();
+        const YES: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+        const NO: &str = "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n";
+        crate::stream::block_on(async {
+            for (second, status) in [(YES, 200), (NO, 403)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let config = Arc::new(built(&CHECKS.replace("LINES", "").replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string())));
+                let counts = Rc::new(Cell::new((0, 0)));
+                let counted = counts.clone();
+                let _backend = crate::clock::spawn_local(async move {
+                    loop {
+                        let (mut conn, counts) = (listener.accept().await.unwrap().0, counted.clone());
+                        crate::clock::spawn_local(async move {
+                            let mut got = Vec::new();
+                            while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                                if !got.ends_with(b"\r\n\r\n") { continue }
+                                let (checks, pages) = counts.get();
+                                let check = got.starts_with(b"GET /validate ");
+                                counts.set(if check { (checks + 1, pages) } else { (checks, pages + 1) });
+                                let said = if !check { "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npage\r\n0\r\n\r\n" } else if checks == 2 { second } else { YES };
+                                got.clear();
+                                conn.write_all(said.as_bytes()).await.unwrap();
+                            }
+                        });
+                    }
+                });
+                let (mut client, server) = ends().await;
+                let _task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                let mut got = Vec::new();
+                client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+                while !got.ends_with(b"0\r\n\r\n") { assert!(client.read_buf(&mut got).await.unwrap() > 0); }
+                assert_eq!(counts.get(), (1, 1));
+                PASSED.set((0, 0));
+                got.clear();
+                client.write_all(b"GET /p HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+                let end: &[u8] = if status == 200 { b"0\r\n\r\n" } else { b"</html>\r\n" };
+                while !got.ends_with(end) { assert!(tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut got)).await.expect("an answer").unwrap() > 0); }
+                let got = String::from_utf8(got).unwrap();
+                assert!(got.starts_with(&format!("HTTP/1.1 {status} ")) && got.contains("page") == (status == 200), "{got}");
+                assert_eq!((counts.get(), PASSED.get().1), ((3, 2), 1), "{status}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_with_a_check_is_short_only_when_nothing_else_guards_it() {
+        let short = |lines: &str, page: &str| {
+            let http = format!("limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=c:1m; {}", CHECKS.replace("LINES", "").replace("auth_request /check; proxy_pass http://b;", &format!("auth_request /check; {lines} {page}")));
+            let config = built(&http);
+            let level = &config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level;
+            (level.check.is_some(), level.short.is_some())
+        };
+        const PAGE: &str = "proxy_pass http://b;";
+        for lines in ["", "auth_request_set $a $upstream_http_a; add_header X-A 'b $a'; proxy_set_header X-A $a;", "add_header X-A 1;"] { assert_eq!(short(lines, PAGE), (true, true), "{lines}"); }
+        for lines in ["satisfy any;", "allow all;", "deny all;", "auth_basic x; auth_basic_user_file f;", "limit_req zone=r;", "limit_conn c 1;", "set_real_ip_from 127.0.0.1;", "mirror /x;", "add_header X-A $uri;", "proxy_set_header X-A $uri;", "proxy_http_version 2;", "auth_request_set $args $upstream_http_a;"] {
+            assert_eq!(short(lines, PAGE), (true, false), "{lines}");
+        }
+        for page in ["return 200 ok;", "root /tmp;", "fastcgi_keep_conn on; fastcgi_pass b;"] { assert_eq!(short("", page), (true, false), "{page}"); }
+        assert_eq!(short("auth_request_set $a $uri;", PAGE), (false, false));
+        let own = built(&PASSES.replace("LINES", "auth_request /x;"));
+        let level = &own.servers[0].locations[0].level;
+        assert!(level.check.is_some() && level.short.is_none());
+    }
+
+    #[test]
+    fn a_check_and_its_page_both_go_the_short_way() {
+        let _busy = super::super::tests::serving_on();
+        const YES: &str = "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 4\r\nVary: Accept-Language\r\n\r\n";
+        const SILENT: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+        const NO: &str = "HTTP/1.1 401 No\r\nWWW-Authenticate: Bearer\r\nContent-Length: 2\r\n\r\n";
+        const NEVER: &str = "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n";
+        crate::stream::block_on(async {
+            for (said, status, passed, line) in [(YES, 200, (2, 0), Some("X-Checked: Accept-Language")), (SILENT, 200, (2, 0), None), (NO, 401, (0, 1), None), (NEVER, 403, (0, 1), None)] {
+                let mut both = Vec::new();
+                for short in [true, false] {
+                    let (listener, told, answer) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(YES)));
+                    let guard = if short { "" } else { "allow all;" };
+                    let http = format!("upstream backend {{ server {}; keepalive 4; }} server {{ location / {{ {guard} auth_request /auth; auth_request_set $checked $upstream_http_vary; add_header X-Checked $checked; proxy_set_header X-Seen $checked; proxy_pass http://backend; }} location = /auth {{ {guard} internal; proxy_pass http://backend/validate; proxy_method HEAD; proxy_pass_request_body off; proxy_set_header Content-Length \"\"; proxy_set_header X-Original-URI $request_uri; }} }}", listener.local_addr().unwrap());
+                    let config = Arc::new(built(&http));
+                    let level = &config.servers[0].locations.iter().find(|l| l.path == "/").unwrap().level;
+                    assert_eq!((level.short.is_some(), level.check.is_some()), (short, short));
+                    assert!(!over_h2(&config, address()));
+                    let fields = [(&b":method"[..], &b"GET"[..]), (b":scheme", b"http"), (b":path", b"/p"), (b":authority", b"a")];
+                    for quic in [false, true] { assert!(found_fields(&config, (address(), quic), (1024, 8192), (fields.into_iter(), 60)).is_none()); }
+                    let _backend = crate::clock::spawn_local(heard_by("b", listener, told.clone(), answer.clone()));
+                    let (mut client, server) = ends().await;
+                    let _task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                    let mut got = Vec::new();
+                    for now in [YES, said] {
+                        answer.set(now);
+                        told.borrow_mut().clear();
+                        PASSED.set((0, 0));
+                        got.clear();
+                        client.write_all(b"GET /p?q=1 HTTP/1.1\r\nHost: a:80\r\nX-Seen: forged\r\nAccept:  */* \r\nCookie: a=b\r\n\r\n").await.unwrap();
+                        let whole = |got: &[u8]| {
+                            let text = String::from_utf8_lossy(got);
+                            text.split_once("\r\n\r\n").is_some_and(|(head, body)| head.split("\r\n").find_map(|l| l.strip_prefix("Content-Length: ")).is_some_and(|n| n.parse::<usize>().unwrap() == body.len()))
+                        };
+                        while !whole(&got) { assert!(tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut got)).await.unwrap().unwrap() > 0); }
+                    }
+                    assert_eq!(PASSED.get(), if short { passed } else { (0, 0) }, "{said}");
+                    let got = String::from_utf8(got).unwrap();
+                    assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{got}");
+                    assert_eq!(got.split("\r\n").find(|l| l.starts_with("X-Checked")), line, "{got}");
+                    let asked: Vec<String> = told.take().into_iter().map(|t| t.2).collect();
+                    assert_eq!(asked.iter().map(|a| a.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(), if status == 200 { vec!["HEAD /validate", "GET /p?q=1"] } else { vec!["HEAD /validate"] });
+                    both.push((got.split("\r\n").filter(|l| !l.starts_with("Date: ")).map(String::from).collect::<Vec<_>>(), asked));
+                }
+                assert_eq!(both[0], both[1]);
+            }
+        });
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

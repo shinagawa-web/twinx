@@ -1115,7 +1115,13 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
         short::Found::Proxied(server, level, direct, asked) => {
             let host = asked.hosts();
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, true, Some(direct.pass(level, (buf, host, &addrs.2.0), (stream, phase), move || stays(level, requests, connected), log)?)))
+            let stays = move || stays(level, requests, connected);
+            let check = level.check.as_deref().filter(|_| level.auth_request.is_some()).and_then(|(at, check)| Some((check, &server.locations.get(*at)?.level)));
+            let going = match check {
+                Some(check) => direct.pass_checked(level, check, (buf, host, &addrs.2.0), (stream, phase), stays, log)?,
+                None => direct.pass(level, (buf, host, &addrs.2.0), (stream, phase), stays, log)?,
+            };
+            return Some((level, true, Some(going)))
         }
     };
     let stays = !asked.close;
@@ -3334,8 +3340,9 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
-    let mut ahead = None;
-    if let Some((at, check)) = level.check.as_deref() && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
+    let asked = level.check.as_deref().and_then(|(at, _)| server.locations.get(*at));
+    let mut ahead = to.shared.ahead.borrow_mut().take_if(|begun| asked.is_some_and(|at| begun.is_for(&at.level)));
+    if ahead.is_none() && let Some((at, check)) = level.check.as_deref() && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
         match asked.await {
             Ok(yes) => {
                 for (name, value) in Check::values(&level.auth_request_set, yes.head()) {
