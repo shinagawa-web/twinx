@@ -3305,7 +3305,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
     let mut ahead = None;
-    if let Some((at, check)) = level.check.as_deref().filter(|_| short::asks()) && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
+    if let Some((at, check)) = level.check.as_deref() && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
         match asked.await {
             Ok(yes) => {
                 for (name, value) in Check::values(&level.auth_request_set, yes.head()) {

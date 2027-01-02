@@ -74,16 +74,6 @@ pub struct Yes { answer: Vec<u8>, head: usize }
 
 pub type Asking<'f> = Pin<Box<dyn Future<Output = Result<Yes, Box<Ahead>>> + 'f>>;
 
-#[cfg(test)]
-thread_local! { pub(crate) static ASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
-
-pub fn asks() -> bool {
-    #[cfg(test)]
-    return ASKS.get();
-    #[cfg(not(test))]
-    false
-}
-
 impl Yes {
     pub fn head(&self) -> &[u8] { &self.answer[..self.head] }
 }
@@ -1920,6 +1910,8 @@ mod tests {
 
     const CHECKS: &str = "upstream b { server 127.0.0.1:9; keepalive 2; } server { location /p { auth_request /check; proxy_pass http://b; } location = /check { LINES proxy_pass http://b/validate; } }";
 
+    fn kept_out(asks: bool) -> &'static str { if asks { "" } else { "allow all;" } }
+
     fn check(config: &Config) -> Option<Check> {
         let locations = &config.servers[0].locations;
         let uri = locations.iter().find(|l| l.path == "/p").unwrap().level.auth_request.as_ref().unwrap();
@@ -1992,7 +1984,7 @@ mod tests {
         let taken = |http: &str| check(&built(&format!("{CACHES} limit_req_zone $remote_addr zone=r:1m rate=1r/s; limit_conn_zone $remote_addr zone=c:1m; {http}"))).is_some();
         assert!(taken(&CHECKS.replace("LINES", "internal;")));
         for lines in ["set $a 1;", "rewrite ^ /x;", "if ($arg_a) { return 403; }", "log_subrequest on;", "limit_req zone=r;", "limit_conn c 1;", "slice 1k;", "early_hints $arg_a;", "limit_except GET { deny all; }", "mirror /m;", "proxy_cache z;", "proxy_store on;",
-            "allow all;", "auth_basic x;", "set_real_ip_from 1.2.3.4;", "proxy_method POST;", "proxy_method $request_method;", "proxy_set_body x;", "proxy_http_version 1.0;", "proxy_set_header X-A $http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $a;", "proxy_set_header Connection close;"] {
+            "allow all;", "auth_basic x;", "set_real_ip_from 1.2.3.4;", "proxy_method POST;", "proxy_method $request_method;", "proxy_set_body x;", "proxy_http_version 1.0;", "proxy_http_version 2;", "proxy_set_header X-A $http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $a;", "proxy_set_header Connection close;"] {
             let set = if lines.ends_with("$a;") { "map $uri $a { default 1; } " } else { "" };
             assert!(!taken(&format!("{set}{}", CHECKS.replace("LINES", lines))), "{lines}");
         }
@@ -2165,11 +2157,10 @@ mod tests {
                 for asks in [true, false] {
                     let (listener, told, pieces) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(YES)));
                     let set = "auth_request /check; auth_request_set $got '<$upstream_http_x_user>'; auth_request_set $args 'u=$upstream_http_x_user'; add_header X-Got $got always; add_header X-Args $args always; proxy_set_header X-User $got;";
-                    let http = CHECKS.replace("LINES", lines).replace("auth_request /check;", set).replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string());
+                    let http = CHECKS.replace("LINES", &format!("{lines} {}", kept_out(asks))).replace("auth_request /check;", set).replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string());
                     let config = Arc::new(built(&http));
-                    assert!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()));
+                    assert_eq!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()), asks);
                     let _backend = crate::clock::spawn_local(checking(listener, told.clone(), pieces.clone()));
-                    ASKS.set(asks);
                     let mut got = String::new();
                     for first in [true, false] {
                         if first && !warm { continue }
@@ -2183,7 +2174,6 @@ mod tests {
                         got.clear();
                         tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut got)).await.expect(name).unwrap();
                     }
-                    ASKS.set(false);
                     assert_eq!(PASSED.get(), if asks { passed } else { (0, 0) }, "{name}");
                     assert_eq!(told.borrow().iter().filter(|asked| asked.starts_with("GET /validate ")).count(), times, "{name} {asks}");
                     assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{name} {asks} {got}");
@@ -2317,12 +2307,11 @@ mod tests {
                 let name = &format!("{name}, {lines}");
                 let mut both = Vec::new();
                 for asks in [true, false] {
-                    let http = format!("log_format l '{line}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} {lines} server {{ server_name s.t; root DIR; {log} error_log DIR/error info; auth_request_set $user $upstream_http_x_user; auth_request_set $cookie $upstream_http_set_cookie; {server} location /p {{ {page} }} location = /check {{ {off} {check} }} {more} }}", ups[0], ups[1]);
+                    let http = format!("log_format l '{line}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} {lines} server {{ server_name s.t; root DIR; {log} error_log DIR/error info; auth_request_set $user $upstream_http_x_user; auth_request_set $cookie $upstream_http_set_cookie; {server} location /p {{ {page} }} location = /check {{ {off} {check} {} }} {more} }}", ups[0], ups[1], kept_out(asks));
                     let http = if one { http.replace("http://c", "http://b") } else { http }.replace("DIR", dir.to_str().unwrap());
                     let config = Arc::new(built(&http));
-                    assert!(config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level.check.is_some(), "{name}");
+                    assert_eq!(config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level.check.is_some(), asks, "{name}");
                     for file in ["access", "error"] { std::fs::write(dir.join(file), "").unwrap(); }
-                    ASKS.set(asks);
                     let mut answers = Vec::new();
                     for now in [YES, *said] {
                         answer.set(now);
@@ -2338,7 +2327,6 @@ mod tests {
                         task.await.unwrap();
                         answers.push(got.split("\r\n").filter(|line| !line.starts_with("Date: ")).map(String::from).collect::<Vec<_>>());
                     }
-                    ASKS.set(false);
                     let went = PASSED.get();
                     if went != if asks { *passed } else { (0, 0) } || !answers[1][0].starts_with(&format!("HTTP/1.1 {status} ")) { wrong.push(format!("{name}, one {one}, asks {asks}: {went:?} {:?}", answers[1])); }
                     let access = std::fs::read_to_string(dir.join("access")).unwrap();
@@ -2442,13 +2430,12 @@ mod tests {
         let (access, errors) = (super::super::tests::log_path("check-access"), super::super::tests::log_path("check-errors"));
         let up = listener.local_addr().unwrap().to_string();
         let set = format!("access_log {} s; auth_request /check; auth_request_set $got '<$upstream_http_x_user>'; add_header X-Got $got always;", access.display());
-        let http = CHECKS.replace("LINES", lines).replace("auth_request /check;", &set).replace("127.0.0.1:9", &up).replace("keepalive 2", "keepalive 16").replace("server { location", "server { http2 on; location");
+        let http = CHECKS.replace("LINES", &format!("{lines} {}", kept_out(asks))).replace("auth_request /check;", &set).replace("127.0.0.1:9", &up).replace("keepalive 2", "keepalive 16").replace("server { location", "server { http2 on; location");
         let config = Arc::new(built(&format!("log_format s '$request $status $body_bytes_sent $upstream_status $got'; error_log {} info; {http}", errors.display())));
-        assert!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()));
+        assert_eq!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()), asks);
         let _backend = crate::clock::spawn_local(acting(listener, state.clone()));
         let asking = || async { while state.borrow().checks == 0 { tokio::time::sleep(Duration::from_millis(1)).await; } tokio::time::sleep(Duration::from_millis(20)).await; };
         let (mut answers, mut took, mut left, mut skipped) = (Vec::new(), Duration::ZERO, None, [0; 2]);
-        ASKS.set(asks);
         for first in [true, false] {
             if !first {
                 skipped = [&access, &errors].map(|log| std::fs::read(log).unwrap().len());
@@ -2505,7 +2492,6 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(5), task).await.expect("still served").unwrap();
         }
-        ASKS.set(false);
         let errors = super::super::tests::logged(&errors)[skipped[1]..].lines().map(|l| l["2027/01/02 00:00:00 ".len()..].replace(&up, "UP")).collect();
         let lines = super::super::tests::logged(&access)[skipped[0]..].lines().map(String::from).collect();
         let state = state.borrow();
