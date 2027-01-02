@@ -1964,7 +1964,7 @@ impl Talk {
 
 pub struct Polled(Option<Box<Polling>>);
 
-struct Polling { conn: Option<Conn>, talk: Talk, at: usize, deaf: bool, given: Vec<u8>, taken: usize }
+struct Polling { conn: Option<Conn>, talk: Talk, ahead: bool, at: usize, deaf: bool, given: Vec<u8>, taken: usize }
 
 impl std::fmt::Debug for Polled {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Polled") }
@@ -1972,6 +1972,48 @@ impl std::fmt::Debug for Polled {
 
 impl Session {
     fn lets_go(&self, n: usize) -> bool { n as i64 <= self.window.min(self.initial).min(WAITING as i64) }
+
+    pub(crate) fn ask(&self, text: &[u8], authority: bool, to: &mut Vec<u8>) -> Option<()> {
+        let head = text.strip_suffix(b"\r\n\r\n")?;
+        let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+        let path = lines.next()?.strip_prefix(b"GET ")?.strip_suffix(b" HTTP/1.1")?;
+        let (odd, ends) = (head.iter().filter(|c| !(0x20..=0x7e).contains(*c)).count(), head.windows(2).filter(|w| w == b"\r\n").count());
+        if odd != 2 * ends || path.contains(&b' ') || !lines.all(|l| l.contains(&b':')) { return None }
+        let (block, _) = block_of_text(head, "http", authority);
+        if block.len() > FRAME { return None }
+        frame(to, HEADERS, END_HEADERS | END_STREAM, self.id, &block);
+        Some(())
+    }
+
+    pub(crate) fn whole(&self, answer: &[u8], head_size: usize, to: &mut Vec<u8>) -> Option<Session> {
+        let next = |rest: &[u8], kind: u8| {
+            let (&[a, b, c, came, flags, ref sid @ ..], _) = rest.split_first_chunk::<9>()?;
+            let end = 9 + u32::from_be_bytes([0, a, b, c]) as usize;
+            (came == kind && *sid == self.id.to_be_bytes() && end <= 9 + FRAME && end <= rest.len()).then_some((flags, end))
+        };
+        let (END_HEADERS, head) = next(answer, HEADERS)? else { return None };
+        let (flags, end) = next(&answer[head..], DATA)?;
+        let (block, body, rest) = (&answer[9..head], &answer[head + 9..head + end], &answer[head + end..]);
+        let ends = match flags {
+            END_STREAM => rest.is_empty(),
+            0 => rest.len() == 9 && next(rest, DATA) == Some((END_STREAM, 9)),
+            _ => false,
+        };
+        let recv = self.recv - body.len() as i64;
+        if !ends || head > head_size || recv < MAX_WINDOW / 4 { return None }
+        let mut table = Table { entries: VecDeque::new(), size: 0, used: 0, limit: 0 };
+        let decoded = table.block(block, block.len(), (1000, 1 << 20), None).ok()?;
+        if status(decoded.fields()) != Some(200) || decoded.fields().any(|(_, v)| v.iter().any(u8::is_ascii_control)) { return None }
+        let mut lengths = decoded.fields().filter(|f| f.0 == b"content-length").map(|f| f.1);
+        let (length, None) = (lengths.next()?, lengths.next()) else { return None };
+        if !length.iter().all(u8::is_ascii_digit) || std::str::from_utf8(length).ok()?.parse() != Ok(body.len()) { return None }
+        to.reserve(19 + decoded.bytes.len() + 4 * decoded.ends.len() + body.len());
+        to.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        decoded.fields().skip(1).for_each(|(n, v)| [n, b": ", v, b"\r\n"].iter().for_each(|part| to.extend_from_slice(part)));
+        to.extend_from_slice(b"\r\n");
+        to.extend_from_slice(body);
+        Some(Session { id: self.id + 2, recv, ..*self })
+    }
 }
 
 pub fn goes_at_once(conn: &Conn, body: usize) -> bool {
@@ -1981,7 +2023,20 @@ pub fn goes_at_once(conn: &Conn, body: usize) -> bool {
 impl Polled {
     pub fn new(mut conn: Conn, asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
         let talk = Talk::new(conn.h2.take(), (&asked.block, asked.head_method), (Vec::new(), framing), head_size, slot);
-        Polled(Some(Box::new(Polling { conn: Some(conn), talk, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
+        Polled(Some(Box::new(Polling { conn: Some(conn), talk, ahead: false, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
+    }
+
+    pub fn resumed((conn, sent): (Conn, crate::upstream::Sent), asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
+        let mut polled = Polled::new(conn, asked, head_size, slot, framing);
+        if let Some(p) = &mut polled.0 {
+            p.ahead = !sent.answer.is_empty();
+            p.talk.told = p.talk.ended && sent.rest.is_empty();
+            let mut ending = p.talk.slot.lock().unwrap();
+            if p.talk.told { ending.sent = Some(sent.at); } else if sent.went > 0 { ending.moved = Some(sent.at); }
+            drop(ending);
+            for (buf, held) in [(&mut p.talk.out, sent.rest), (&mut p.talk.got, sent.answer)] { recycle(std::mem::replace(buf, held)); }
+        }
+        polled
     }
 
     pub fn with_file(mut self, file: Arc<std::fs::File>, reads: crate::spool::Reads) -> Polled {
@@ -2076,6 +2131,7 @@ impl Polling {
             if sent.is_ready() && self.talk.file.is_some() && self.talk.slot.lock().unwrap().unreadable.is_some() { self.conn = None; }
             if sent.is_ready() { self.talk.sent(); } else if self.talk.out.len() > WAITING { return Poll::Pending }
             let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
+            if std::mem::take(&mut self.ahead) { break self.talk.got.len() }
             self.talk.got.reserve(4096);
             let read = std::pin::pin!(conn.stream.read_buf(&mut self.talk.got)).poll(cx);
             if read.is_pending() && sent.is_ready() && self.talk.goes() { continue }
@@ -2105,7 +2161,12 @@ async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, sc
         if let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break n }
         if pipe.read_buf(buf).await.unwrap_or(0) == 0 { return None }
     };
-    let head = &buf[..end];
+    let read = block_of_text(&buf[..end], scheme, authority);
+    buf.drain(..end + 4);
+    Some(read)
+}
+
+fn block_of_text(head: &[u8], scheme: &str, authority: bool) -> (Vec<u8>, bool) {
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
     let (method, path) = (std::str::from_utf8(line.next().unwrap_or_default()).unwrap_or_default(), line.next().unwrap_or_default());
@@ -2113,12 +2174,10 @@ async fn asked_as_text(pipe: &mut tokio::io::DuplexStream, buf: &mut Vec<u8>, sc
     for (name, value) in lines.filter_map(|l| l.iter().position(|&c| c == b':').map(|at| (&l[..at], l[at + 1..].trim_ascii()))) {
         if authority && name.eq_ignore_ascii_case(b"host") { hosts.push(value) } else { fields.push((name, value)) }
     }
-    let mut block = Vec::with_capacity(end + 64);
+    let mut block = Vec::with_capacity(head.len() + 64);
     pseudo_fields(&mut block, method.as_bytes(), scheme.as_bytes(), hosts.into_iter().rev(), path);
     literals(&mut block, fields.iter());
-    let head_method = method == "HEAD";
-    buf.drain(..end + 4);
-    Some((block, head_method))
+    (block, method == "HEAD")
 }
 
 fn named(kind: u8) -> &'static str {
@@ -2731,6 +2790,63 @@ mod tests {
         assert_eq!(block, [&b"\x82\x86\x01\x01h\x01\x01a\x84"[..], &encoded_literal(b"x-a", b"{{")].concat());
     }
 
+    fn asked(text: &[u8], authority: bool) -> Option<Vec<u8>> {
+        let mut to = b"before".to_vec();
+        let asked = ON_THIRD.ask(text, authority, &mut to);
+        let frame = to.strip_prefix(b"before").unwrap();
+        assert_eq!(asked.is_some(), !frame.is_empty());
+        asked.map(|()| frame.to_vec())
+    }
+
+    #[test]
+    fn a_request_text_becomes_the_frame_of_the_usual_path() {
+        let sets: [&[(&str, &str)]; 8] = [
+            &[("Host", "www.example.com")], &[("Host", "")], &[("Host", "h"), ("Cookie", "a=b; c=d"), ("cookie", "e=f")],
+            &[("X-A", "1"), ("Host", "h:8080"), ("X-A", "2"), ("x-a", "1")], &[("Host", "h"), ("X-Empty", ""), ("Accept", "*/*")],
+            &[("Host", "h"), ("X-A", "  a  b: c  "), ("X-B", "!~{\"}")], &[("X-Host", "x"), ("hOST", " h ")], &[("Host", "h"), ("X-Long", &"{".repeat(9000))],
+        ];
+        for path in ["/", "/index.html", "/a%20b?c=d&e", "*", ""] {
+            for fields in sets {
+                for authority in [true, false] {
+                    let host = fields.iter().find(|f| f.0.eq_ignore_ascii_case("host")).map(|f| f.1);
+                    let mut head = AskedUp::new("GET", "http", path, host.filter(|_| authority), 0);
+                    fields.iter().for_each(|(n, v)| head.add(n, v));
+                    let head = head.sound().unwrap();
+                    let text = format!("GET {path} HTTP/1.1\r\n{}\r\n", fields.iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect::<String>());
+                    assert_eq!((head.length, head.long), (text.len(), None));
+                    let frame = asked(text.as_bytes(), authority).unwrap();
+                    assert_eq!(frame, framed(HEADERS, END_HEADERS | END_STREAM, 3, &head.block), "{text}");
+                    assert_eq!(frame, Talk::new(Some(Box::new(ON_THIRD)), (&head.block, false), (Vec::new(), GET), 4096, Slot::default()).out);
+                }
+            }
+        }
+        let bare = AskedUp::new("GET", "http", "/", None, 0);
+        assert_eq!(asked(b"GET / HTTP/1.1\r\n\r\n", false), Some(framed(HEADERS, END_HEADERS | END_STREAM, 3, &bare.block)));
+    }
+
+    #[test]
+    fn a_request_text_that_cannot_be_one_frame_is_refused() {
+        for c in 0..=255u8 {
+            let around = |before: &str, after: &str| asked(&[before.as_bytes(), &[c], after.as_bytes()].concat(), true).is_some();
+            let good = (0x20..=0x7e).contains(&c);
+            assert_eq!(around("GET /a", "b HTTP/1.1\r\nHost: h\r\n\r\n"), good && c != b' ', "path {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nHost: h\r\nX", "A: b\r\n\r\n"), good, "name {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nHost: h\r\nX: a", "b\r\n\r\n"), good, "value {c}");
+            assert_eq!(around("GET / HTTP/1.1\r\nX: a\r\nHost: h", "\r\n\r\n"), good, "last {c}");
+        }
+        for text in [
+            "", "\r\n\r\n", "GET / HTTP/1.1", "GET / HTTP/1.1\r\n", "GET / HTTP/1.1\r\nHost: h\r\n", "GET / HTTP/1.1\n\n", "GET / HTTP/1.1\nHost: h\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h\r\n\r\nbody", "GET / HTTP/1.1\r\nHost: h\r\n\r\nX: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: h\r\n\r\n\r\n", "GET / HTTP/1.1\r\nHost h\r\n\r\n",
+            "GET / HTTP/1.0\r\n\r\n", "GET /\r\n\r\n", "GET / a HTTP/1.1\r\n\r\n", "HEAD / HTTP/1.1\r\n\r\n", "POST / HTTP/1.1\r\n\r\n", "get / HTTP/1.1\r\n\r\n", " / HTTP/1.1\r\n\r\n",
+        ] {
+            assert_eq!(asked(text.as_bytes(), true), None, "{text:?}");
+        }
+        let sized = |n: usize| format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "{".repeat(n));
+        let room = (16000..17000).take_while(|&n| asked(sized(n).as_bytes(), false).is_some()).last().unwrap();
+        assert_eq!(asked(sized(room).as_bytes(), false).unwrap().len(), 9 + FRAME);
+        assert_eq!(asked(sized(room + 1).as_bytes(), false), None);
+    }
+
     fn encoded_literal(name: &[u8], value: &[u8]) -> Vec<u8> {
         [&[0][..], &encoded(name, false), &encoded(value, false)].concat()
     }
@@ -3281,6 +3397,310 @@ mod tests {
             let (_, end, kept) = exchange(Some(session), get, [frame, head(3, END_STREAM)].concat());
             assert_eq!((end, kept), (End::Failed, None));
         }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Outcome { answer: String, end: End, why: String, trailers: Vec<(String, String)>, bodiless: bool, session: Option<Session>, head: Option<String>, headed: bool, moved: bool }
+
+    fn asked_on(session: Session) -> Vec<u8> {
+        std::mem::take(&mut Talk::new(Some(Box::new(session)), (&asks("GET").block, false), (Vec::new(), GET), 4096, Slot::default()).out)
+    }
+
+    fn kept_on(up: Stream, session: Session) -> Conn {
+        let mut conn = Conn::new(up, Instant::now());
+        conn.h2 = Some(Box::new(session));
+        conn
+    }
+
+    fn outcome(answer: Vec<u8>, slot: &Slot) -> Outcome {
+        let mut e = slot.lock().unwrap();
+        let session = e.conn.take().map(|c| *c.h2.unwrap());
+        Outcome {
+            answer: String::from_utf8(answer).unwrap(), end: e.end, why: e.why.clone(), trailers: e.trailers.clone(), bodiless: e.bodiless, session,
+            head: e.answered.as_ref().map(|a| format!("{} {:?}", a.length, a.fields)), headed: polled(e.headed.notified()).is_some(), moved: e.moved.is_some(),
+        }
+    }
+
+    async fn parted_at(session: Session, (first, later): (&[u8], &[u8]), hand: bool, resumes: bool) -> (Outcome, Vec<u8>) {
+        tokio::task::yield_now().await;
+        let (up, mut server) = tokio::io::duplex(1 << 20);
+        let (conn, slot) = (kept_on(Stream::Pipe(up.into()), session), Slot::new(Ending { hand, ..Ending::default() }.into()));
+        let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let p = if resumes {
+            let sent = crate::upstream::Sent { answer: first.to_vec(), went: asked_on(session).len(), rest: Vec::new(), start: at, at, failed: None };
+            Polled::resumed((conn, sent), &asks("GET"), 4096, slot.clone(), GET)
+        } else {
+            server.write_all(first).await.unwrap();
+            Polled::new(conn, &asks("GET"), 4096, slot.clone(), GET)
+        };
+        let (mut s, mut answer) = (Stream::Http2(p), Vec::new());
+        let _ = polled(s.read_buf(&mut answer));
+        let _ = server.write_all(later).await;
+        server.shutdown().await.unwrap();
+        s.read_to_end(&mut answer).await.unwrap();
+        drop(s);
+        let sent = slot.lock().unwrap().sent.unwrap();
+        assert_eq!(sent == at, resumes);
+        let (got, mut written) = (outcome(answer, &slot), Vec::new());
+        server.read_to_end(&mut written).await.unwrap();
+        (got, written)
+    }
+
+    #[test]
+    fn a_request_already_asked_goes_on_from_any_byte_of_its_answer() {
+        let word = |n: u32| n.to_be_bytes();
+        let block = super::header_block(200, &[(b"content-type", b"text/html"), (b"content-length", b"2")]);
+        let (head, free) = (framed(HEADERS, END_HEADERS, 3, &block), framed(HEADERS, END_HEADERS, 3, &[0x88]));
+        let (data, last) = (framed(DATA, 0, 3, b"o"), framed(DATA, END_STREAM, 3, b"k"));
+        let whole = framed(DATA, END_STREAM, 3, b"ok");
+        let hint = framed(HEADERS, END_HEADERS, 3, &raw_block(b"\x08\x03103", &[(b"link", b"<a>")]));
+        let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 3, &raw_block(&[], &[(b"x-t", b"1")]));
+        let apart = [framed(HEADERS, 0, 3, &block[..4]), framed(CONTINUATION, 0, 3, &block[4..9]), framed(CONTINUATION, END_HEADERS, 3, &block[9..])].concat();
+        let rst = |code: u32| framed(RST_STREAM, 0, 3, &word(code));
+        let goaway = |last: u32| framed(GOAWAY, 0, 0, &[word(last), word(0)].concat());
+        let settings = framed(SETTINGS, 0, 0, &[&[0, 4][..], &word(70)].concat());
+        let (ping, grown) = (framed(PING, 0, 0, b"12345678"), [framed(WINDOW_UPDATE, 0, 0, &word(9)), framed(WINDOW_UPDATE, 0, 3, &word(8))].concat());
+        let cases: [(&[&[u8]], End); 20] = [
+            (&[&head, &whole], End::Whole),
+            (&[&head, &data, &last], End::Whole),
+            (&[&free, &data, &data, &data, &last], End::Whole),
+            (&[&framed(HEADERS, END_HEADERS | END_STREAM, 3, &[0x89])], End::Whole),
+            (&[&hint, &hint, &head, &whole], End::Whole),
+            (&[&head, &data, &data, &trailers], End::Whole),
+            (&[&apart, &whole], End::Whole),
+            (&[&settings, &head, &ping, &data, &grown, &last], End::Whole),
+            (&[&grown, &head, &settings, &whole], End::Whole),
+            (&[&head, &framed(DATA, PADDED | END_STREAM, 3, b"\x02ok..")], End::Whole),
+            (&[&goaway(3), &head, &whole], End::Whole),
+            (&[&head, &whole, &rst(NO_ERROR)], End::Whole),
+            (&[&head, &data, &goaway(1), &last], End::Failed),
+            (&[&rst(INTERNAL_ERROR)], End::Failed),
+            (&[&head, &data, &rst(INTERNAL_ERROR)], End::Failed),
+            (&[&head, &last], End::Failed),
+            (&[&head, &ping, &framed(DATA, 0, 5, b"ok")], End::Failed),
+            (&[&free, &data], End::Closed),
+            (&[&settings, &ping], End::Closed),
+            (&[], End::Closed),
+        ];
+        crate::stream::block_on(async {
+            for session in [ON_THIRD, Session { recv: MAX_WINDOW / 4 + 1, ..ON_THIRD }] {
+                let asked = asked_on(session);
+                for (frames, end) in &cases {
+                    let frames = frames.concat();
+                    for (n, hand) in (0..=frames.len()).flat_map(|n| [(n, false), (n, true)]) {
+                        let (wanted, written) = parted_at(session, frames.split_at(n), hand, false).await;
+                        let (got, since) = parted_at(session, frames.split_at(n), hand, true).await;
+                        assert_eq!(got, wanted, "{n} {hand} {}", frames.escape_ascii());
+                        assert_eq!([&asked[..], &since].concat(), written, "{n} {hand} {}", frames.escape_ascii());
+                        assert!(got.end == *end || n == frames.len() && *end == End::Failed, "{n} {got:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_asked_in_part_sends_only_the_rest_of_its_bytes() {
+        let asked = asked_on(ON_THIRD);
+        let answer = [framed(HEADERS, END_HEADERS, 3, &[0x88]), framed(DATA, END_STREAM, 3, b"ok")].concat();
+        crate::stream::block_on(async {
+            for went in 0..asked.len() {
+                let ((mut up, mut server), slot) = (tokio::io::duplex(went + 1), Slot::default());
+                up.write_all(&asked[..went]).await.unwrap();
+                let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+                let sent = crate::upstream::Sent { answer: Vec::new(), went, rest: asked[went..].to_vec(), start: at, at, failed: None };
+                let mut s = Stream::Http2(Polled::resumed((kept_on(Stream::Pipe(up.into()), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET));
+                let times = || { let e = slot.lock().unwrap(); (e.sent, e.moved) };
+                assert_eq!(times(), (None, (went > 0).then_some(at)), "{went}");
+                let mut text = Vec::new();
+                assert!(polled(s.read_buf(&mut text)).is_none());
+                assert_eq!(times().0.is_some(), went + 1 == asked.len(), "{went}");
+                let mut came = vec![0; asked.len()];
+                let serving = async { server.read_exact(&mut came).await.unwrap(); server.write_all(&answer).await.unwrap(); };
+                tokio::join!(serving, s.read_to_end(&mut text)).1.unwrap();
+                assert!(came == asked && times().0.is_some_and(|t| t > at), "{went}");
+                let told = outcome(text, &slot);
+                assert_eq!((told.answer.as_str(), told.end), ("HTTP/1.1 200 \r\n\r\nok", End::Whole));
+                assert_eq!(told.session, Some(Session { id: 5, recv: ON_THIRD.recv - 2, ..ON_THIRD }));
+            }
+        });
+    }
+
+    #[test]
+    fn the_time_of_a_request_already_asked_counts_from_its_first_writing() {
+        crate::stream::block_on(async {
+            let ((up, mut server), slot) = (tokio::io::duplex(1 << 16), Slot::default());
+            let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            let sent = crate::upstream::Sent { answer: framed(PING, 0, 0, &[7; 8]), went: 1, rest: Vec::new(), start: at, at, failed: None };
+            let mut s = Stream::Http2(Polled::resumed((kept_on(Stream::Pipe(up.into()), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET));
+            assert_eq!(slot.lock().unwrap().sent, Some(at));
+            assert!(polled(s.read_buf(&mut Vec::new())).is_none());
+            let mut pong = [0; 17];
+            server.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[..], framed(PING, ACK, 0, &[7; 8]));
+            let e = slot.lock().unwrap();
+            assert_eq!((e.sent, e.moved), (Some(at), None));
+        });
+    }
+
+    #[test]
+    fn a_connection_closed_before_any_answer_ends_a_request_already_asked_too() {
+        crate::stream::block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let asked = asked_on(ON_THIRD);
+            for (resets, early) in [(false, false), (true, false), (true, true)] {
+                let mut ends = Vec::new();
+                for resumes in [false, true] {
+                    let (up, server) = tokio::join!(tokio::net::TcpStream::connect(l.local_addr().unwrap()), l.accept());
+                    let (mut up, server, slot) = (up.unwrap(), server.unwrap().0, Slot::default());
+                    if resets { socket2::SockRef::from(&server).set_linger(Some(Duration::ZERO)).unwrap(); }
+                    let ending = async |mut server: tokio::net::TcpStream| {
+                        if !early { server.read_exact(&mut vec![0; asked.len()]).await.unwrap(); }
+                        drop(server);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    let p = if resumes {
+                        let (went, failed) = if early {
+                            ending(server).await;
+                            (0, up.write_all(&asked).await.err())
+                        } else {
+                            up.write_all(&asked).await.unwrap();
+                            ending(server).await;
+                            (asked.len(), up.read_buf(&mut Vec::new()).await.err())
+                        };
+                        assert_eq!(failed.is_some(), resets);
+                        let sent = crate::upstream::Sent { answer: Vec::new(), went, rest: asked[went..].to_vec(), start: Instant::now(), at: Instant::now(), failed };
+                        Polled::resumed((kept_on(Stream::Tcp(up), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET)
+                    } else {
+                        let mut p = Polled::new(kept_on(Stream::Tcp(up), ON_THIRD), &asks("GET"), 4096, slot.clone(), GET);
+                        if !early { assert!(polled(std::future::poll_fn(|cx| p.poll_read(cx, &mut ReadBuf::new(&mut [0; 64])))).is_none()); }
+                        ending(server).await;
+                        p
+                    };
+                    let (mut s, mut answer) = (Stream::Http2(p), Vec::new());
+                    crate::stream::within(Some(Duration::from_secs(1)), s.read_to_end(&mut answer)).await.expect("it ends").unwrap();
+                    assert!(slot.lock().unwrap().sent.is_some());
+                    ends.push(outcome(answer, &slot));
+                }
+                assert_eq!(ends[0], ends[1], "{resets} {early}");
+                assert_eq!((ends[1].answer.as_str(), ends[1].end, ends[1].session), ("", End::Closed, None));
+            }
+        });
+    }
+
+    const ON_THIRD: Session = Session { id: 3, window: 70000, initial: 9, recv: MAX_WINDOW - 2, skipped: 14 };
+
+    fn raw_block(first: &[u8], fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut block = first.to_vec();
+        for (name, value) in fields { block.extend([&[0, name.len() as u8], *name, &[value.len() as u8], *value].concat()); }
+        block
+    }
+
+    fn by_talk(session: Session, frames: &[u8]) -> (Vec<u8>, Option<Session>) {
+        let mut talk = Talk::new(Some(Box::new(session)), (b"", false), (Vec::new(), GET), 4096, Slot::default());
+        talk.got = frames.to_vec();
+        let mut text = Vec::new();
+        let whole = talk.read(&mut text) == Heard::Whole;
+        (text, whole.then(|| talk.over(false)).flatten())
+    }
+
+    fn at_a_glance(session: Session, frames: &[u8], head_size: usize) -> Option<(Vec<u8>, Session)> {
+        let mut to = b"before".to_vec();
+        let next = session.whole(frames, head_size, &mut to);
+        let text = to.strip_prefix(b"before").unwrap();
+        assert!(next.is_some() || text.is_empty(), "{}", frames.escape_ascii());
+        next.map(|next| (text.to_vec(), next))
+    }
+
+    #[test]
+    fn a_whole_simple_answer_becomes_the_text_and_the_session_of_the_usual_path() {
+        let data = |flags: u8, body: &[u8]| framed(DATA, flags, 3, body);
+        let large = vec![b'x'; FRAME];
+        let coded = super::header_block(200, &[(b"content-type", b"text/html"), (b"content-length", b"2"), (b"etag", b"\"a-b\"")]);
+        let raw = raw_block(&[0x88], &[(b"content-length", b"2"), (b"x", b""), (b"x", b" a: \xe9 "), (b"x/y", b"b")]);
+        let many = raw_block(&[0x20, 0x88], &[(b"content-length", b"16384")]);
+        let none = raw_block(&[0x88], &[(b"content-length", b"0")]);
+        let quarter = Session { recv: MAX_WINDOW / 4 + 2, ..ON_THIRD };
+        for (session, block, body) in [(ON_THIRD, &coded, &b"ok"[..]), (ON_THIRD, &raw, b"ok"), (ON_THIRD, &many, &large), (ON_THIRD, &none, b""), (quarter, &coded, b"ok")] {
+            let head = framed(HEADERS, END_HEADERS, 3, block);
+            for ends in [data(END_STREAM, body), [data(0, body), data(END_STREAM, b"")].concat()] {
+                let answer = [head.clone(), ends].concat();
+                let (text, next) = at_a_glance(session, &answer, head.len()).unwrap();
+                let (usual, kept) = by_talk(session, &answer);
+                assert_eq!(text, [b"HTTP/1.1 200 OK", usual.strip_prefix(b"HTTP/1.1 200 ").unwrap()].concat());
+                assert!(kept == Some(next) && next == Session { id: 5, recv: session.recv - body.len() as i64, ..session });
+                for cut in 0..answer.len() { assert_eq!(at_a_glance(session, &answer[..cut], 4096), None, "{cut}"); }
+                assert_eq!(at_a_glance(session, &[&answer[..], b"\0"].concat(), 4096), None);
+                assert_eq!(at_a_glance(session, &answer, head.len() - 1), None);
+            }
+        }
+        let text = at_a_glance(ON_THIRD, &[framed(HEADERS, END_HEADERS, 3, &raw), data(END_STREAM, b"ok")].concat(), 4096).unwrap().0;
+        assert_eq!(text, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nx: \r\nx:  a: \xe9 \r\nx/y: b\r\n\r\nok");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_simple_is_left_as_it_was() {
+        let good = raw_block(&[0x88], &[(b"content-length", b"2")]);
+        let (head, last) = (framed(HEADERS, END_HEADERS, 3, &good), framed(DATA, END_STREAM, 3, b"ok"));
+        let (part, end) = (framed(DATA, 0, 3, b"ok"), framed(DATA, END_STREAM, 3, b""));
+        let word = |n: u32| n.to_be_bytes();
+        let refused = |why: &str, session: Session, frames: &[&[u8]]| assert_eq!(at_a_glance(session, &frames.concat(), 4096), None, "{why}");
+        assert!(at_a_glance(ON_THIRD, &[&head[..], &last].concat(), 4096).is_some());
+        for (why, frame) in [
+            ("window update", framed(WINDOW_UPDATE, 0, 0, &word(9))), ("window update of the stream", framed(WINDOW_UPDATE, 0, 3, &word(9))),
+            ("settings", framed(SETTINGS, 0, 0, &[])), ("settings taken", framed(SETTINGS, ACK, 0, &[])), ("ping", framed(PING, 0, 0, &[0; 8])),
+            ("reset", framed(RST_STREAM, 0, 3, &word(0))), ("refused stream", framed(RST_STREAM, 0, 3, &word(REFUSED_STREAM))),
+            ("goaway", framed(GOAWAY, 0, 0, &[word(3), word(0)].concat())), ("push promise", framed(PUSH_PROMISE, END_HEADERS, 3, &word(2))),
+            ("priority", framed(PRIORITY, 0, 3, &[0; 5])), ("unknown", framed(77, 0, 3, b"")),
+            ("early hints", framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[(b":status", b"103")]))),
+        ] {
+            refused(why, ON_THIRD, &[&frame]);
+            refused(why, ON_THIRD, &[&frame, &head, &last]);
+            refused(why, ON_THIRD, &[&head, &frame, &last]);
+            refused(why, ON_THIRD, &[&head, &part, &frame, &end]);
+            refused(why, ON_THIRD, &[&head, &last, &frame]);
+        }
+        let split = [framed(HEADERS, 0, 3, &good[..1]), framed(CONTINUATION, END_HEADERS, 3, &good[1..])].concat();
+        let padded = |kind: u8, flags: u8, payload: &[u8]| framed(kind, flags | PADDED, 3, &[&[1], payload, &[0]].concat());
+        let weighed = framed(HEADERS, END_HEADERS | PRIORITY_FLAG, 3, &[&[0; 5], &good[..]].concat());
+        let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 3, &raw_block(&[], &[(b"x", b"y")]));
+        for (why, frames) in [
+            ("continuation", vec![&split, &last]), ("head without its end", vec![&framed(HEADERS, 0, 3, &good), &last]),
+            ("no body", vec![&framed(HEADERS, END_HEADERS | END_STREAM, 3, &good)]), ("body after the end", vec![&framed(HEADERS, END_HEADERS | END_STREAM, 3, &good), &last]),
+            ("trailers", vec![&head, &part, &trailers]), ("no end", vec![&head, &part]), ("body first", vec![&last, &head]),
+            ("three parts", vec![&head, &framed(DATA, 0, 3, b"o"), &framed(DATA, 0, 3, b"k"), &end]), ("two parts", vec![&head, &framed(DATA, 0, 3, b"o"), &framed(DATA, END_STREAM, 3, b"k")]),
+            ("empty part that does not end", vec![&head, &part, &framed(DATA, 0, 3, b"")]), ("data after the end", vec![&head, &last, &end]),
+            ("padded head", vec![&padded(HEADERS, END_HEADERS, &good), &last]), ("padded body", vec![&head, &padded(DATA, END_STREAM, b"ok")]),
+            ("padded end", vec![&head, &part, &framed(DATA, END_STREAM | PADDED, 3, &[0])]), ("priority in the head", vec![&weighed, &last]),
+            ("head of another stream", vec![&framed(HEADERS, END_HEADERS, 5, &good), &last]), ("body of another stream", vec![&head, &framed(DATA, END_STREAM, 1, b"ok")]),
+            ("end of another stream", vec![&head, &part, &framed(DATA, END_STREAM, 5, b"")]), ("body of no stream", vec![&head, &framed(DATA, END_STREAM, 0, b"ok")]),
+        ] {
+            refused(why, ON_THIRD, &frames.iter().map(|f| &f[..]).collect::<Vec<_>>());
+        }
+        refused("window update due", Session { recv: MAX_WINDOW / 4 + 1, ..ON_THIRD }, &[&head, &last]);
+        refused("more than the window", Session { recv: 1, ..ON_THIRD }, &[&head, &last]);
+        let large = raw_block(&[0x88], &[(b"content-length", b"16385")]);
+        refused("frame too large", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &large), &framed(DATA, END_STREAM, 3, &[b'x'; FRAME + 1])]);
+        let length = (&b"content-length"[..], &b"2"[..]);
+        let fields: [&[(&[u8], &[u8])]; 21] = [
+            &[], &[(b"content-length", b"1")], &[(b"content-length", b"3")], &[(b"content-length", b"")], &[(b"content-length", b"+2")], &[(b"content-length", b"2 ")], &[(b"content-length", b"2, 2")], &[length, length],
+            &[length, (b"x\r\ny", b"a")], &[length, (b"x\0", b"a")], &[length, (b"x\x7f", b"a")], &[length, (b"x y", b"a")], &[length, (b"x:y", b"a")], &[length, (b"x:", b"a")], &[length, (b"X", b"a")], &[length, (b"", b"a")],
+            &[length, (b":status", b"200")], &[length, (b":path", b"/")], &[(b":path", b"/"), length], &[length, (b":", b"a")], &[length, (b"::status", b"200")],
+        ];
+        for fields in fields {
+            refused("field", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], fields)), &last]);
+        }
+        for c in (0..b' ').chain([0x7f]) {
+            refused("control character", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], &[length, (b"x", &[b'a', c, b'b'])])), &last]);
+            refused("control character", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[0x88], &[length, (&[b'x', c], b"a")])), &last]);
+        }
+        for first in [&[][..], &[0x89], &[0x8a], &[0x8b], &[0x8d], &[0x8e], &[0x88, 0xbe], &[0x88, 0x80], &[0x21, 0x88], &[0x88, 0xff]] {
+            refused("first bytes", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(first, &[length])), &last]);
+        }
+        for status in [&b"100"[..], b"103", b"201", b"2000", b"20", b"", b"200 OK"] {
+            refused("status", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[(b":status", status), length])), &last]);
+        }
+        refused("status after a field", ON_THIRD, &[&framed(HEADERS, END_HEADERS, 3, &raw_block(&[], &[length, (b":status", b"200")])), &last]);
     }
 
     type Plays = fn(u32) -> (Vec<u8>, Option<Vec<u8>>);
@@ -4912,6 +5332,150 @@ mod tests {
         });
         std::fs::remove_file(&log).unwrap();
         std::fs::remove_file(&times).unwrap();
+    }
+
+    enum Step { Get(u32, &'static str), Many(u32, u32), Window(u32, u32), Reset(u32), Asked(usize), Data(u32, usize), Done(usize, usize) }
+
+    #[test]
+    fn a_client_of_an_upstream_over_http2_gets_the_same_on_the_short_and_the_usual_path() {
+        use std::{cell::{Cell, RefCell}, rc::Rc};
+        use Step::*;
+        let _alone = crate::http::tests::alone();
+        std::fs::create_dir_all(std::env::temp_dir().join("proxy_temp")).unwrap();
+        let log = std::env::temp_dir().join(format!("twinx-h2-to-h2-{}", std::process::id()));
+        crate::stream::block_on(async {
+            let addr: SocketAddr = "0.0.0.0:80".parse().unwrap();
+            let text = |s: &str| [&[s.len() as u8][..], s.as_bytes()].concat();
+            let get = |sid: u32, path: &str| framed(HEADERS, END_HEADERS | END_STREAM, sid, &[&[0x82, 0x86, 4][..], &text(path), &[1], &text("h:81"), &[0x0f, 43], &text("me")].concat());
+            let pause = || tokio::time::sleep(Duration::from_millis(1));
+            let cases: [(&str, u32, Vec<Step>, (u32, u32), usize); 5] = [
+                ("one after another", 65535, (0..6).flat_map(|i| [Get(2 * i + 1, "/ok"), Done(i as usize + 1, i as usize + 1)]).collect(), (5, 0), 1),
+                ("32 at once", 65535, vec![Many(1, 2), Done(2, 2), Many(5, 32), Done(34, 34), Get(69, "/ok"), Done(35, 35)], (3, 0), 32),
+                ("small windows", 3, vec![
+                    Get(1, "/big"), Window(1, 70000), Done(1, 1),
+                    Get(3, "/ok"), Data(3, 3), Window(3, 100), Data(3, 5), Window(0, 2), Data(3, 7), Window(0, 100), Done(2, 2),
+                    Get(5, "/ok"), Data(5, 3), Window(5, 100), Done(3, 3),
+                ], (2, 0), 1),
+                ("reset", 65535, vec![Get(1, "/ok"), Done(1, 1), Get(3, "/held"), Asked(2), Reset(3), Done(1, 2), Get(5, "/ok"), Done(2, 3), Get(7, "/ok"), Done(3, 4)], (1, 1), 2),
+                ("handed on", 65535, vec![
+                    Get(1, "/ok"), Done(1, 1), Get(3, "/missing"), Done(2, 2), Get(5, "/ok"), Done(3, 3),
+                    Get(7, "/unsized"), Done(4, 4), Get(9, "/ok"), Done(5, 5), Get(11, "/missing-unsized"), Done(6, 6), Get(13, "/ok"), Done(7, 7),
+                ], (3, 3), 1),
+            ];
+            for (name, size, steps, passes, conns) in &cases {
+                let mut all = Vec::new();
+                for usual in [true, false] {
+                    let told = format!("{name}, usual {usual}");
+                    let (asked, heard, opened) = (Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(0)));
+                    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let up = backend.local_addr().unwrap();
+                    let accepts = {
+                        let (asked, heard, opened, log) = (asked.clone(), heard.clone(), opened.clone(), Rc::new(log.clone()));
+                        crate::clock::spawn_local(async move {
+                            loop {
+                                let (mut conn, _) = backend.accept().await.unwrap();
+                                opened.set(opened.get() + 1);
+                                let (asked, heard, log) = (asked.clone(), heard.clone(), log.clone());
+                                crate::clock::spawn_local(async move {
+                                    let mut t = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
+                                    let (mut buf, mut last) = (Vec::new(), 0);
+                                    while buf.len() < PREFACE.len() { assert!(conn.read_buf(&mut buf).await.unwrap() > 0); }
+                                    assert!(buf.starts_with(PREFACE));
+                                    buf.drain(..PREFACE.len());
+                                    conn.write_all(&framed(SETTINGS, 0, 0, &[])).await.unwrap();
+                                    loop {
+                                        let frames = frames_in(&buf);
+                                        buf.drain(..frames.iter().map(|f| 9 + f.3.len()).sum::<usize>());
+                                        for (kind, flags, sid, payload) in frames {
+                                            heard.borrow_mut().push((kind, flags, sid, payload.clone()));
+                                            if kind != HEADERS { continue }
+                                            last = sid;
+                                            let path = t.decode(&payload, payload.len(), (4, 8192)).unwrap().iter().find(|f| f.0[..] == b":path"[..]).map(|f| String::from_utf8(f.1.to_vec()).unwrap()).unwrap();
+                                            asked.set(asked.get() + 1);
+                                            if path == "/held" { continue }
+                                            if let Some((i, n)) = path.strip_prefix("/many/").and_then(|p| p.split_once('/')) {
+                                                let (i, n) = (i.parse::<usize>().unwrap(), n.parse::<usize>().unwrap());
+                                                let before = if n == 32 { 2 } else { 0 };
+                                                while asked.get() < before + n || std::fs::read_to_string(&*log).unwrap().lines().count() < before + i { tokio::time::sleep(Duration::from_millis(1)).await; }
+                                            }
+                                            let body = match &path[..] { "/big" => vec![b'x'; 65530], "/ok" => b"hello world".to_vec(), _ => path.clone().into_bytes() };
+                                            let mut fields = vec![(b"content-type".to_vec(), b"text/plain".to_vec()), (b"x-one".to_vec(), b"1".to_vec())];
+                                            if !path.ends_with("unsized") { fields.push((b"content-length".to_vec(), body.len().to_string().into_bytes())); }
+                                            let mut answer = framed(HEADERS, END_HEADERS, sid, &header_block(if path.starts_with("/missing") { 404 } else { 200 }, &fields, false));
+                                            let count = body.chunks(16384).count();
+                                            for (i, part) in body.chunks(16384).enumerate() { answer.extend(framed(DATA, if i + 1 == count { END_STREAM } else { 0 }, sid, part)); }
+                                            if conn.write_all(&answer).await.is_err() { return }
+                                        }
+                                        if !matches!(conn.read_buf(&mut buf).await, Ok(1..)) { break }
+                                    }
+                                    heard.borrow_mut().push((u8::MAX, 0, last, Vec::new()));
+                                });
+                            }
+                        })
+                    };
+                    std::fs::write(&log, "").unwrap();
+                    let allow = if usual { "allow all;" } else { "" };
+                    let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $request_length $connection_requests $http_host $http_user_agent'; access_log {} f; error_log /dev/null; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; http2 on; location / {{ {allow} proxy_http_version 2; proxy_pass http://b; }} }} }}", log.display());
+                    let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
+                    assert_eq!(config.servers[0].locations[0].level.short.is_some(), !usual);
+                    let lines = || std::fs::read_to_string(&log).unwrap();
+                    let writing = || crate::shm::own(crate::shm::Stat::Writing);
+                    let free = writing();
+                    crate::http::short::PASSED.set((0, 0));
+                    let (ours, mut client) = tokio::io::duplex(1 << 18);
+                    let opening = [PREFACE, &framed(SETTINGS, 0, 0, &[&[0, 4][..], &size.to_be_bytes()].concat())].concat();
+                    let task = crate::clock::spawn_local(serve(config.clone(), Stream::Pipe(ours.into()), opening, (addr, addr, ("192.0.2.7:9".parse().unwrap(), 5), None), None));
+                    let got = RefCell::new(Vec::new());
+                    let body = async {
+                        let ends = || frames_in(&got.borrow()).iter().filter(|f| f.2 > 0 && f.1 & END_STREAM != 0 && f.0 < 2).count();
+                        let data = |sid| frames_in(&got.borrow()).iter().filter(|f| f.2 == sid && f.0 == DATA).map(|f| f.3.len()).sum::<usize>();
+                        for step in steps {
+                            match *step {
+                                Get(sid, path) => client.write_all(&get(sid, path)).await.unwrap(),
+                                Many(first, n) => client.write_all(&(0..n).flat_map(|i| get(first + 2 * i, &format!("/many/{i}/{n}"))).collect::<Vec<_>>()).await.unwrap(),
+                                Window(sid, more) => client.write_all(&framed(WINDOW_UPDATE, 0, sid, &more.to_be_bytes())).await.unwrap(),
+                                Reset(sid) => client.write_all(&framed(RST_STREAM, 0, sid, &8u32.to_be_bytes())).await.unwrap(),
+                                Asked(n) => while asked.get() < n { pause().await; },
+                                Data(sid, n) => {
+                                    while data(sid) < n { let mut more = Vec::new(); assert!(client.read_buf(&mut more).await.unwrap() > 0); got.borrow_mut().extend(more); }
+                                    let mut more = Vec::new();
+                                    let _ = tokio::time::timeout(Duration::from_millis(20), client.read_buf(&mut more)).await;
+                                    got.borrow_mut().extend(more);
+                                    assert_eq!(data(sid), n, "{told}");
+                                }
+                                Done(ended, logged) => {
+                                    while ends() < ended { let mut more = Vec::new(); assert!(client.read_buf(&mut more).await.unwrap() > 0); got.borrow_mut().extend(more); }
+                                    while lines().lines().count() < logged || writing() != free { pause().await; }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    };
+                    let over = tokio::time::timeout(Duration::from_secs(5), body).await;
+                    assert!(over.is_ok(), "{told}: asked {} {} {:?}", asked.get(), lines(), frames_in(&got.borrow()).iter().map(|f| (f.0, f.1, f.2, f.3.len())).collect::<Vec<_>>());
+                    let passed = crate::http::short::PASSED.get();
+                    assert_eq!(passed, if usual { (0, 0) } else { *passes }, "{told}");
+                    assert_eq!(opened.get(), *conns, "{told}");
+                    let (mut log, mut frames) = (lines().lines().map(str::to_string).collect::<Vec<_>>(), heard.borrow().clone());
+                    if *name == "32 at once" { log.sort(); frames.sort(); }
+                    let mut shown: Vec<_> = frames_in(&got.borrow()).into_iter().filter(|f| f.2 > 0).map(|f| match f.0 {
+                        HEADERS => (f.2, f.0, f.1, block_fields(&f.3).into_iter().filter(|f| f.0 != b"date").collect(), Vec::new()),
+                        _ => (f.2, f.0, f.1, Vec::new(), f.3),
+                    }).collect();
+                    shown.sort_by_key(|f| f.0);
+                    drop(client);
+                    task.await.unwrap();
+                    accepts.abort();
+                    all.push((shown, log, frames));
+                }
+                let (short, usual) = (all.pop().unwrap(), all.pop().unwrap());
+                assert_eq!(short.1, usual.1, "{name}");
+                assert_eq!(short.2, usual.2, "{name}");
+                assert_eq!(short.0, usual.0, "{name}");
+            }
+        });
+        std::fs::remove_file(&log).unwrap();
     }
 
     #[test]

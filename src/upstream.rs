@@ -98,7 +98,7 @@ pub struct Conn {
 }
 
 #[derive(Debug)]
-pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub start: Instant, pub at: Instant, pub failed: Option<std::io::Error> }
+pub struct Sent { pub answer: Vec<u8>, pub went: usize, pub rest: Vec<u8>, pub start: Instant, pub at: Instant, pub failed: Option<std::io::Error> }
 
 impl Conn {
     pub fn new(stream: Stream, opened: Instant) -> Conn {
