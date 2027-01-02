@@ -2720,6 +2720,165 @@ mod tests {
         });
     }
 
+    async fn backend_over_h2(listener: tokio::net::TcpListener, parts: Rc<RefCell<Vec<Vec<u8>>>>, heard: Rc<RefCell<Vec<Vec<Vec<u8>>>>>, answered: Rc<Cell<usize>>) {
+        loop {
+            let (mut conn, parts, heard, answered) = (listener.accept().await.unwrap().0, parts.clone(), heard.clone(), answered.clone());
+            let number = heard.borrow().len();
+            heard.borrow_mut().push(Vec::new());
+            crate::clock::spawn_local(async move {
+                let (mut got, mut greeted) = (Vec::new(), false);
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !greeted && got.starts_with(crate::h2::PREFACE) { got.drain(..crate::h2::PREFACE.len()); greeted = true; }
+                    while let Some(head) = got.first_chunk::<9>().copied().filter(|_| greeted) {
+                        let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                        if got.len() < end { break }
+                        heard.borrow_mut()[number].push(got.drain(..end).collect());
+                        if !matches!(head[3], 1 | 9) || head[4] & 4 == 0 { continue }
+                        let now = parts.borrow().clone();
+                        let (mut all, mut at) = (now.concat(), 0);
+                        while at < all.len() {
+                            if all[at + 8] != 0 { all[at + 8] = head[8]; }
+                            at += 9 + u32::from_be_bytes([0, all[at], all[at + 1], all[at + 2]]) as usize;
+                        }
+                        for (i, part) in now.iter().enumerate() {
+                            if i > 0 { tokio::time::sleep(Duration::from_millis(3)).await; }
+                            let rest = all.split_off(part.len());
+                            if conn.write_all(&std::mem::replace(&mut all, rest)).await.is_err() { break }
+                        }
+                        answered.set(answered.get() + 1);
+                    }
+                }
+            });
+        }
+    }
+
+    fn is_whole(text: &[u8]) -> bool {
+        let Some(end) = text.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+        let (head, body) = (String::from_utf8_lossy(&text[..end]).to_ascii_lowercase(), &text[end + 4..]);
+        if head.starts_with("http/1.1 1") { return is_whole(body) }
+        if head.starts_with("http/1.1 204") || head.starts_with("http/1.1 304") { return true }
+        match head.lines().find_map(|l| l.strip_prefix("content-length: ")) {
+            Some(length) => body.len() >= length.parse().unwrap(),
+            None => body.ends_with(b"0\r\n\r\n"),
+        }
+    }
+
+    fn cases_over_h2() -> Vec<(&'static str, Vec<Vec<u8>>, (u32, u32), (u32, u32))> {
+        let typed: (&[u8], &[u8]) = (b"content-type", b"text/plain");
+        let block = |status, length: &'static str| {
+            let mut fields = vec![typed, (b"x-one", b"1")];
+            if !length.is_empty() { fields.push((b"content-length", length.as_bytes())); }
+            crate::h2::header_block(status, &fields)
+        };
+        let head = |status, length, flags| h2_frame(1, flags, 1, &block(status, length));
+        let data = |flags, body: &[u8]| h2_frame(0, flags, 1, body);
+        let (ok, body) = (head(200, "11", 4), data(1, b"hello world"));
+        let whole = [&ok[..], &body].concat();
+        let after = |before: Vec<u8>| vec![[before, whole.clone()].concat()];
+        let (kept, left) = ((1, 0), (0, 1));
+        let fields = block(200, "11");
+        let (one, two) = fields.split_at(7);
+        let padded = |kind, flags: u8, payload: &[u8]| h2_frame(kind, flags | 8, 1, &[&[3], payload, &[0; 3]].concat());
+        let grown = 1000u32.to_be_bytes();
+        vec![
+            ("one read", vec![whole.clone()], kept, kept),
+            ("head, then body", vec![ok.clone(), body.clone()], left, kept),
+            ("half a head first", vec![whole[..12].to_vec(), whole[12..].to_vec()], left, kept),
+            ("an empty DATA at the end", vec![[&ok[..], &data(0, b"hello world"), &data(1, b"")].concat()], kept, kept),
+            ("an empty DATA later", vec![[&ok[..], &data(0, b"hello world")].concat(), data(1, b"")], left, kept),
+            ("two DATA", vec![[&ok[..], &data(0, b"hello "), &data(1, b"world")].concat()], left, kept),
+            ("100 first", after(h2_frame(1, 4, 1, &crate::h2::header_block(100, &[]))), left, (0, 0)),
+            ("103 first", after(h2_frame(1, 4, 1, &crate::h2::header_block(103, &[(b"link", b"</a>")]))), left, kept),
+            ("103 in its own read", vec![h2_frame(1, 4, 1, &crate::h2::header_block(103, &[(b"link", b"</a>")])), whole.clone()], left, kept),
+            ("204", vec![head(204, "", 5)], left, kept),
+            ("304", vec![head(304, "", 5)], left, kept),
+            ("304 with a length", vec![head(304, "11", 5)], left, kept),
+            ("500", vec![[&head(500, "11", 4)[..], &body].concat()], left, kept),
+            ("trailers", vec![[&ok[..], &data(0, b"hello world"), &h2_frame(1, 5, 1, &crate::h2::header_block(200, &[(b"x-sum", b"1")])[1..])].concat()], left, kept),
+            ("CONTINUATION", vec![[h2_frame(1, 0, 1, one), h2_frame(9, 4, 1, two), body.clone()].concat()], left, kept),
+            ("CONTINUATION in its own read", vec![h2_frame(1, 0, 1, one), [h2_frame(9, 4, 1, two), body.clone()].concat()], left, kept),
+            ("a padded head", vec![[padded(1, 4, &fields), body.clone()].concat()], left, kept),
+            ("a padded body", vec![[ok.clone(), padded(0, 1, b"hello world")].concat()], left, kept),
+            ("WINDOW_UPDATE first", after([h2_frame(8, 0, 0, &grown), h2_frame(8, 0, 1, &grown)].concat()), left, kept),
+            ("SETTINGS first", after(h2_frame(4, 0, 0, &[0, 4, 0, 1, 0, 0])), left, kept),
+            ("PING first", after(h2_frame(6, 0, 0, b"12345678")), left, kept),
+            ("PING in its own read", vec![h2_frame(6, 0, 0, b"12345678"), whole.clone()], left, kept),
+            ("no content-length", vec![[&head(200, "", 4)[..], &body].concat()], left, kept),
+            ("an empty body", vec![head(200, "0", 5)], left, kept),
+            ("an empty body in DATA", vec![[&head(200, "0", 4)[..], &data(1, b"")].concat()], left, kept),
+            ("an empty body without a length", vec![head(200, "", 5)], left, kept),
+            ("content-length too large", vec![[&head(200, "12", 4)[..], &body].concat()], left, (0, 0)),
+            ("content-length too small", vec![[&head(200, "10", 4)[..], &body].concat()], left, (0, 0)),
+            ("content-length not a number", vec![[&head(200, "x", 4)[..], &body].concat()], left, (0, 0)),
+        ]
+    }
+
+    #[test]
+    fn any_answer_of_a_backend_asked_over_http2_on_the_short_path_is_given_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let long = format!("X-Long: {}\r\n", "a".repeat(17000));
+        let refused = [("a byte past ASCII", &b"X-Raw: \xff\r\n"[..]), ("a block past one frame", long.as_bytes())];
+        let line = "$request $status $body_bytes_sent $bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received";
+        for (to, lines) in [("", ""), ("", "proxy_set_header Host c.test;"), ("/app/", "add_header X-Added yes; proxy_set_header X-Uri $request_uri;")] {
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                seen.push(crate::stream::block_on(async {
+                    let (log, errors) = (super::super::tests::log_path("h2-answers"), super::super::tests::log_path("h2-answers-errors"));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let up = listener.local_addr().unwrap();
+                    OVER_H2.set(short);
+                    let config = Arc::new(built(&format!("log_format l '{line}'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; large_client_header_buffers 4 32k; error_log {} info; location /x/ {{ access_log {} l; proxy_http_version 2; proxy_pass http://b{to}; {lines} }} }}", errors.display(), log.display())));
+                    OVER_H2.set(false);
+                    assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
+                    let (parts, heard, answered) = (Rc::<RefCell<Vec<Vec<u8>>>>::default(), Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)));
+                    let _backend = crate::clock::spawn_local(backend_over_h2(listener, parts.clone(), heard.clone(), answered.clone()));
+                    let cases = cases_over_h2();
+                    let simple = cases[0].1.clone();
+                    let mut asks = vec![("the first", simple.clone(), &b""[..], (0, 0))];
+                    for (name, answer, passed, then) in cases {
+                        asks.extend([(name, answer, &b""[..], passed), (name, simple.clone(), b"", then)]);
+                    }
+                    for (name, field) in refused { asks.extend([(name, simple.clone(), field, (0, 0)), (name, simple.clone(), b"", (1, 0))]); }
+                    let (mut kept, mut tasks, mut got, count) = (None, Vec::new(), Vec::new(), asks.len());
+                    for (i, (name, answer, field, passed)) in asks.into_iter().enumerate() {
+                        if kept.is_none() {
+                            let (client, server) = ends().await;
+                            tasks.push(crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new())));
+                            kept = Some(client);
+                        }
+                        let client = kept.as_mut().unwrap();
+                        *parts.borrow_mut() = answer;
+                        PASSED.set((0, 0));
+                        let asked = [b"GET /x/a?b HTTP/1.1\r\nHost: a\r\n", field, b"\r\n"].concat();
+                        if short { assert!(found(&config, (address(), false), config.servers[0].level.header_buffer, &asked).is_some(), "{name}"); }
+                        client.write_all(&asked).await.unwrap();
+                        let (mut text, mut closed) = (Vec::new(), false);
+                        while !closed && !is_whole(&text) { closed = client.read_buf(&mut text).await.unwrap() == 0; }
+                        while answered.get() <= i { tokio::time::sleep(Duration::from_millis(1)).await; }
+                        tokio::time::sleep(Duration::from_millis(3)).await;
+                        closed |= client.try_read(&mut [0; 1]).is_ok_and(|n| n == 0);
+                        if closed { kept = None; }
+                        assert_eq!(PASSED.get(), if short { passed } else { (0, 0) }, "{lines} {i} {name}");
+                        got.push((name, undated(&text), closed));
+                    }
+                    drop(kept);
+                    for task in tasks { task.await.unwrap(); }
+                    let lines: Vec<String> = super::super::tests::logged(&log).lines().map(|l| l.replace(&up.to_string(), "UP")).collect();
+                    assert_eq!(lines.len(), count, "{lines:?}");
+                    let errors: Vec<String> = super::super::tests::logged(&errors).lines().map(|l| l.splitn(3, ' ').last().unwrap().replace(&up.to_string(), "UP")).collect();
+                    (got.into_iter().zip(lines).collect::<Vec<_>>(), errors, heard.take())
+                }));
+            }
+            let (now, usual) = (seen.pop().unwrap(), seen.pop().unwrap());
+            for (now, usual) in now.0.iter().zip(&usual.0) { assert_eq!(now, usual, "{lines}"); }
+            assert_eq!(now.1, usual.1, "{lines}");
+            assert_eq!(usual.1.iter().filter(|l| l.starts_with("[error]")).count(), 4, "{:?}", usual.1);
+            assert!(now.2 == usual.2, "{lines} {:?} {:?}", now.2, usual.2);
+            let failed: Vec<_> = usual.0.iter().filter(|((name, ..), line)| !name.starts_with("204") && !name.starts_with("304") && !name.starts_with("500") && !line.contains(" HTTP/1.1 200 ")).map(|((name, ..), _)| *name).collect();
+            assert_eq!(failed, ["100 first", "content-length not a number"]);
+        }
+    }
+
     #[test]
     fn a_client_over_http2_gets_the_answer_and_the_line_of_the_usual_path_from_a_backend_over_http2() {
         let _busy = super::super::tests::serving_on();
