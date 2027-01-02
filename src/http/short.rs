@@ -42,6 +42,10 @@ pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) 
 #[derive(Debug)]
 pub struct Direct { up: Arc<Upstream>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8> }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub struct Check { direct: Direct, first: Vec<u8> }
+
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
 
@@ -592,6 +596,42 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     recycle(text);
     recycle(answer);
     Went::Sent(written == Some(true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Check {
+    pub fn of(at: &crate::conf::Location, uri: &str) -> Option<Check> {
+        if !matches!(at.kind, Match::Exact | Match::Prefix | Match::NoRegex) || at.level.log_subrequest { return None }
+        let rest = escape_uri(uri.strip_prefix(at.path.as_str())?);
+        let mut level = at.level.clone();
+        let method = match level.proxy_method.take() {
+            None => "GET",
+            Some(method) => method.fixed().filter(|m| *m == "HEAD").map(|_| "HEAD")?,
+        };
+        let to = match Arc::make_mut(level.proxy.as_mut()?).uri.take() {
+            Some(to) => to + &rest,
+            None => escape_uri(uri),
+        };
+        (level.internal, level.auth_request) = (false, None);
+        level.unguarded = unguarded(&level);
+        let Some(Short::Proxy(direct)) = Short::of(&level) else { return None };
+        Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec() })
+    }
+
+    pub fn asking(&self, r: &Request, to: &mut Vec<u8>) -> Option<()> {
+        let peer = r.peer.get();
+        let bodied = ["content-length", "transfer-encoding"].iter().any(|name| header(r, name).is_some());
+        if bodied || r.shared.realip.get().is_some() || crate::unix::is(&peer) { return None }
+        let (host, line) = (r.host.as_deref().filter(|h| !h.is_empty())?, header(r, "host").filter(|h| !h.is_empty())?);
+        let headers = || r.headers.iter().map(|(name, value)| (crate::vars::bytes(name), crate::vars::bytes(value)));
+        join(to, &[&self.first]);
+        self.direct.given((host, &crate::vars::bytes(line), &crate::vars::bytes(r.request_uri())), (&peer, r.ssl.is_some()), to, |to| headers().filter(|h| forwarded(&h.0)).for_each(|(_, value)| join(to, &[&value, b", "])));
+        for (name, value) in headers().filter(|(name, _)| !among(PROXY_DROPPED, name) && !self.direct.leaves(name)) {
+            join(to, &[&name, b": ", &value, b"\r\n"]);
+        }
+        join(to, &[b"\r\n"]);
+        Some(())
+    }
 }
 
 impl Records {
@@ -1658,7 +1698,7 @@ mod tests {
 
     const SAID: &str = "proxy_set_header Host $http_host; proxy_set_header X-U $request_uri; proxy_set_header X-M $request_method; proxy_set_header X-Original-URL $scheme://$http_host$request_uri; proxy_set_header X-Z 'a $request_method $http_host, $request_uri z';";
 
-    async fn telling(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>) {
+    async fn telling(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>, answer: &'static str) {
         loop {
             let (mut conn, told) = (listener.accept().await.unwrap().0, told.clone());
             crate::clock::spawn_local(async move {
@@ -1666,7 +1706,7 @@ mod tests {
                 while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
                     if !got.ends_with(b"\r\n\r\n") { continue }
                     told.borrow_mut().push(String::from_utf8(std::mem::take(&mut got)).unwrap());
-                    conn.write_all(ANSWER.as_bytes()).await.unwrap();
+                    conn.write_all(answer.as_bytes()).await.unwrap();
                 }
             });
         }
@@ -1689,7 +1729,7 @@ mod tests {
                 let (listener, told) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())));
                 let config = Arc::new(built(&PASSES.replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string()).replace("LINES", &format!("{more} {SAID}"))));
                 assert_eq!(config.servers[0].locations[0].level.short.is_some(), more.is_empty());
-                let _backend = crate::clock::spawn_local(telling(listener, told.clone()));
+                let _backend = crate::clock::spawn_local(telling(listener, told.clone(), ANSWER));
                 for (asked, short, times) in &cases {
                     let mut client = TcpStream::connect(clients.local_addr().unwrap()).await.unwrap();
                     let server = clients.accept().await.unwrap().0;
@@ -1711,6 +1751,93 @@ mod tests {
             assert_eq!(ours, theirs);
             assert_eq!(ours[1].1, ["GET /a/b?c=d&e HTTP/1.1\r\nHost: a:8080\r\nX-U: /a/b?c=d&e\r\nX-M: GET\r\nX-Original-URL: http://a:8080/a/b?c=d&e\r\nX-Z: a GET a:8080, /a/b?c=d&e z\r\n\r\n"]);
         });
+    }
+
+    const CHECKS: &str = "upstream b { server 127.0.0.1:9; keepalive 2; } server { location /p { auth_request /check; proxy_pass http://b; } location = /check { LINES proxy_pass http://b/validate; } }";
+
+    fn check(config: &Config) -> Option<Check> {
+        let locations = &config.servers[0].locations;
+        let uri = locations.iter().find(|l| l.path == "/p").unwrap().level.auth_request.as_ref().unwrap();
+        Check::of(locations.iter().find(|l| l.path != "/p").unwrap(), uri)
+    }
+
+    #[test]
+    fn a_check_is_asked_with_the_bytes_of_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let with = |lines: &str| CHECKS.replace("LINES", lines);
+        let at = |check: &str, location: &str, to: &str| with("").replace("auth_request /check", &format!("auth_request {check}")).replace("location = /check", &format!("location {location}")).replace("http://b/validate", to);
+        let configs = [
+            (with(""), "GET /validate "), (with("internal;"), "GET /validate "), (with("internal; proxy_method HEAD; proxy_set_header X-M $request_method;"), "HEAD /validate "),
+            (with("proxy_pass_request_body off; proxy_set_header Content-Length '';"), "GET /validate "),
+            (with("proxy_set_header X-Original-URI $request_uri;"), "GET /validate "), (with(SAID), "GET /validate "),
+            (with("proxy_set_header X-Original-Method $request_method;"), "GET /validate "),
+            (with("proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header Cookie '';"), "GET /validate "),
+            (with("").replace("auth_request /check;", "auth_request /check; auth_request_set $user $upstream_http_x_user; proxy_set_header X-User $user; error_page 401 = /login;"), "GET /validate "),
+            (with("internal;").replace("auth_request /check;", "").replace("server { location", "server { auth_request /check; location"), "GET /validate "),
+            (at("/check", "= /check", "http://b"), "GET /check "), (at("/check", "= /check", "http://b/v?a=1&b"), "GET /v?a=1&b "),
+            (at("/check/a/b", "/check/", "http://b/v/"), "GET /v/a/b "), (at("/check/a/b", "^~ /check", "http://b/v"), "GET /v/a/b "),
+            (at("'/check/a b%c?d=e'", "/check/", "http://b/v/"), "GET /v/a%20b%25c%3Fd=e "), (at("'/check/a b'", "/check/", "http://b"), "GET /check/a%20b "),
+        ];
+        let asked = [
+            "GET /p HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET /p/x%20y?c=d&e=%2F HTTP/1.1\r\nhost:  A.test:81 \r\nConnection: keep-alive\r\nKeep-Alive: 5\r\nTE: trailers\r\nCookie: a=b\r\nAuthorization: Basic eA==\r\ncookie: c=d\r\nX-Forwarded-For: 9.9.9.9\r\nx-forwarded-for: 8.8.8.8\r\nX-Empty:\r\nX-U: no\r\nX-B: \u{e9}\r\nRange: bytes=0-1\r\n\r\n",
+            "HEAD /p HTTP/1.1\r\nHost: a\r\nUpgrade: x\r\n\r\n", "POST /p HTTP/1.1\r\nHost: a\r\nX-M: 1\r\n\r\n", "GET http://b.test:82/p HTTP/1.1\r\nHost: b.test:82\r\n\r\n",
+        ];
+        crate::stream::block_on(async {
+            let clients = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (http, line) in &configs {
+                let (listener, told) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())));
+                let config = Arc::new(built(&http.replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string())));
+                let check = check(&config).unwrap_or_else(|| panic!("{http}"));
+                let _backend = crate::clock::spawn_local(telling(listener, told.clone(), "HTTP/1.1 204 No Content\r\n\r\n"));
+                for asked in asked {
+                    told.borrow_mut().clear();
+                    let mut client = TcpStream::connect(clients.local_addr().unwrap()).await.unwrap();
+                    let (server, peer) = clients.accept().await.unwrap();
+                    let _task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (peer, 0)), Busy::new()));
+                    client.write_all(asked.as_bytes()).await.unwrap();
+                    let mut got = Vec::new();
+                    while !got.ends_with(b"\r\n\r\n") { assert!(client.read_buf(&mut got).await.unwrap() > 0, "{http} {asked}"); }
+                    let r = request(&config, (&address(), &address(), &(peer, 0)), (asked.as_bytes(), "HTTP/1.1")).unwrap();
+                    let mut ours = Vec::new();
+                    check.asking(&r, &mut ours).unwrap();
+                    let ours = String::from_utf8(ours).unwrap();
+                    assert_eq!(told.borrow().len(), 2, "{http} {asked}");
+                    assert_eq!(ours, told.borrow()[0], "{http} {asked}");
+                    assert!(ours.starts_with(line), "{ours}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_check_of_a_request_with_a_body_or_no_host_is_left_to_the_usual_path() {
+        let config = built(&CHECKS.replace("LINES", ""));
+        for (asked, version) in [("POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1"), ("POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok", "HTTP/1.1"),
+            ("POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "HTTP/1.1"), ("GET /p HTTP/1.0\r\n\r\n", "HTTP/1.0")] {
+            let r = request(&config, (&address(), &address(), &(address(), 0)), (asked.as_bytes(), version)).unwrap();
+            let mut sent = Vec::new();
+            assert_eq!(check(&config).unwrap().asking(&r, &mut sent), None, "{asked}");
+            assert!(sent.is_empty(), "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_location_that_does_more_than_ask_is_no_short_check() {
+        let taken = |http: &str| check(&built(&format!("{CACHES} limit_req_zone $remote_addr zone=r:1m rate=1r/s; limit_conn_zone $remote_addr zone=c:1m; {http}"))).is_some();
+        assert!(taken(&CHECKS.replace("LINES", "internal;")));
+        for lines in ["set $a 1;", "rewrite ^ /x;", "if ($arg_a) { return 403; }", "log_subrequest on;", "limit_req zone=r;", "limit_conn c 1;", "limit_rate 1k;", "limit_except GET { deny all; }", "mirror /m;", "proxy_cache z;", "proxy_store on;",
+            "allow all;", "auth_basic x;", "set_real_ip_from 1.2.3.4;", "proxy_method POST;", "proxy_method $request_method;", "proxy_set_body x;", "proxy_http_version 1.0;", "proxy_set_header X-A $http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $a;", "proxy_set_header Connection close;"] {
+            let set = if lines.ends_with("$a;") { "map $uri $a { default 1; } " } else { "" };
+            assert!(!taken(&format!("{set}{}", CHECKS.replace("LINES", lines))), "{lines}");
+        }
+        for (from, to) in [("location = /check", "location ~ ^/check$"), ("http://b/validate", "https://b/validate"), ("http://b/validate", "http://b$uri"), ("keepalive 2;", "keepalive 0;"), ("http://b/validate", "http://127.0.0.1:9/validate"),
+            ("127.0.0.1:9;", "unix:/x;"), ("keepalive 2;", "server 127.0.0.1:8; keepalive 2;"), ("proxy_pass http://b/validate;", "fastcgi_pass b;"), ("proxy_pass http://b/validate;", "return 204;")] {
+            let http = CHECKS.replace("LINES", "").replace(from, to);
+            let http = if to.contains('~') { http.replace("http://b/validate", "http://b") } else { http };
+            assert!(!taken(&http), "{to}");
+        }
+        assert!(!taken(&CHECKS.replace("LINES", "").replace("auth_request /check", "auth_request @check").replace("location = /check", "location @check").replace("http://b/validate", "http://b")));
     }
 
     fn ended(mut frames: &[u8]) -> bool {
@@ -1735,7 +1862,7 @@ mod tests {
                 let (listener, told) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())));
                 let config = Arc::new(built(&PASSES.replace("server {", "server { http2 on;").replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string()).replace("LINES", &format!("{more} {SAID}"))));
                 assert_eq!(config.servers[0].locations[0].level.short.is_some(), more.is_empty());
-                let _backend = crate::clock::spawn_local(telling(listener, told.clone()));
+                let _backend = crate::clock::spawn_local(telling(listener, told.clone(), ANSWER));
                 for (hosts, short, times) in cases {
                     for hosts in [&[(":authority", "a")][..], hosts] {
                         told.borrow_mut().clear();
