@@ -548,7 +548,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
         #[cfg(test)]
         PASSED.set((PASSED.get().0, PASSED.get().1 + 1));
         recycle(text);
-        conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, start, at, failed }));
+        conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, rest: Vec::new(), start, at, failed }));
         return ahead(Some(conn), phase, held)
     };
     #[cfg(test)]

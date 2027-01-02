@@ -1950,7 +1950,7 @@ impl Talk {
 
 pub struct Polled(Option<Box<Polling>>);
 
-struct Polling { conn: Option<Conn>, talk: Talk, at: usize, deaf: bool, given: Vec<u8>, taken: usize }
+struct Polling { conn: Option<Conn>, talk: Talk, ahead: bool, at: usize, deaf: bool, given: Vec<u8>, taken: usize }
 
 impl std::fmt::Debug for Polled {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("Polled") }
@@ -2011,7 +2011,21 @@ pub fn goes_at_once(conn: &Conn, body: usize) -> bool {
 impl Polled {
     pub fn new(mut conn: Conn, asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
         let talk = Talk::new(conn.h2.take(), (&asked.block, asked.head_method), (Vec::new(), framing), head_size, slot);
-        Polled(Some(Box::new(Polling { conn: Some(conn), talk, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
+        Polled(Some(Box::new(Polling { conn: Some(conn), talk, ahead: false, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn resumed((conn, sent): (Conn, crate::upstream::Sent), asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
+        let mut polled = Polled::new(conn, asked, head_size, slot, framing);
+        if let Some(p) = &mut polled.0 {
+            p.ahead = !sent.answer.is_empty();
+            p.talk.told = p.talk.ended && sent.rest.is_empty();
+            let mut ending = p.talk.slot.lock().unwrap();
+            if p.talk.told { ending.sent = Some(sent.at); } else if sent.went > 0 { ending.moved = Some(sent.at); }
+            drop(ending);
+            for (buf, held) in [(&mut p.talk.out, sent.rest), (&mut p.talk.got, sent.answer)] { recycle(std::mem::replace(buf, held)); }
+        }
+        polled
     }
 
     pub fn with_file(mut self, file: Arc<std::fs::File>, reads: crate::spool::Reads) -> Polled {
@@ -2106,6 +2120,7 @@ impl Polling {
             if sent.is_ready() && self.talk.file.is_some() && self.talk.slot.lock().unwrap().unreadable.is_some() { self.conn = None; }
             if sent.is_ready() { self.talk.sent(); } else if self.talk.out.len() > WAITING { return Poll::Pending }
             let Some(conn) = &mut self.conn else { return Poll::Ready(()) };
+            if std::mem::take(&mut self.ahead) { break self.talk.got.len() }
             self.talk.got.reserve(4096);
             let read = std::pin::pin!(conn.stream.read_buf(&mut self.talk.got)).poll(cx);
             if read.is_pending() && sent.is_ready() && self.talk.goes() { continue }
@@ -3371,6 +3386,195 @@ mod tests {
             let (_, end, kept) = exchange(Some(session), get, [frame, head(3, END_STREAM)].concat());
             assert_eq!((end, kept), (End::Failed, None));
         }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Outcome { answer: String, end: End, why: String, trailers: Vec<(String, String)>, bodiless: bool, session: Option<Session>, head: Option<String>, headed: bool, moved: bool }
+
+    fn asked_on(session: Session) -> Vec<u8> {
+        std::mem::take(&mut Talk::new(Some(Box::new(session)), (&asks("GET").block, false), (Vec::new(), GET), 4096, Slot::default()).out)
+    }
+
+    fn kept_on(up: Stream, session: Session) -> Conn {
+        let mut conn = Conn::new(up, Instant::now());
+        conn.h2 = Some(Box::new(session));
+        conn
+    }
+
+    fn outcome(answer: Vec<u8>, slot: &Slot) -> Outcome {
+        let mut e = slot.lock().unwrap();
+        let session = e.conn.take().map(|c| *c.h2.unwrap());
+        Outcome {
+            answer: String::from_utf8(answer).unwrap(), end: e.end, why: e.why.clone(), trailers: e.trailers.clone(), bodiless: e.bodiless, session,
+            head: e.answered.as_ref().map(|a| format!("{} {:?}", a.length, a.fields)), headed: polled(e.headed.notified()).is_some(), moved: e.moved.is_some(),
+        }
+    }
+
+    async fn parted_at(session: Session, (first, later): (&[u8], &[u8]), hand: bool, resumes: bool) -> (Outcome, Vec<u8>) {
+        tokio::task::yield_now().await;
+        let (up, mut server) = tokio::io::duplex(1 << 20);
+        let (conn, slot) = (kept_on(Stream::Pipe(up.into()), session), Slot::new(Ending { hand, ..Ending::default() }.into()));
+        let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let p = if resumes {
+            let sent = crate::upstream::Sent { answer: first.to_vec(), went: asked_on(session).len(), rest: Vec::new(), start: at, at, failed: None };
+            Polled::resumed((conn, sent), &asks("GET"), 4096, slot.clone(), GET)
+        } else {
+            server.write_all(first).await.unwrap();
+            Polled::new(conn, &asks("GET"), 4096, slot.clone(), GET)
+        };
+        let (mut s, mut answer) = (Stream::Http2(p), Vec::new());
+        let _ = polled(s.read_buf(&mut answer));
+        let _ = server.write_all(later).await;
+        server.shutdown().await.unwrap();
+        s.read_to_end(&mut answer).await.unwrap();
+        drop(s);
+        let sent = slot.lock().unwrap().sent.unwrap();
+        assert_eq!(sent == at, resumes);
+        let (got, mut written) = (outcome(answer, &slot), Vec::new());
+        server.read_to_end(&mut written).await.unwrap();
+        (got, written)
+    }
+
+    #[test]
+    fn a_request_already_asked_goes_on_from_any_byte_of_its_answer() {
+        let word = |n: u32| n.to_be_bytes();
+        let block = super::header_block(200, &[(b"content-type", b"text/html"), (b"content-length", b"2")]);
+        let (head, free) = (framed(HEADERS, END_HEADERS, 3, &block), framed(HEADERS, END_HEADERS, 3, &[0x88]));
+        let (data, last) = (framed(DATA, 0, 3, b"o"), framed(DATA, END_STREAM, 3, b"k"));
+        let whole = framed(DATA, END_STREAM, 3, b"ok");
+        let hint = framed(HEADERS, END_HEADERS, 3, &raw_block(b"\x08\x03103", &[(b"link", b"<a>")]));
+        let trailers = framed(HEADERS, END_HEADERS | END_STREAM, 3, &raw_block(&[], &[(b"x-t", b"1")]));
+        let apart = [framed(HEADERS, 0, 3, &block[..4]), framed(CONTINUATION, 0, 3, &block[4..9]), framed(CONTINUATION, END_HEADERS, 3, &block[9..])].concat();
+        let rst = |code: u32| framed(RST_STREAM, 0, 3, &word(code));
+        let goaway = |last: u32| framed(GOAWAY, 0, 0, &[word(last), word(0)].concat());
+        let settings = framed(SETTINGS, 0, 0, &[&[0, 4][..], &word(70)].concat());
+        let (ping, grown) = (framed(PING, 0, 0, b"12345678"), [framed(WINDOW_UPDATE, 0, 0, &word(9)), framed(WINDOW_UPDATE, 0, 3, &word(8))].concat());
+        let cases: [(&[&[u8]], End); 20] = [
+            (&[&head, &whole], End::Whole),
+            (&[&head, &data, &last], End::Whole),
+            (&[&free, &data, &data, &data, &last], End::Whole),
+            (&[&framed(HEADERS, END_HEADERS | END_STREAM, 3, &[0x89])], End::Whole),
+            (&[&hint, &hint, &head, &whole], End::Whole),
+            (&[&head, &data, &data, &trailers], End::Whole),
+            (&[&apart, &whole], End::Whole),
+            (&[&settings, &head, &ping, &data, &grown, &last], End::Whole),
+            (&[&grown, &head, &settings, &whole], End::Whole),
+            (&[&head, &framed(DATA, PADDED | END_STREAM, 3, b"\x02ok..")], End::Whole),
+            (&[&goaway(3), &head, &whole], End::Whole),
+            (&[&head, &whole, &rst(NO_ERROR)], End::Whole),
+            (&[&head, &data, &goaway(1), &last], End::Failed),
+            (&[&rst(INTERNAL_ERROR)], End::Failed),
+            (&[&head, &data, &rst(INTERNAL_ERROR)], End::Failed),
+            (&[&head, &last], End::Failed),
+            (&[&head, &ping, &framed(DATA, 0, 5, b"ok")], End::Failed),
+            (&[&free, &data], End::Closed),
+            (&[&settings, &ping], End::Closed),
+            (&[], End::Closed),
+        ];
+        crate::stream::block_on(async {
+            for session in [ON_THIRD, Session { recv: MAX_WINDOW / 4 + 1, ..ON_THIRD }] {
+                let asked = asked_on(session);
+                for (frames, end) in &cases {
+                    let frames = frames.concat();
+                    for (n, hand) in (0..=frames.len()).flat_map(|n| [(n, false), (n, true)]) {
+                        let (wanted, written) = parted_at(session, frames.split_at(n), hand, false).await;
+                        let (got, since) = parted_at(session, frames.split_at(n), hand, true).await;
+                        assert_eq!(got, wanted, "{n} {hand} {}", frames.escape_ascii());
+                        assert_eq!([&asked[..], &since].concat(), written, "{n} {hand} {}", frames.escape_ascii());
+                        assert!(got.end == *end || n == frames.len() && *end == End::Failed, "{n} {got:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_asked_in_part_sends_only_the_rest_of_its_bytes() {
+        let asked = asked_on(ON_THIRD);
+        let answer = [framed(HEADERS, END_HEADERS, 3, &[0x88]), framed(DATA, END_STREAM, 3, b"ok")].concat();
+        crate::stream::block_on(async {
+            for went in 0..asked.len() {
+                let ((mut up, mut server), slot) = (tokio::io::duplex(went + 1), Slot::default());
+                up.write_all(&asked[..went]).await.unwrap();
+                let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+                let sent = crate::upstream::Sent { answer: Vec::new(), went, rest: asked[went..].to_vec(), start: at, at, failed: None };
+                let mut s = Stream::Http2(Polled::resumed((kept_on(Stream::Pipe(up.into()), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET));
+                let times = || { let e = slot.lock().unwrap(); (e.sent, e.moved) };
+                assert_eq!(times(), (None, (went > 0).then_some(at)), "{went}");
+                let mut text = Vec::new();
+                assert!(polled(s.read_buf(&mut text)).is_none());
+                assert_eq!(times().0.is_some(), went + 1 == asked.len(), "{went}");
+                let mut came = vec![0; asked.len()];
+                let serving = async { server.read_exact(&mut came).await.unwrap(); server.write_all(&answer).await.unwrap(); };
+                tokio::join!(serving, s.read_to_end(&mut text)).1.unwrap();
+                assert!(came == asked && times().0.is_some_and(|t| t > at), "{went}");
+                let told = outcome(text, &slot);
+                assert_eq!((told.answer.as_str(), told.end), ("HTTP/1.1 200 \r\n\r\nok", End::Whole));
+                assert_eq!(told.session, Some(Session { id: 5, recv: ON_THIRD.recv - 2, ..ON_THIRD }));
+            }
+        });
+    }
+
+    #[test]
+    fn the_time_of_a_request_already_asked_counts_from_its_first_writing() {
+        crate::stream::block_on(async {
+            let ((up, mut server), slot) = (tokio::io::duplex(1 << 16), Slot::default());
+            let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            let sent = crate::upstream::Sent { answer: framed(PING, 0, 0, &[7; 8]), went: 1, rest: Vec::new(), start: at, at, failed: None };
+            let mut s = Stream::Http2(Polled::resumed((kept_on(Stream::Pipe(up.into()), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET));
+            assert_eq!(slot.lock().unwrap().sent, Some(at));
+            assert!(polled(s.read_buf(&mut Vec::new())).is_none());
+            let mut pong = [0; 17];
+            server.read_exact(&mut pong).await.unwrap();
+            assert_eq!(pong[..], framed(PING, ACK, 0, &[7; 8]));
+            let e = slot.lock().unwrap();
+            assert_eq!((e.sent, e.moved), (Some(at), None));
+        });
+    }
+
+    #[test]
+    fn a_connection_closed_before_any_answer_ends_a_request_already_asked_too() {
+        crate::stream::block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let asked = asked_on(ON_THIRD);
+            for (resets, early) in [(false, false), (true, false), (true, true)] {
+                let mut ends = Vec::new();
+                for resumes in [false, true] {
+                    let (up, server) = tokio::join!(tokio::net::TcpStream::connect(l.local_addr().unwrap()), l.accept());
+                    let (mut up, server, slot) = (up.unwrap(), server.unwrap().0, Slot::default());
+                    if resets { socket2::SockRef::from(&server).set_linger(Some(Duration::ZERO)).unwrap(); }
+                    let ending = async |mut server: tokio::net::TcpStream| {
+                        if !early { server.read_exact(&mut vec![0; asked.len()]).await.unwrap(); }
+                        drop(server);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    let p = if resumes {
+                        let (went, failed) = if early {
+                            ending(server).await;
+                            (0, up.write_all(&asked).await.err())
+                        } else {
+                            up.write_all(&asked).await.unwrap();
+                            ending(server).await;
+                            (asked.len(), up.read_buf(&mut Vec::new()).await.err())
+                        };
+                        assert_eq!(failed.is_some(), resets);
+                        let sent = crate::upstream::Sent { answer: Vec::new(), went, rest: asked[went..].to_vec(), start: Instant::now(), at: Instant::now(), failed };
+                        Polled::resumed((kept_on(Stream::Tcp(up), ON_THIRD), sent), &asks("GET"), 4096, slot.clone(), GET)
+                    } else {
+                        let mut p = Polled::new(kept_on(Stream::Tcp(up), ON_THIRD), &asks("GET"), 4096, slot.clone(), GET);
+                        if !early { assert!(polled(std::future::poll_fn(|cx| p.poll_read(cx, &mut ReadBuf::new(&mut [0; 64])))).is_none()); }
+                        ending(server).await;
+                        p
+                    };
+                    let (mut s, mut answer) = (Stream::Http2(p), Vec::new());
+                    crate::stream::within(Some(Duration::from_secs(1)), s.read_to_end(&mut answer)).await.expect("it ends").unwrap();
+                    assert!(slot.lock().unwrap().sent.is_some());
+                    ends.push(outcome(answer, &slot));
+                }
+                assert_eq!(ends[0], ends[1], "{resets} {early}");
+                assert_eq!((ends[1].answer.as_str(), ends[1].end, ends[1].session), ("", End::Closed, None));
+            }
+        });
     }
 
     const ON_THIRD: Session = Session { id: 3, window: 70000, initial: 9, recv: MAX_WINDOW - 2, skipped: 14 };
