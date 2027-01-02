@@ -5414,10 +5414,9 @@ mod tests {
                         })
                     };
                     std::fs::write(&log, "").unwrap();
-                    crate::http::short::OVER_H2.set(!usual);
-                    let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $request_length $connection_requests $http_host $http_user_agent'; access_log {} f; error_log /dev/null; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; http2 on; location / {{ proxy_http_version 2; proxy_pass http://b; }} }} }}", log.display());
+                    let allow = if usual { "allow all;" } else { "" };
+                    let http = format!("events {{ }} http {{ log_format f '$request $status $bytes_sent $body_bytes_sent $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $request_length $connection_requests $http_host $http_user_agent'; access_log {} f; error_log /dev/null; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; http2 on; location / {{ {allow} proxy_http_version 2; proxy_pass http://b; }} }} }}", log.display());
                     let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
-                    crate::http::short::OVER_H2.set(false);
                     assert_eq!(config.servers[0].locations[0].level.short.is_some(), !usual);
                     let lines = || std::fs::read_to_string(&log).unwrap();
                     let writing = || crate::shm::own(crate::shm::Stat::Writing);

@@ -337,16 +337,6 @@ fn join(to: &mut Vec<u8>, parts: &[&[u8]]) {
     parts.iter().for_each(|p| to.extend_from_slice(p));
 }
 
-#[cfg(test)]
-thread_local! { pub(crate) static OVER_H2: Cell<bool> = const { Cell::new(false) } }
-
-fn asks_over_h2() -> bool {
-    #[cfg(test)]
-    return OVER_H2.get();
-    #[cfg(not(test))]
-    false
-}
-
 impl Misses {
     fn tries(&self) -> bool {
         let count = self.0.load(Relaxed);
@@ -372,7 +362,7 @@ impl Direct {
     fn of(level: &Level, path: &str) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
-        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && (!level.proxy_h2 || asks_over_h2() && !level.proxy_pass_trailers) && level.proxy_http_11
+        let ours = level.fastcgi.is_none() && level.script.is_empty() && level.memcached.is_none() && simple(level) && !level.grpc && !level.scgi && !level.uwsgi && !(level.proxy_h2 && level.proxy_pass_trailers) && level.proxy_http_11
             && level.proxy_method.is_none() && level.proxy_set_body.is_none()
             && level.proxy_pass_request_headers && !level.proxy_hide_header.iter().any(|h| h.eq_ignore_ascii_case("content-type")) && level.proxy_pass_header.is_empty()
             && level.proxy_cookie_domain.is_none() && level.proxy_cookie_path.is_none() && level.proxy_cookie_flags.is_none() && level.proxy_cache.is_none() && level.proxy_store.is_none()
@@ -1554,7 +1544,7 @@ mod tests {
         for lines in ["", "proxy_set_header Connection \"\";", "proxy_read_timeout 1s;", "proxy_next_upstream off;", "keepalive_timeout 5 9;", "error_page 502 /x;", "access_log /dev/null;", "proxy_hide_header X-A;",
             "proxy_set_header X-A 1;", "proxy_set_header Host $host;", "proxy_set_header Upgrade '';", "proxy_set_header X-A '$remote_addr $scheme'; proxy_set_header X-B $proxy_add_x_forwarded_for;",
             "add_header X-A 1;", "add_header X-A '' always; add_header X-A 2 always;",
-            "proxy_set_header Host $http_host;", "proxy_set_header X-A $request_uri;", "proxy_set_header X-A $request_method;", "proxy_set_header X-A $scheme://$http_host$request_uri;"] {
+            "proxy_set_header Host $http_host;", "proxy_set_header X-A $request_uri;", "proxy_set_header X-A $request_method;", "proxy_set_header X-A $scheme://$http_host$request_uri;", "proxy_http_version 2;"] {
             assert!(taken(&PASSES.replace("LINES", lines), ASKED), "{lines}");
         }
         for uri in ["/", "/app", "/app/", "/a-b_c~d/e.f"] {
@@ -1564,7 +1554,7 @@ mod tests {
             "proxy_set_header X-A $http_a;", "proxy_set_header X-A $request_uri$http_a;", "proxy_set_header X-A $uri;", "proxy_set_header X-A $request;", "proxy_set_header Connection close;", "proxy_set_header TE x;", "proxy_set_header Content-Length 0;", "proxy_cookie_path / /a;", "proxy_cookie_domain a b;", "proxy_cookie_flags a secure;", "proxy_http_version 1.0;", "proxy_method GET;", "proxy_set_body x;", "proxy_pass_request_headers off;",
             "proxy_hide_header Content-Type;", "proxy_pass_header Server;", "proxy_store on;", "proxy_bind 127.0.0.1;", "proxy_limit_rate 1k;", "proxy_force_ranges on;", "proxy_ignore_client_abort on;",
             "proxy_buffering off;", "add_header X-A $uri;", "add_header X-A 1; add_header X-B $upstream_status always;", "add_header ETag 1;", "add_header Last-Modified '';", "add_header Content-Type a/b;", "add_header Connection close;", "add_header Server a;", "add_header Location /a;", "add_header X_A 1;", "add_header X-A 'a\tb';", "access_log /dev/null combined gzip;", "limit_except GET { deny all; }", "auth_request /x;", "mirror /x;", "gzip on;", "expires 1h;", "limit_rate 1k;", "rewrite ^/a /x;", "keepalive_timeout 0;",
-            "proxy_cache z;", "proxy_http_version 2;",
+            "proxy_cache z;", "proxy_http_version 2; proxy_pass_trailers on;",
         ] {
             assert!(!taken(&format!("{CACHES} {}", PASSES.replace("LINES", lines)), ASKED), "{lines}");
         }
@@ -2567,7 +2557,7 @@ mod tests {
 
     async fn seen_over_h2(backend: &tokio::net::TcpListener, lines: &[u8], (answer, cut): (&[u8], usize), then: Then, unsent: Option<usize>) -> (Seen, Vec<Vec<f64>>) {
         let (access, errors) = (super::super::tests::log_path("h2-ahead"), super::super::tests::log_path("h2-ahead-errors"));
-        let config = Arc::new(built(&format!("log_format s '$status $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received|$upstream_connect_time|$upstream_header_time|$upstream_response_time'; error_log {} info; upstream b {{ server {}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ access_log {} s; proxy_http_version 2; proxy_pass http://b; }} }}", errors.display(), backend.local_addr().unwrap(), access.display())));
+        let config = Arc::new(built(&format!("log_format s '$status $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received|$upstream_connect_time|$upstream_header_time|$upstream_response_time'; error_log {} info; upstream b {{ server {}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ access_log {} s; allow all; proxy_http_version 2; proxy_pass http://b; }} }}", errors.display(), backend.local_addr().unwrap(), access.display())));
         let level = &config.servers[0].locations[0].level;
         let (up, tag) = (level.proxy.as_ref().unwrap().upstream.clone(), level as *const Level as usize);
         let (first, server) = tokio::join!(exchanged_over_h2(&config, b"", None), async {
@@ -2690,10 +2680,9 @@ mod tests {
     }
 
     fn over_h2_to(up: SocketAddr, log: &std::path::Path, listen: &str, short: bool) -> Arc<Config> {
-        OVER_H2.set(short);
-        let http = format!("log_format l '$request $status $body_bytes_sent $bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $upstream_connect_time'; upstream b {{ server {up}; keepalive 2; }} server {{ {listen} location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; }} }}", log.display());
+        let usual = if short { "" } else { "allow all;" };
+        let http = format!("log_format l '$request $status $body_bytes_sent $bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received $upstream_connect_time'; upstream b {{ server {up}; keepalive 2; }} server {{ {listen} location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {usual} }} }}", log.display());
         let config = Arc::new(built(&http));
-        OVER_H2.set(false);
         assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
         config
     }
@@ -2703,14 +2692,11 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_over_http2_is_asked_on_the_short_path_only_where_tests_say_so() {
+    fn a_backend_over_http2_is_asked_on_the_short_path_without_trailers() {
         let config = |lines: &str| built(&PASSES.replace("LINES", &format!("proxy_http_version 2; {lines}")));
         let short = |lines: &str| config(lines).servers[0].locations[0].level.short.is_some();
-        assert!(!short(""));
-        OVER_H2.set(true);
         assert!(short("") && !short("proxy_pass_trailers on;"));
         assert_eq!(["", "proxy_set_header Host x;"].map(|lines| direct(&config(lines)).h2.as_ref().map(|h2| h2.0)), [Some(true), Some(false)]);
-        OVER_H2.set(false);
     }
 
     #[test]
@@ -2854,9 +2840,8 @@ mod tests {
                     let (log, errors) = (super::super::tests::log_path("h2-answers"), super::super::tests::log_path("h2-answers-errors"));
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let up = listener.local_addr().unwrap();
-                    OVER_H2.set(short);
-                    let config = Arc::new(built(&format!("log_format l '{line}'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; large_client_header_buffers 4 32k; error_log {} info; location /x/ {{ access_log {} l; proxy_http_version 2; proxy_pass http://b{to}; {lines} }} }}", errors.display(), log.display())));
-                    OVER_H2.set(false);
+                    let usual = if short { "" } else { "allow all;" };
+                    let config = Arc::new(built(&format!("log_format l '{line}'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; large_client_header_buffers 4 32k; error_log {} info; location /x/ {{ access_log {} l; proxy_http_version 2; proxy_pass http://b{to}; {lines} {usual} }} }}", errors.display(), log.display())));
                     assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
                     let (parts, heard, answered) = (Rc::<RefCell<Vec<Vec<u8>>>>::default(), Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)));
                     let _backend = crate::clock::spawn_local(backend_over_h2(listener, parts.clone(), heard.clone(), answered.clone()));
@@ -3008,9 +2993,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let up = listener.local_addr().unwrap();
         let limit = if name.starts_with("silent") { "proxy_read_timeout 200ms;" } else { "" };
-        OVER_H2.set(short);
-        let config = Arc::new(built(&format!("log_format l '$status $upstream_status|$request $body_bytes_sent $bytes_sent $upstream_addr $upstream_response_length $upstream_bytes_sent $upstream_bytes_received'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; error_log {} info; location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {limit} {lines} }} }}", errors.display(), log.display())));
-        OVER_H2.set(false);
+        let usual = if short { "" } else { "allow all;" };
+        let config = Arc::new(built(&format!("log_format l '$status $upstream_status|$request $body_bytes_sent $bytes_sent $upstream_addr $upstream_response_length $upstream_bytes_sent $upstream_bytes_received'; upstream b {{ server {up}; keepalive 2; }} server {{ listen 80; error_log {} info; location / {{ access_log {} l; proxy_http_version 2; proxy_pass http://b; {limit} {lines} {usual} }} }}", errors.display(), log.display())));
         assert_eq!(matches!(config.servers[0].locations[0].level.short.as_deref(), Some(Short::Proxy(_))), short);
         let (heard, asked, done) = (Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default(), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let _backend = crate::clock::spawn_local(breaking_over_h2(listener, case, heard.clone(), (asked.clone(), done.clone())));
