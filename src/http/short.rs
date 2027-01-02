@@ -2186,6 +2186,168 @@ mod tests {
         });
     }
 
+    async fn heard_by(name: &'static str, listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<(&'static str, usize, String)>>>, answer: Rc<Cell<&'static str>>) {
+        let mut number = 0;
+        loop {
+            let (mut conn, told, answer) = (listener.accept().await.unwrap().0, told.clone(), answer.clone());
+            number += 1;
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !got.ends_with(b"\r\n\r\n") { continue }
+                    let asked = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                    let check = ["GET /validate ", "HEAD /validate ", "GET /check "].iter().any(|line| asked.starts_with(line));
+                    told.borrow_mut().push((name, number, asked));
+                    conn.write_all(if check { answer.get() } else { "HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nX-Page: 1\r\nContent-Length: 4\r\n\r\npage" }.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_request_whose_check_is_asked_directly_is_answered_and_logged_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        const YES: &str = "HTTP/1.1 204 No Content\r\nX-User: u\r\nSet-Cookie: s=1; Path=/\r\n\r\n";
+        const NO: &str = "HTTP/1.1 401 No\r\nX-User: n\r\nWWW-Authenticate: Bearer\r\nSet-Cookie: s=0\r\nContent-Length: 2\r\n\r\nno";
+        const NEVER: &str = "HTTP/1.1 403 No\r\nX-User: n\r\nContent-Length: 0\r\n\r\n";
+        const WRONG: &str = "HTTP/1.1 500 No\r\nX-User: n\r\nContent-Length: 2\r\n\r\nno";
+        const PAGE: &str = "auth_request /check; proxy_pass http://b;";
+        const CHECK: &str = "internal; proxy_pass http://c/validate; proxy_pass_request_body off; proxy_set_header Content-Length '';";
+        const KNOWN: &str = "Authorization: Basic dTpwdw==\r\n";
+        const UNKNOWN: &str = "Authorization: Basic dTpubw==\r\n";
+        const BASIC: &str = "auth_basic r; auth_basic_user_file DIR/users;";
+        type Case = (&'static str, String, String, String, &'static str, &'static str, u16, (u32, u32));
+        let page = |more: &str| format!("{PAGE} {more}");
+        let usual = || (String::new(), page(""), CHECK.to_string());
+        let with = |name, more: &str, asked, answer, status, passed| -> Case { (name, String::new(), page(more), CHECK.into(), asked, answer, status, passed) };
+        let checked = |name, check: &str, answer| -> Case { (name, String::new(), page(""), check.into(), "Cookie: a=b\r\n", answer, 200, (1, 0)) };
+        let answered = |name, answer, status, passed| -> Case { let (server, page, check) = usual(); (name, server, page, check, "", answer, status, passed) };
+        let served = |name, server: &str, page: &str, answer, status, passed| -> Case { (name, server.into(), page.into(), CHECK.into(), "", answer, status, passed) };
+        let any = |rule: &str| format!("satisfy any; {rule}");
+        let cases: Vec<Case> = vec![
+            checked("no uri", "proxy_pass http://c;", YES),
+            checked("a uri", "proxy_pass http://c/validate;", YES),
+            checked("internal and no body", CHECK, YES),
+            checked("the uri of the client", &format!("{CHECK} proxy_set_header X-Original-URI $request_uri;"), YES),
+            checked("the host of the client", &format!("{CHECK} proxy_set_header Host $http_host; proxy_set_header X-Original-URL $scheme://$http_host$request_uri;"), YES),
+            checked("the method of the client", &format!("{CHECK} proxy_set_header X-Original-Method $request_method;"), YES),
+            checked("a check with HEAD", &format!("{CHECK} proxy_method HEAD;"), "HTTP/1.1 200 OK\r\nX-User: h\r\nContent-Length: 2\r\n\r\n"),
+            answered("200 with a body", "HTTP/1.1 200 OK\r\nX-User: u\r\nContent-Type: a/b\r\nContent-Length: 2\r\n\r\nok", 200, (1, 0)),
+            answered("200 without a body", "HTTP/1.1 200 OK\r\nX-User: u\r\nContent-Length: 0\r\n\r\n", 200, (1, 0)),
+            answered("202", "HTTP/1.1 202 Accepted\r\nX-User: u\r\nContent-Length: 0\r\n\r\n", 200, (1, 0)),
+            answered("204", YES, 200, (1, 0)),
+            answered("302", "HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n", 500, (0, 1)),
+            answered("401", NO, 401, (0, 1)),
+            answered("403", NEVER, 403, (0, 1)),
+            answered("500", WRONG, 500, (0, 1)),
+            with("a variable for the page", "auth_request_set $user $upstream_http_x_user; proxy_set_header X-User $user;", "X-User: forged\r\n", YES, 200, (1, 0)),
+            with("a variable without a value for the page", "proxy_set_header X-User $user;", "X-User: forged\r\n", "HTTP/1.1 204 No Content\r\n\r\n", 200, (1, 0)),
+            with("a variable for the client", "add_header Set-Cookie $cookie; add_header X-User '<$user>' always;", "", YES, 200, (1, 0)),
+            with("a variable without a value for the client", "add_header Set-Cookie $cookie; add_header X-User '<$user>' always;", "", "HTTP/1.1 204 No Content\r\n\r\n", 200, (1, 0)),
+            with("a variable for the client after a no", "add_header Set-Cookie $cookie always; add_header X-User '<$user>' always;", "", NO, 401, (0, 1)),
+            with("any with allow", &any("allow all;"), "", NO, 200, (0, 0)),
+            with("any with deny and a yes", &any("deny all;"), "", YES, 200, (1, 0)),
+            with("any with deny and a 401", &any("deny all;"), "", NO, 401, (0, 1)),
+            with("any with deny and a 403", &any("deny all;"), "", NEVER, 403, (0, 1)),
+            with("any with deny and a 500", &any("deny all;"), "", WRONG, 500, (0, 1)),
+            with("any with a known user", &any(BASIC), KNOWN, NO, 200, (0, 0)),
+            with("any with no user and a yes", &any(BASIC), "", YES, 200, (1, 0)),
+            with("any with a wrong user and a yes", &any(BASIC), UNKNOWN, YES, 200, (1, 0)),
+            with("any with no user and a 401", &any(BASIC), "", NO, 401, (0, 1)),
+            with("any with no user and a 403", &any(BASIC), "", NEVER, 401, (0, 1)),
+            with("any with deny, no user and a 401", &any(&format!("deny all; {BASIC}")), "", NO, 401, (0, 1)),
+            with("all with a known user and a yes", BASIC, KNOWN, YES, 200, (1, 0)),
+            with("all with a known user and a 401", BASIC, KNOWN, NO, 401, (0, 1)),
+            with("all with a wrong user", BASIC, UNKNOWN, YES, 401, (0, 0)),
+            with("delay and a yes", "auth_delay 60ms;", "", YES, 200, (1, 0)),
+            with("delay and a 401", "auth_delay 60ms;", "", NO, 401, (0, 1)),
+            with("a 401 to a text", "error_page 401 = /login;", "", NO, 200, (0, 1)),
+            with("a 401 to a file", "error_page 401 /login.html;", "", NO, 401, (0, 1)),
+            with("a 401 to a named text", "error_page 401 = @login;", "", NO, 302, (0, 1)),
+            with("a 401 to a named proxy", "error_page 401 = @back;", "", NO, 200, (0, 1)),
+            with("a 403 to a text", "error_page 403 /login;", "", NEVER, 403, (0, 1)),
+            with("a 500 to a named text", "error_page 500 = @said;", "", WRONG, 200, (0, 1)),
+            served("a file", "", "auth_request /check; add_header X-User $user;", YES, 200, (1, 0)),
+            served("a file after a 401", "", "auth_request /check; add_header X-User $user always;", NO, 401, (0, 1)),
+            served("a text, before any check", "", "auth_request /check; return 200 'hi $user';", NO, 200, (0, 0)),
+            served("a text after the check", "", "auth_request /check; try_files /none @said;", YES, 200, (1, 0)),
+            served("a text after a 403", "", "auth_request /check; try_files /none @said;", NEVER, 403, (0, 1)),
+            served("inherited and a yes", "auth_request /check;", "proxy_pass http://b; proxy_set_header X-User $user;", YES, 200, (1, 0)),
+            served("inherited and a 401", "auth_request /check; error_page 401 = /login;", "proxy_pass http://b;", NO, 200, (0, 1)),
+            served("inherited and a 403", "auth_request /check;", "proxy_pass http://b;", NEVER, 403, (0, 1)),
+        ];
+        let dir = std::env::temp_dir().join(format!("twinx-short-checked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [("users", "u:{PLAIN}pw\n"), ("p", "a file"), ("login.html", "log in")] { std::fs::write(dir.join(name), text).unwrap(); }
+        let line = "$request|$uri|$status|$body_bytes_sent|$bytes_sent|$remote_user|$user|$cookie|$upstream_addr|$upstream_status|$upstream_bytes_sent|$upstream_bytes_received|$upstream_response_length|$upstream_http_x_user|$sent_http_set_cookie";
+        let more = "location = /login { return 200 'login $user'; } location = /login.html { auth_request off; } location @login { return 302 /login?u=$user; } location @said { return 200 'hi $user'; } location @back { auth_request off; proxy_set_header X-User $user; proxy_pass http://b; }";
+        crate::stream::block_on(async {
+            let (told, answer, mut wrong) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(YES)), Vec::new());
+            let mut ups = Vec::new();
+            for name in ["page", "check"] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ups.push(listener.local_addr().unwrap());
+                crate::clock::spawn_local(heard_by(name, listener, told.clone(), answer.clone()));
+            }
+            for (case, one) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
+                let (name, server, page, check, asked, said, status, passed) = case;
+                let mut both = Vec::new();
+                for asks in [true, false] {
+                    let http = format!("log_format l '{line}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} server {{ server_name s.t; root DIR; access_log DIR/access l; error_log DIR/error info; auth_request_set $user $upstream_http_x_user; auth_request_set $cookie $upstream_http_set_cookie; {server} location /p {{ {page} }} location = /check {{ access_log off; {check} }} {more} }}", ups[0], ups[1]);
+                    let http = if one { http.replace("http://c", "http://b") } else { http }.replace("DIR", dir.to_str().unwrap());
+                    let config = Arc::new(built(&http));
+                    assert!(config.servers[0].locations.iter().find(|l| l.path == "/p").unwrap().level.check.is_some(), "{name}");
+                    for file in ["access", "error"] { std::fs::write(dir.join(file), "").unwrap(); }
+                    ASKS.set(asks);
+                    let mut answers = Vec::new();
+                    for now in [YES, *said] {
+                        answer.set(now);
+                        PASSED.set((0, 0));
+                        let (mut client, server) = ends().await;
+                        let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                        let began = std::time::Instant::now();
+                        client.write_all(format!("GET /p?q=%20a HTTP/1.1\r\nHost: s.t:80\r\n{asked}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+                        let mut got = String::new();
+                        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut got)).await.expect(name).unwrap();
+                        assert!(*name != "delay and a 401" || now == YES || began.elapsed() >= Duration::from_millis(55), "{asks} {:?}", began.elapsed());
+                        drop(client);
+                        task.await.unwrap();
+                        answers.push(got.split("\r\n").filter(|line| !line.starts_with("Date: ")).map(String::from).collect::<Vec<_>>());
+                    }
+                    ASKS.set(false);
+                    let went = PASSED.get();
+                    if went != if asks { *passed } else { (0, 0) } || !answers[1][0].starts_with(&format!("HTTP/1.1 {status} ")) { wrong.push(format!("{name}, one {one}, asks {asks}: {went:?} {:?}", answers[1])); }
+                    let access = std::fs::read_to_string(dir.join("access")).unwrap();
+                    assert_eq!(access.lines().count(), 2, "{name} {access}");
+                    let error = std::fs::read_to_string(dir.join("error")).unwrap();
+                    let errors: Vec<String> = error.lines().map(|line| {
+                        let (level, rest) = line.split_once('[').unwrap().1.split_once("] ").unwrap();
+                        let rest = rest.split_once(": ").unwrap().1;
+                        format!("{level} {}", if rest.starts_with('*') { rest.split_once(' ').unwrap().1 } else { rest })
+                    }).collect();
+                    let mut heard = told.take();
+                    for who in ["page", "check"] {
+                        let start = heard.iter().find(|h| h.0 == who).map_or(0, |h| h.1);
+                        heard.iter_mut().filter(|h| h.0 == who).for_each(|h| h.1 -= start);
+                    }
+                    if one && *name == "200 with a body" {
+                        assert_eq!(heard.iter().map(|h| h.1).collect::<Vec<_>>(), [0, 0, 0, usize::from(!asks)], "{asks}");
+                        heard.iter_mut().for_each(|h| h.1 = 0);
+                    }
+                    both.push((answers, access, errors, heard));
+                }
+                if both[0] != both[1] { wrong.push(format!("{name}, one {one}:\n{:#?}\n{:#?}", both[0], both[1])); }
+                if name.contains("500") { assert!(both[0].2.iter().any(|line| line.contains("auth request unexpected status: 500")), "{name} {both:?}"); }
+                if *name == "a variable for the page" { assert!(both[0].3.last().unwrap().2.contains("\r\nX-User: u\r\n"), "{both:?}"); }
+                if *name == "a variable for the client" { assert!(both[0].0[1].iter().any(|line| line == "Set-Cookie: s=1; Path=/"), "{both:?}"); }
+                if *name == "204" { assert!(both[0].1.lines().last().unwrap().contains("|u|s=1; Path=/|"), "{both:?}"); }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn ended(mut frames: &[u8]) -> bool {
         while let [a, b, c, kind, flags, _, _, _, stream, rest @ ..] = frames {
             if *stream == 1 && (*kind < 2 && flags & 1 != 0 || *kind == 3) { return true }
