@@ -78,6 +78,7 @@ pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl_build::Clie
         for l in &mut s.locations { set_clients(&mut l.level, &l.path, clients, cert_caches) }
         let checks: Vec<_> = std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level)).map(|level| crate::http::Check::found(s, level).map(Arc::new)).collect();
         for (level, check) in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)).zip(checks) { level.check = check }
+        for (_, l) in s.locations.iter_mut().enumerate().filter(|(i, l)| l.level.check.as_ref().is_some_and(|check| check.0 != *i)) { l.level.short = crate::http::Short::of(&l.level, &l.path).map(Arc::new) }
     }
 }
 
@@ -90,6 +91,7 @@ fn set_clients(level: &mut Level, path: &str, clients: &[ssl_build::ClientSlot],
         to.tls = to.tls_id.and_then(|id| clients.get(id).cloned());
         to.certificate_cache = to.certificate_cache_id.and_then(|id| cert_caches.get(&id).cloned().flatten());
     }
+    level.check = None;
     level.unguarded = crate::http::unguarded(level);
     level.short = crate::http::Short::of(level, path).map(Arc::new);
     level.passed = level.proxy.as_ref().and_then(|_| crate::http::passed_level(level)).map(|passed| Arc::new(super::building::Passed(passed)));
