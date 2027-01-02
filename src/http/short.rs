@@ -42,7 +42,6 @@ pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) 
 #[derive(Debug)]
 pub struct Direct { up: Arc<Upstream>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub struct Check { direct: Direct, first: Vec<u8>, head: bool, room: usize }
 
@@ -65,6 +64,28 @@ enum Tried<'a> { File(Opened), Moved(Cow<'a, str>), Missing, Left }
 pub enum Went { Sent(bool), Ahead(Box<Ahead>) }
 
 pub type Going<'f> = Pin<Box<dyn Future<Output = Went> + 'f>>;
+
+pub struct Yes { answer: Vec<u8>, head: usize }
+
+pub type Asking<'f> = Pin<Box<dyn Future<Output = Result<Yes, Box<Ahead>>> + 'f>>;
+
+#[cfg(test)]
+thread_local! { pub(crate) static ASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+
+pub fn asks() -> bool {
+    #[cfg(test)]
+    return ASKS.get();
+    #[cfg(not(test))]
+    false
+}
+
+impl Yes {
+    pub fn head(&self) -> &[u8] { &self.answer[..self.head] }
+}
+
+impl Drop for Yes {
+    fn drop(&mut self) { recycle(std::mem::take(&mut self.answer)) }
+}
 
 #[derive(Debug)]
 pub struct Text {
@@ -540,9 +561,8 @@ impl Direct {
     }
 }
 
-async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, mut phase): (Option<Duration>, usize, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
+async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, phase): (Option<Duration>, usize, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
     let (busy, begun, mut waited) = (Busy::new(), crate::clock::tick_instant(), false);
-    phase.writing();
     let taken = match conn {
         None => up.take_in_turn(&up.peers[0].addr, tag, false, &mut waited).await,
         conn => conn,
@@ -589,6 +609,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
 }
 
 async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room): (&Level, Option<Duration>, usize), text: Vec<u8>, (stream, phase): (&mut Stream, &mut Phase), answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
+    phase.writing();
     let heard = ask((up, conn, held, tag), (wait, room, std::mem::take(phase)), text, crate::stream::gone(stream), answered, (stays, asked)).await;
     let Heard { busy: _busy, phase: _phase, made, more, text, answer, start, took, went } = match heard {
         Ok(heard) => heard,
@@ -613,7 +634,6 @@ async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::ups
     Went::Sent(written == Some(true))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Check {
     pub fn of(at: &crate::conf::Location, uri: &str) -> Option<Check> {
         if !matches!(at.kind, Match::Exact | Match::Prefix | Match::NoRegex) || at.level.log_subrequest { return None }
@@ -631,6 +651,31 @@ impl Check {
         level.unguarded = unguarded(&level);
         let Some(Short::Proxy(direct)) = Short::of(&level, &at.path) else { return None };
         Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec(), head: method == "HEAD", room: level.proxy_buffer_size })
+    }
+
+    pub fn found(server: &Server, level: &Level) -> Option<(usize, Check)> {
+        let uri = level.auth_request.as_ref()?;
+        if !server.level.script.is_empty() || !Check::answers(&level.auth_request_set) { return None }
+        let ((_, _, redirect), at, _, failed) = route::search(server, uri, &Steps::default());
+        if redirect || failed.is_some() { return None }
+        Some((at?, Check::of(server.locations.get(at?)?, uri)?))
+    }
+
+    pub fn ask<'f>(&'f self, level: &'f Level, r: &Request) -> Option<Asking<'f>> {
+        let up = &self.direct.up;
+        let bodied = !r.body.is_empty() || r.body_file.is_some() || r.shared.unread.borrow().is_some();
+        if bodied || !up.uncounted() { return None }
+        let mut text = crate::stream::buffer();
+        if self.asking(r, &mut text).is_none() { recycle(text); return None }
+        let (tag, held) = (level as *const Level as usize, up.held(0));
+        let Some(conn) = up.take_for(&up.peers[0].addr, tag, false) else { recycle(text); return None };
+        let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
+        Some(Box::pin(async move {
+            let answered = |answer: &[u8], _: &mut Vec<u8>| self.allowed(answer).map(|head| Made { status: 200, rest: head.len(), body: 0, length: 0, more: None });
+            let heard = ask((up, Some(conn), held, tag), (wait, self.room, Phase::default()), text, std::future::pending(), answered, (|| true, || None)).await?;
+            recycle(heard.text);
+            Ok(Yes { answer: heard.answer, head: heard.made.rest })
+        }))
     }
 
     pub fn allowed<'a>(&self, answer: &'a [u8]) -> Option<&'a [u8]> {
@@ -1156,7 +1201,9 @@ pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header
         sized.set(Some(size));
         Some(made)
     };
-    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, Phase::default()), text, gone, answered, (|| true, || None)).await;
+    let mut phase = Phase::default();
+    phase.writing();
+    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, phase), text, gone, answered, (|| true, || None)).await;
     let Heard { busy: _busy, phase: _phase, made, text, answer, took, went, .. } = heard.map_err(|ahead| Some((ahead, started)))?;
     let passed = Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, answer.len(), went] };
     if let Some(size) = sized.take() { asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, Some(passed)))); }
@@ -1991,6 +2038,100 @@ mod tests {
             "upstream_status", "upstream_addr", "upstream_response_time", "upstream_response_length", "upstream_cache_status", "upstream_cookie_a", "upstream_trailer_x", "content_type", "1", "own", "a", "upstream_http_x_set", "geo", "map", "split"] {
             for lines in [format!("auth_request_set $a ${name};"), format!("auth_request_set $a 'b $upstream_http_x ${{{name}}} c';"), format!("auth_request_set $b $upstream_http_x; auth_request_set $a ${name};")] { assert!(!taken(&lines), "{lines}"); }
         }
+    }
+
+    #[test]
+    fn a_level_keeps_the_check_of_the_location_that_answers_it() {
+        let kept = |lines: &str, server: &str| {
+            let config = built(&CHECKS.replace("LINES", "").replace("auth_request /check;", lines).replace("location /p", &format!("{server} location /p")));
+            let locations = &config.servers[0].locations;
+            let level = &locations.iter().find(|l| l.path == "/p").unwrap().level;
+            level.check.as_deref().map(|(at, _)| locations[*at].path.clone())
+        };
+        for (lines, server) in [("auth_request /check;", ""), ("auth_request /check; auth_request_set $a $upstream_http_x;", "location / { }")] {
+            assert_eq!(kept(lines, server).as_deref(), Some("/check"), "{lines} {server}");
+        }
+        for (lines, server) in [
+            ("auth_request off;", ""), ("auth_request /check; auth_request_set $a $uri;", ""), ("auth_request /check;", "set $a 1;"), ("auth_request /check;", "rewrite ^/x /y;"), ("auth_request /none;", ""),
+            ("auth_request /other;", "location /other { return 204; }"), ("auth_request /re;", "location ~ ^/re { proxy_pass http://b; }"), ("auth_request /dir;", "location /dir/ { proxy_pass http://b; }"),
+        ] { assert_eq!(kept(lines, server), None, "{lines} {server}"); }
+    }
+
+    async fn checking(listener: tokio::net::TcpListener, told: Rc<RefCell<Vec<String>>>, pieces: Rc<RefCell<&'static [&'static str]>>) {
+        loop {
+            let (mut conn, told, pieces) = (listener.accept().await.unwrap().0, told.clone(), pieces.clone());
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    if !got.ends_with(b"\r\n\r\n") && !got.ends_with(b"\r\n\r\nhi") { continue }
+                    let asked = String::from_utf8(std::mem::take(&mut got)).unwrap();
+                    let answer = if asked.starts_with("GET /validate ") { *pieces.borrow() } else { &["HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nContent-Length: 4\r\n\r\npage"] };
+                    told.borrow_mut().push(asked);
+                    if answer.is_empty() { socket2::SockRef::from(&conn).set_linger(Some(Duration::ZERO)).unwrap(); return }
+                    for (i, piece) in answer.iter().enumerate() {
+                        if i > 0 { tokio::time::sleep(Duration::from_millis(30)).await; }
+                        conn.write_all(piece.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_check_asked_directly_is_asked_once_and_says_what_the_usual_path_says() {
+        let _busy = super::super::tests::serving_on();
+        const GET: &str = "GET /p?q HTTP/1.1\r\nHost: a\r\n";
+        const YES: &[&str] = &["HTTP/1.1 204 No Content\r\nX-User: b\r\n\r\n"];
+        type Case = (&'static str, &'static str, bool, &'static [&'static str], u16, (u32, u32), usize);
+        let cases: [Case; 12] = [
+            ("200", "", true, &["HTTP/1.1 200 OK\r\nX-User: b\r\nx-user: c\r\nContent-Length: 2\r\n\r\nok"], 200, (1, 0), 1),
+            ("204", "", true, YES, 200, (1, 0), 1),
+            ("401", "", true, &["HTTP/1.1 401 No\r\nX-User: b\r\nWWW-Authenticate: Basic\r\nContent-Length: 2\r\n\r\nno"], 401, (0, 1), 1),
+            ("403", "", true, &["HTTP/1.1 403 No\r\nX-User: b\r\nContent-Length: 0\r\n\r\n"], 403, (0, 1), 1),
+            ("500", "", true, &["HTTP/1.1 500 No\r\nX-User: b\r\nContent-Length: 2\r\n\r\nno"], 500, (0, 1), 1),
+            ("chunks", "", true, &["HTTP/1.1 200 OK\r\nX-User: b\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"], 200, (0, 1), 1),
+            ("head in two", "", true, &["HTTP/1.1 200 OK\r\nX-Us", "er: b\r\nContent-Length: 2\r\n\r\nok"], 200, (0, 1), 1),
+            ("body in two", "", true, &["HTTP/1.1 200 OK\r\nX-User: b\r\nContent-Length: 2\r\n\r\no", "k"], 200, (0, 1), 1),
+            ("reset", "proxy_next_upstream off;", true, &[], 500, (0, 1), 1),
+            ("reset and tried again", "", true, &[], 500, (0, 1), 2),
+            ("no kept connection", "", false, YES, 200, (0, 0), 1),
+            ("a body", "", true, YES, 200, (0, 0), 1),
+        ];
+        crate::stream::block_on(async {
+            for (name, lines, warm, answer, status, passed, times) in cases {
+                let mut both = Vec::new();
+                for asks in [true, false] {
+                    let (listener, told, pieces) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(YES)));
+                    let set = "auth_request /check; auth_request_set $got '<$upstream_http_x_user>'; auth_request_set $args 'u=$upstream_http_x_user'; add_header X-Got $got always; add_header X-Args $args always; proxy_set_header X-User $got;";
+                    let http = CHECKS.replace("LINES", lines).replace("auth_request /check;", set).replace("127.0.0.1:9", &listener.local_addr().unwrap().to_string());
+                    let config = Arc::new(built(&http));
+                    assert!(config.servers[0].locations.iter().any(|l| l.level.check.is_some()));
+                    let _backend = crate::clock::spawn_local(checking(listener, told.clone(), pieces.clone()));
+                    ASKS.set(asks);
+                    let mut got = String::new();
+                    for first in [true, false] {
+                        if first && !warm { continue }
+                        told.borrow_mut().clear();
+                        PASSED.set((0, 0));
+                        if !first { pieces.replace(answer); }
+                        let (mut client, server) = ends().await;
+                        let _task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                        let asked = if name == "a body" { GET.replace("GET", "POST") + "Content-Length: 2\r\nConnection: close\r\n\r\nhi" } else { format!("{GET}Connection: close\r\n\r\n") };
+                        client.write_all(asked.as_bytes()).await.unwrap();
+                        got.clear();
+                        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut got)).await.expect(name).unwrap();
+                    }
+                    ASKS.set(false);
+                    assert_eq!(PASSED.get(), if asks { passed } else { (0, 0) }, "{name}");
+                    assert_eq!(told.borrow().iter().filter(|asked| asked.starts_with("GET /validate ")).count(), times, "{name} {asks}");
+                    assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{name} {asks} {got}");
+                    let got: Vec<String> = got.split("\r\n").filter(|line| !line.starts_with("Date: ")).map(String::from).collect();
+                    both.push((got, told.take()));
+                }
+                assert_eq!(both[0], both[1], "{name}");
+                if !answer.is_empty() { assert!(both[0].0.iter().any(|line| line.starts_with("X-Got: <b")), "{name} {both:?}"); }
+            }
+        });
     }
 
     fn ended(mut frames: &[u8]) -> bool {
