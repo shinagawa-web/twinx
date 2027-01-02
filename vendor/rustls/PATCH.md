@@ -3,7 +3,7 @@
 Upstream: rustls 0.23.49 from crates.io
 (sha256 `4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f`).
 Every file here but this one and `twinx.patch` is the published crate, byte for byte, except the
-three changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+four changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 When a published advisory is fixed in this copy, its RUSTSEC, GHSA or CVE id is
 written in this file, because `harness/vendored_advisories.py` stops a release on any other one.
 
@@ -49,6 +49,32 @@ too when `ssl_conf_command Ciphersuites` leaves it out. The handshake still
 chooses only from the provider's list.
 
 `harness/nginx-tests/extra/twinx_h3_ciphersuites.t` tests it.
+
+## Change: application data is encrypted where it was read (#3748)
+
+`ConnectionCommon::in_place` and `write_in_place` (`src/conn.rs`), with what they
+need in `src/common_state.rs`, `src/record_layer.rs`, `src/msgs/fragmenter.rs`,
+`src/msgs/message/outbound.rs`, `src/crypto/cipher.rs` and
+`src/crypto/ring/tls13.rs`. Upstream's writer copies the data into a new buffer
+for each record and encrypts it there. `write_in_place` takes these buffers from
+the caller, who has read a file into them, encrypts each where it is and queues
+it behind what is queued already. `in_place` says how a buffer is laid out: the
+bytes left free for the record's head, the most data (`max_fragment_size`) and
+the capacity left for the content type and the tag.
+
+It uses the sequence numbers and keys of the connection. When the records and a
+key update after them would pass the limit of the key, the key is updated first,
+for all of them, where upstream updates it between two records.
+
+It takes all records or encrypts none. It refuses before the handshake is over,
+for TLS 1.2 and QUIC, for a cipher without `MessageEncrypter::in_place_room`
+(only ring's for TLS 1.3 have it), above the buffer limit, when a new key would
+not last for all records, and when a buffer is not laid out as it should be.
+
+Tests: `records_encrypted_in_place_are_those_of_the_usual_way`,
+`records_that_cannot_be_encrypted_in_place_are_refused_whole` and
+`records_in_place_count_for_the_limit_of_a_key_and_bring_its_update` in
+`src/tls.rs`, and `a_file_over_tls_is_read_into_its_records` in `src/http.rs`.
 
 ### When this copy can go
 

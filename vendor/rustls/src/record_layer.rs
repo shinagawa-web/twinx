@@ -2,9 +2,12 @@ use alloc::boxed::Box;
 use core::cmp::min;
 
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
+use crate::enums::ContentType;
 use crate::error::Error;
 use crate::log::trace;
-use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
+use crate::msgs::message::{
+    InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload,
+};
 
 #[derive(PartialEq)]
 enum DirectionState {
@@ -115,6 +118,22 @@ impl RecordLayer {
         self.message_encrypter
             .encrypt(plain, seq)
             .unwrap()
+    }
+
+    /// twinx patch: like `encrypt_outgoing`, for application data that is already in its record.
+    pub(crate) fn encrypt_in_place(&mut self, payload: PrefixedPayload) -> OutboundOpaqueMessage {
+        debug_assert!(self.encrypt_state == DirectionState::Active);
+        assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
+        let seq = self.write_seq;
+        self.write_seq += 1;
+        self.message_encrypter
+            .encrypt_in_place(payload, ContentType::ApplicationData, seq)
+            .unwrap()
+    }
+
+    /// twinx patch: see `MessageEncrypter::in_place_room`.
+    pub(crate) fn in_place_room(&self) -> Option<usize> {
+        self.message_encrypter.in_place_room()
     }
 
     /// Prepare to use the given `MessageEncrypter` for future message encryption.

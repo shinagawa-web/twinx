@@ -221,6 +221,12 @@ impl PrefixedPayload {
         Self(prefixed_payload)
     }
 
+    /// twinx patch: takes a buffer that begins with `HEADER_SIZE` bytes for the record's head.
+    pub(crate) fn from_record(record: Vec<u8>) -> Self {
+        debug_assert!(record.len() >= HEADER_SIZE);
+        Self(record)
+    }
+
     pub fn extend_from_slice(&mut self, slice: &[u8]) {
         self.0.extend_from_slice(slice)
     }

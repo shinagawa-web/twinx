@@ -2355,15 +2355,21 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
 #[cfg(test)]
 thread_local! { static PIECES: RefCell<Vec<(usize, Option<usize>)>> = const { RefCell::new(Vec::new()) } }
 
+#[cfg(test)]
+thread_local! { static IN_PLACE: Cell<usize> = const { Cell::new(0) } }
+
 async fn send_growing(stream: &mut Stream, file: &mut FileBody, mut head: &[u8], (pace, passed): (&mut Pace, &mut usize), asked: (&Request, &Level)) -> bool {
     let (mut buf, mut most) = (Vec::new(), PIECE);
     while file.len > 0 {
         if most > PIECE && !has_room(stream, file.len.min(most) as usize) { most = PIECE; }
         let n = file.len.min(most) as usize;
         let larger = n > PIECE as usize;
-        if buf.capacity() < n || !larger && buf.capacity() > PIECE as usize { buf = Vec::with_capacity(n); }
+        let placed = read_in_place(stream, file, head, n);
+        if placed { buf = Vec::new(); } else if buf.capacity() < n || !larger && buf.capacity() > PIECE as usize { buf = Vec::with_capacity(n); }
         buf.clear();
-        if larger {
+        if placed {
+            pace.wrote(head.len() + n);
+        } else if larger {
             if !matches!(read_behind(&file.file, &mut buf, n, file.start), Ok(got) if got == n) {
                 most = PIECE;
                 continue
@@ -2371,8 +2377,8 @@ async fn send_growing(stream: &mut Stream, file: &mut FileBody, mut head: &[u8],
         } else if !file.read_spare(0, &mut buf, n, asked) { return false }
         (file.start, file.len) = (file.start + n as u64, file.len - n as u64);
         if file.len == 0 && asked.1.tcp_nodelay { set_nodelay(stream, asked.0); }
-        let before = pace.sent;
-        let now = send_now(stream, &[head, &buf], pace).await;
+        let before = pace.sent - if placed { head.len() + n } else { 0 };
+        let now = send_now(stream, &if placed { [&[][..], &[]] } else { [head, &buf] }, pace).await;
         let sent = match now {
             Some(sent) => sent,
             None => {
@@ -2393,6 +2399,30 @@ async fn send_growing(stream: &mut Stream, file: &mut FileBody, mut head: &[u8],
         head = &[];
     }
     true
+}
+
+fn read_in_place(stream: &mut Stream, file: &FileBody, head: &[u8], n: usize) -> bool {
+    let Stream::Server(s, None) = stream else { return false };
+    let (conn, len) = (s.get_mut().1, head.len() + n);
+    let Some((front, most, tail)) = conn.in_place(len).filter(|&(_, most, _)| head.len() < most) else { return false };
+    let count = len.div_ceil(most);
+    let (mut records, mut places) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    for at in (0..len).step_by(most) {
+        let end = front + most.min(len - at);
+        let mut record = Vec::with_capacity(end + tail);
+        record.resize(front, 0);
+        if at == 0 { record.extend_from_slice(head); }
+        let want = end - record.len();
+        places.push(libc::iovec { iov_base: record.spare_capacity_mut()[..want].as_mut_ptr().cast(), iov_len: want });
+        records.push(record);
+    }
+    let got = unsafe { libc::preadv(std::os::fd::AsRawFd::as_raw_fd(&file.file), places.as_ptr(), places.len() as libc::c_int, file.start as libc::off_t) };
+    if usize::try_from(got) != Ok(n) { return false }
+    for (record, place) in records.iter_mut().zip(&places) { unsafe { record.set_len(record.len() + place.iov_len) } }
+    let placed = conn.write_in_place(records);
+    #[cfg(test)]
+    if placed { IN_PLACE.set(IN_PLACE.get() + 1); }
+    placed
 }
 
 fn has_room(stream: &Stream, len: usize) -> bool {
@@ -18560,6 +18590,72 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!((sent, got), ((false, (4 + kept, kept), Vec::new()), kept));
             let log = std::fs::read_to_string(dir.join("errors")).unwrap();
             assert!(log.lines().last().unwrap().contains(&format!("pread() read only {read} of 32768 from ")), "{log}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_over_tls_is_read_into_its_records() {
+        let _busy = serving_on();
+        let (dir, data) = (files("in-place"), letters(1 << 20));
+        let (small, large) = (PIECE as usize, LARGER as usize);
+        let send = |(protocols, option): (&str, &str), head: &[u8], asked: &[(usize, usize, usize)], to: Option<usize>, slow: bool| {
+            IN_PLACE.set(0);
+            PIECES.take();
+            let mut answers = Vec::new();
+            for (i, &(len, from, until)) in asked.iter().enumerate() {
+                let path = dir.join(format!("f{i}"));
+                std::fs::write(&path, &data[..len]).unwrap();
+                let (config, r, mut resp) = unread(&dir, &format!("GET /f{i} HTTP/1.1\nHost: a\nRange: bytes={from}-{}\n\n", until - 1));
+                range(&r, &config.servers[0].level, &mut resp);
+                if let Some(to) = to { std::fs::File::options().write(true).open(&path).unwrap().set_len(to as u64).unwrap(); }
+                answers.push((config, r, resp));
+            }
+            block_on(async {
+                let (mut s, mut client) = crate::tls::tests::pair_with(protocols, option).await;
+                if slow { s.socket(|s| s.set_send_buffer_size(200_000)).unwrap().unwrap(); }
+                let reads = crate::clock::spawn_local(async move {
+                    if slow { tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let mut got = Vec::new();
+                    let _ = client.read_to_end(&mut got).await;
+                    got
+                });
+                let mut sent = Vec::new();
+                for (config, r, resp) in &mut answers {
+                    sent.push(send_file(&mut s, resp.file.take().unwrap(), &Response::default(), (head, false), Pace::new(0, 0, seconds()), (r, &config.servers[0].level), (None, |_, _| Vec::new())).await);
+                }
+                let _ = s.shutdown().await;
+                drop(s);
+                (sent, reads.await.unwrap())
+            })
+        };
+        let whole = |asked: &[(usize, usize, usize)], head: &[u8]| asked.iter().flat_map(|a| [head, &data[a.1..a.2]].concat()).collect::<Vec<u8>>();
+        let suites = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"].map(|s| format!("ssl_conf_command Ciphersuites {s};"));
+        for option in &suites {
+            for len in [small + 1, small + 16_383, small + 16_384, small + 16_385, small + large - 1, small + large, small + large + 1, 1 << 20] {
+                let (sent, got) = send(("TLSv1.3", option), b"head", &[(len, 0, len)], None, false);
+                assert!(got == whole(&[(len, 0, len)], b"head"), "{option} {len}");
+                assert_eq!(sent, [(true, (4 + len, len), Vec::new())]);
+                let pieces = PIECES.take();
+                assert!(IN_PLACE.get() == pieces.len() && pieces.len() > 1, "{option} {len} {pieces:?}");
+            }
+        }
+        for head in [0, 1, 16_383, 16_384, 20_000].map(|n| vec![b'h'; n]) {
+            let (_, got) = send(("TLSv1.3", ""), &head, &[(100_000, 0, 100_000)], None, false);
+            assert!(got == whole(&[(100_000, 0, 100_000)], &head), "{}", head.len());
+            assert_eq!(PIECES.take().len() - IN_PLACE.get(), usize::from(head.len() >= 16_384));
+        }
+        let two = [(1 << 20, 12_345, 300_000), (200_000, 0, 200_000)];
+        assert!(send(("TLSv1.3", ""), b"head", &two, None, false).1 == whole(&two, b"head"));
+        assert_eq!(IN_PLACE.get(), PIECES.take().len());
+        let (sent, got) = send(("TLSv1.3", ""), b"head", &[(1 << 20, 0, 1 << 20)], None, true);
+        assert!(sent[0].0 && got == whole(&[(1 << 20, 0, 1 << 20)], b"head") && IN_PLACE.get() > 1);
+        assert!(PIECES.take().iter().any(|p| p.1.is_some()));
+        let (_, got) = send(("TLSv1.2", ""), b"head", &[(1 << 20, 0, 1 << 20)], None, false);
+        assert!(got == whole(&[(1 << 20, 0, 1 << 20)], b"head") && IN_PLACE.get() == 0);
+        for (to, kept) in [(small, small), (100_000, 98_304), (250_000, 229_376)] {
+            let (sent, got) = send(("TLSv1.3", ""), b"head", &[(1 << 20, 0, 1 << 20)], Some(to), false);
+            assert!(!sent[0].0 && got == whole(&[(1 << 20, 0, kept)], b"head") && IN_PLACE.get() > 0, "{to} {}", got.len());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

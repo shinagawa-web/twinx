@@ -157,6 +157,21 @@ pub trait MessageEncrypter: Send + Sync {
     /// Return the length of the ciphertext that results from encrypting plaintext of
     /// length `payload_len`
     fn encrypted_payload_len(&self, payload_len: usize) -> usize;
+
+    /// twinx patch: the bytes `encrypt_in_place` appends to a payload, or `None` if it cannot.
+    fn in_place_room(&self) -> Option<usize> {
+        None
+    }
+
+    /// twinx patch: like `encrypt`, for a plaintext that is already where it is encrypted.
+    fn encrypt_in_place(
+        &mut self,
+        _payload: PrefixedPayload,
+        _typ: ContentType,
+        _seq: u64,
+    ) -> Result<OutboundOpaqueMessage, Error> {
+        Err(Error::EncryptError)
+    }
 }
 
 impl dyn MessageEncrypter {
