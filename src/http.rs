@@ -7904,7 +7904,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         last = Some(i);
         listed(&mut addrs, up.addr_text(i));
         let (taken, cached, handshake, before) = {
-            let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up, &mut waited) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None };
+            let taken = if r.shared.ahead.borrow().is_some() { asked_ahead(r, tag, up, &mut waited) } else if pooled(level) { up.take_in_turn(&addr, tag, level.proxy_h2, &mut waited).await } else { None }.filter(|c| c.ahead.is_none() || !level.proxy_h2 || asked.is_some());
             let (cached, handshake) = (taken.is_some(), p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_))));
             let before = taken.as_ref().and_then(|c| c.ahead.as_ref()).map(|a| a.start);
             (taken, cached, handshake, before)
@@ -7938,9 +7938,12 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let conn = conn.map(|mut c| {
             if level.tcp_nodelay && !c.nodelay && (!all_here || pass_body && body_came_apart(level, r)) { c.set_nodelay(); }
             let Some(slot) = &slot else { return c };
-            let stream = match asked.as_ref().filter(|_| handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
+            let stream = match asked.as_ref().filter(|_| c.ahead.is_some() || handed.is_some() || in_memory && crate::h2::goes_at_once(&c, req.len())) {
                 Some(asked) => {
-                    let polled = crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending);
+                    let polled = match c.ahead.take() {
+                        Some(sent) => crate::h2::Polled::resumed((c, *sent), asked, level.proxy_buffer_size, slot.clone(), sending),
+                        None => crate::h2::Polled::new(c, asked, level.proxy_buffer_size, slot.clone(), sending),
+                    };
                     Stream::Http2(match handed { Some(file) => polled.with_file(file.clone(), file_reads(level, p.ssl)), None => polled })
                 }
                 None => {

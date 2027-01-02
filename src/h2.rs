@@ -2014,7 +2014,6 @@ impl Polled {
         Polled(Some(Box::new(Polling { conn: Some(conn), talk, ahead: false, at: 0, deaf: false, given: Vec::new(), taken: 0 })))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn resumed((conn, sent): (Conn, crate::upstream::Sent), asked: &AskedUp, head_size: usize, slot: Slot, framing: Framing) -> Polled {
         let mut polled = Polled::new(conn, asked, head_size, slot, framing);
         if let Some(p) = &mut polled.0 {

@@ -2324,6 +2324,165 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn h2_frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        [&(payload.len() as u32).to_be_bytes()[1..], &[kind, flags, 0, 0, 0, stream], payload].concat()
+    }
+
+    fn h2_answer(stream: u8) -> Vec<u8> {
+        let block = crate::h2::header_block(200, &[(b"content-type", b"text/plain"), (b"content-length", b"11")]);
+        [h2_frame(1, 4, stream, &block), h2_frame(0, 1, stream, b"hello world")].concat()
+    }
+
+    async fn next_asked_over_h2(conn: &mut TcpStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        loop {
+            let mut rest = got.strip_prefix(crate::h2::PREFACE).unwrap_or(&got);
+            while let Some(head) = rest.first_chunk::<9>() {
+                let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                let Some(frame) = rest.get(..end) else { break };
+                if head[3] == 1 { assert_eq!(rest.len(), end); return frame.to_vec() }
+                rest = &rest[end..];
+            }
+            assert!(conn.read_buf(&mut got).await.unwrap() > 0);
+        }
+    }
+
+    async fn exchanged_over_h2(config: &Arc<Config>, lines: &[u8], ahead: Option<Box<Ahead>>) -> (Vec<u8>, Option<Vec<u8>>) {
+        let asked = crate::h2::Asked::Text([b"GET / HTTP/2.0\r\nhost: a\r\n", lines, b"\r\n"].concat());
+        let ahead = ahead.map(|a| (a, crate::clock::Stamp::now()));
+        let origin = super::super::Origin { connected: Instant::now(), number: 1, made: 0, authority: None, length: 0, reading: None, held: Default::default(), refuse: None, expired: None, received: None, fields: None, sending: None, ahead };
+        let (_taken, sent) = crate::h2::sending(1 << 20);
+        let got = std::cell::RefCell::new((Vec::new(), None));
+        let shown: crate::h2::Encode = |status, _| status.to_string().into_bytes();
+        let tell = |part: crate::h2::Part| {
+            let mut got = got.borrow_mut();
+            got.0.extend(part.data);
+            got.1 = part.head.map(|h| h.0).or(got.1.take());
+        };
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        crate::h2::exchange(config.clone(), (asked, shown), (None, || {}), (at, at, (at, 1), None), origin, tell, sent).await;
+        got.into_inner()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then { Answers, Closes, Resets }
+
+    #[derive(Debug, PartialEq)]
+    struct Seen { answer: (Vec<u8>, Option<Vec<u8>>), line: String, errors: Vec<String>, asked: Vec<Vec<u8>>, kept: Option<crate::h2::Session> }
+
+    async fn seen_over_h2(backend: &tokio::net::TcpListener, lines: &[u8], (answer, cut): (&[u8], usize), then: Then, unsent: Option<usize>) -> (Seen, Vec<Vec<f64>>) {
+        let (access, errors) = (super::super::tests::log_path("h2-ahead"), super::super::tests::log_path("h2-ahead-errors"));
+        let config = Arc::new(built(&format!("log_format s '$status $body_bytes_sent $upstream_addr $upstream_status $upstream_response_length $upstream_bytes_sent $upstream_bytes_received|$upstream_connect_time|$upstream_header_time|$upstream_response_time'; error_log {} info; upstream b {{ server {}; keepalive 2; }} server {{ listen 127.0.0.1:1; http2 on; location / {{ access_log {} s; proxy_http_version 2; proxy_pass http://b; }} }}", errors.display(), backend.local_addr().unwrap(), access.display())));
+        let level = &config.servers[0].locations[0].level;
+        let (up, tag) = (level.proxy.as_ref().unwrap().upstream.clone(), level as *const Level as usize);
+        let (first, mut server) = tokio::join!(exchanged_over_h2(&config, b"", None), async {
+            let mut server = backend.accept().await.unwrap().0;
+            next_asked_over_h2(&mut server).await;
+            server.write_all(&h2_answer(1)).await.unwrap();
+            server
+        });
+        assert_eq!(first, (b"hello world".to_vec(), Some(b"200".to_vec())));
+        let pause = || tokio::time::sleep(Duration::from_millis(5));
+        let ends = |server: TcpStream| { if then == Then::Resets { socket2::SockRef::from(&server).set_linger(Some(Duration::ZERO)).unwrap(); } };
+        let (mut asked, mut ahead) = (Vec::new(), None);
+        let mut server = if let Some(unsent) = unsent {
+            let mut conn = up.take_for(&up.peers[0].addr, tag, true).unwrap();
+            let mut frame = Vec::new();
+            conn.h2.as_ref().unwrap().ask(b"GET / HTTP/1.1\r\nHost: b\r\n\r\n", true, &mut frame).unwrap();
+            let rest = frame.split_off(frame.len() - unsent);
+            conn.stream.write_all(&frame).await.unwrap();
+            let at = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            let (mut got, mut failed, mut server) = (Vec::new(), None, Some(server));
+            if unsent == 0 {
+                asked.push(next_asked_over_h2(server.as_mut().unwrap()).await);
+                server.as_mut().unwrap().write_all(&answer[..cut]).await.unwrap();
+                while got.len() < cut { assert!(conn.stream.read_buf(&mut got).await.unwrap() > 0); }
+                if then != Then::Answers { ends(server.take().unwrap()); pause().await; }
+                if then == Then::Resets { failed = conn.stream.read_buf(&mut got).await.err(); assert!(failed.is_some()); }
+            }
+            conn.ahead = Some(Box::new(crate::upstream::Sent { answer: got, went: frame.len(), rest, start: at, at, failed }));
+            ahead = Some(Box::new(Ahead { up: up.clone(), tag, conn: Some(conn), waited: false, start: at, phase: Phase::default(), _held: up.held(0) }));
+            server
+        } else { Some(server) };
+        let begun = ahead.is_some() && unsent == Some(0);
+        let (answered, servers) = tokio::join!(exchanged_over_h2(&config, lines, ahead), async {
+            if let Some(mut s) = server.take_if(|_| !begun) {
+                asked.push(next_asked_over_h2(&mut s).await);
+                s.write_all(&answer[..cut]).await.unwrap();
+                server = Some(s);
+            }
+            pause().await;
+            if then != Then::Answers { if let Some(server) = server.take() { ends(server); } }
+            if then == Then::Answers && !(begun && !lines.is_empty()) {
+                server.as_mut().unwrap().write_all(&answer[cut..]).await.unwrap();
+                return vec![server.unwrap()]
+            }
+            let mut other = backend.accept().await.unwrap().0;
+            asked.push(next_asked_over_h2(&mut other).await);
+            other.write_all(&h2_answer(1)).await.unwrap();
+            server.into_iter().chain([other]).collect()
+        });
+        pause().await;
+        let last = servers.len() - 1;
+        for (i, server) in servers.iter().enumerate() {
+            let more = server.try_read(&mut [0; 9]);
+            if i == last { assert!(more.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)); } else { assert_eq!(more.unwrap(), 0); }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(5), backend.accept()).await.is_err());
+        let line = super::super::tests::logged(&access);
+        assert_eq!(line.lines().count(), 2, "{line}");
+        let (line, times) = line.lines().last().unwrap().split_once('|').unwrap();
+        let times = times.split('|').map(|t| t.split(", ").map(|t| t.parse().unwrap_or(-1.0)).collect()).collect();
+        let errors = super::super::tests::logged(&errors).lines().map(|l| l.split_once('*').and_then(|l| l.1.split_once(' ')).map_or(l, |l| l.1).to_string()).collect();
+        let kept = up.take_for(&up.peers[0].addr, tag, true).map(|c| *c.h2.unwrap());
+        (Seen { answer: answered, line: line.to_string(), errors, asked, kept }, times)
+    }
+
+    #[test]
+    fn a_request_already_asked_over_http2_goes_on_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (whole, hint) = (h2_answer(3), h2_frame(1, 4, 3, b"\x08\x03103"));
+            let (hinted, head) = ([&hint[..], &whole].concat(), whole.len() - 20);
+            let missing = h2_frame(1, 5, 3, &[0x8d]);
+            let mut cases = vec![(&missing, 0, Then::Answers, 0), (&missing, missing.len(), Then::Answers, 0)];
+            cases.extend([0, 5, head - 1, head, head + 4, whole.len() - 3, whole.len()].map(|cut| (&whole, cut, Then::Answers, 0)));
+            cases.extend([3, hint.len(), hint.len() + 4, hinted.len() - 3, hinted.len()].map(|cut| (&hinted, cut, Then::Answers, 0)));
+            cases.extend([1, 5, 12].map(|unsent| (&whole, 0, Then::Answers, unsent)));
+            for then in [Then::Closes, Then::Resets] { cases.extend([0, 5].map(|cut| (&whole, cut, then, 0))); }
+            for (answer, cut, then, unsent) in cases {
+                let (usual, now) = seen_over_h2(&backend, b"", (answer, cut), then, None).await;
+                let (got, since) = seen_over_h2(&backend, b"", (answer, cut), then, Some(unsent)).await;
+                let case = format!("{} {cut} {then:?} {unsent} {got:?} {since:?} {now:?}", answer.len());
+                assert_eq!(got, usual, "{case}");
+                let tries = if then == Then::Answers { 1 } else { 2 };
+                assert!(got.asked.len() == tries && got.errors.len() == tries - 1 && got.kept.is_some(), "{case}");
+                assert!(got.answer.1.as_deref() == Some(if answer == &missing { b"404" } else { b"200" }), "{case}");
+                assert!(now.iter().chain(&since).all(|t| t.len() == tries), "{case}");
+                assert!(now.iter().flatten().all(|t| *t < 1.0) && since[0].iter().all(|t| *t < 1.0), "{case}");
+                assert!(since[1..].iter().all(|t| (t[0] >= 4.9 || then != Then::Answers && t[0] < 0.0) && t[1..].iter().all(|t| *t < 1.0)), "{case}");
+                assert!(since[2][0] >= 4.9, "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_already_asked_over_http2_that_can_not_go_on_is_asked_on_another_connection() {
+        let _busy = super::super::tests::serving_on();
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let whole = h2_answer(3);
+            for cut in [0, 5, whole.len()] {
+                let (got, times) = seen_over_h2(&backend, b"x-raw: \xff\r\n", (&whole, cut), Then::Answers, Some(0)).await;
+                assert_eq!(got.answer, (b"hello world".to_vec(), Some(b"200".to_vec())), "{cut}");
+                assert_eq!(got.asked.iter().map(|a| a[8]).collect::<Vec<_>>(), [3, 1], "{cut}");
+                assert!(got.errors.is_empty() && got.line.starts_with(&format!("200 11 {} 200 11 ", backend.local_addr().unwrap())), "{cut} {got:?}");
+                assert!(times.iter().flatten().all(|t| (0.0..1.0).contains(t)), "{cut} {times:?}");
+            }
+        });
+    }
+
     async fn backend(listener: tokio::net::TcpListener, asked: Rc<Cell<u32>>) {
         loop {
             let (mut conn, asked) = (listener.accept().await.unwrap().0, asked.clone());
