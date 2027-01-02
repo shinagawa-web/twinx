@@ -3975,6 +3975,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         });
     }
 
+    pub(crate) async fn pair_over_tls() -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
+        late_pair(&dir(), "TLSv1.3", "", (false, false)).await
+    }
+
     async fn late_pair(dir: &Path, protocols: &str, option: &str, (h2, takes): (bool, bool)) -> (Stream, tokio_rustls::client::TlsStream<TcpStream>) {
         let (l, addr) = listener().await;
         let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; http2 on; {option} }} }}");
