@@ -15995,6 +15995,214 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!((s.pass_over(b"abcd", 9, &mut rest), s.wants(), s.pass_over(b"ef", 9, &mut rest)), (Ok(false), 2, Ok(true)));
     }
 
+    struct BodyWay { client: tokio::net::TcpStream, task: JoinHandle<()>, socket: std::net::TcpStream, log: PathBuf, kept: Option<PathBuf>, got: Vec<u8> }
+
+    impl BodyWay {
+        async fn new(up: SocketAddr, keeps: bool, directives: &str) -> BodyWay {
+            let (log, kept) = (log_path("body-way"), keeps.then(|| log_path("body-kept")));
+            let (temp, other) = match &kept {
+                Some(dir) => (dir.display().to_string(), format!("location /kept {{ proxy_pass http://{up}; }}")),
+                None => ("/dev/null/none".into(), String::new()),
+            };
+            let (client, task, socket) = served_and_watched(&format!("log_format f '$status $request_length $content_length'; access_log {} f; error_log /dev/null; \
+                client_body_buffer_size 16k; client_max_body_size 1000000; client_body_temp_path {temp}; {directives} \
+                server {{ location / {{ proxy_pass http://{up}; proxy_pass_request_body off; proxy_pass_header Date; }} location /next {{ access_log off; return 200 next; }} {other} }}", log.display())).await;
+            BodyWay { client, task, socket, log, kept, got: Vec::new() }
+        }
+
+        async fn all_read(&self) {
+            let unread = || {
+                let mut waiting: libc::c_int = 0;
+                assert_eq!(unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&self.socket), libc::FIONREAD, &mut waiting) }, 0);
+                waiting > 0
+            };
+            while !arrived(&self.client) || unread() { tokio::time::sleep(Duration::from_millis(1)).await; }
+        }
+
+        async fn logged(&self) -> String {
+            loop {
+                let text = std::fs::read_to_string(&self.log).unwrap_or_default();
+                if text.ends_with('\n') { return text }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        async fn answer(&mut self, end: &str) -> String {
+            loop {
+                if let Some(at) = memchr::memmem::find(&self.got, end.as_bytes()) { return String::from_utf8(self.got.drain(..at + end.len()).collect()).unwrap() }
+                assert!(self.client.read_buf(&mut self.got).await.unwrap() > 0, "{}", String::from_utf8_lossy(&self.got));
+            }
+        }
+
+        async fn end(self) {
+            drop(self.client);
+            self.task.await.unwrap();
+            let _ = std::fs::remove_file(&self.log);
+            if let Some(dir) = &self.kept { let _ = std::fs::remove_dir_all(dir); }
+        }
+    }
+
+    async fn not_asked(up: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(5), up.accept()).await.is_err()
+    }
+
+    async fn asked_once(up: &tokio::net::TcpListener) -> String {
+        let (mut conn, mut seen) = (up.accept().await.unwrap().0, Vec::new());
+        while head_end(&seen).is_none() { assert!(conn.read_buf(&mut seen).await.unwrap() > 0); }
+        conn.write_all(b"HTTP/1.1 200 OK\r\nDate: Sat, 02 Jan 2027 00:00:00 GMT\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+        conn.read_to_end(&mut seen).await.unwrap();
+        String::from_utf8(seen).unwrap()
+    }
+
+    fn posted(size: usize, chunked: bool) -> Vec<u8> {
+        let body = vec![b'x'; size];
+        if !chunked { return [format!("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: {size}\r\n\r\n").as_bytes(), &body].concat() }
+        let mut sent = b"POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for piece in body.chunks(7000) { sent.extend([format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat()); }
+        sent.extend(b"0\r\nX-Trailer: y\r\n\r\n");
+        sent
+    }
+
+    const NEXT: &[u8] = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    #[test]
+    fn whole_path_of_a_dropped_body_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            for (size, chunked) in [0, 1, 16383, 16385, 20481, 24000, 1_000_000].into_iter().flat_map(|n| [(n, false), (n, true)]) {
+                let sent = posted(size, chunked);
+                let head = head_end(&sent).unwrap();
+                for cut in [None, Some(head + (sent.len() - head) / 2), Some(sent.len() - 1)] {
+                    let case = format!("{size} {chunked} {cut:?}");
+                    let went = async |keeps: bool| {
+                        let mut way = BodyWay::new(addr, keeps, "").await;
+                        if let Some(cut) = cut.filter(|&cut| cut < sent.len()) {
+                            way.client.write_all(&sent[..cut]).await.unwrap();
+                            way.all_read().await;
+                            assert!(not_asked(&up).await, "{case} {keeps}");
+                            way.client.write_all(&sent[cut..]).await.unwrap();
+                        } else {
+                            way.client.write_all(&[&sent, NEXT].concat()).await.unwrap();
+                        }
+                        let asked = asked_once(&up).await;
+                        let answer = way.answer("\r\n\r\nok").await;
+                        if cut.is_some_and(|cut| cut < sent.len()) { way.client.write_all(NEXT).await.unwrap(); }
+                        assert!(way.answer("\r\n\r\nnext").await.starts_with("HTTP/1.1 200 "), "{case} {keeps}");
+                        assert!(not_asked(&up).await, "{case} {keeps}");
+                        let log = way.logged().await;
+                        assert!(way.kept.as_ref().is_none_or(|dir| size < 24000 || dir.exists()), "{case}");
+                        way.end().await;
+                        (answer, asked, log)
+                    };
+                    let both = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await;
+                    let (dropped, kept) = both.unwrap_or_else(|| panic!("{case}"));
+                    assert_eq!(dropped, kept, "{case}");
+                    assert!(dropped.0.starts_with("HTTP/1.1 200 ") && dropped.1.starts_with("POST /a HTTP/1.1\r\n") && dropped.1.ends_with("\r\n\r\n"), "{case} {dropped:?}");
+                    assert!(dropped.2.starts_with(&format!("200 {} ", sent.len())), "{case} {}", dropped.2);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn whole_path_of_a_dropped_body_that_fails_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            let (long, chunks) = (posted(1_000_000, false), posted(1_000_000, true));
+            let started = |size: usize, then: &[u8]| {
+                let mut sent = posted(size, true);
+                sent.truncate(sent.len() - b"0\r\nX-Trailer: y\r\n\r\n".len());
+                sent.extend(then);
+                sent
+            };
+            for (name, sent, leaves, status) in [
+                ("too long", b"POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 1000001\r\n\r\n".to_vec(), false, 413),
+                ("first chunk too long", started(0, b"f4241\r\n"), false, 413),
+                ("later chunk too long", started(900_000, b"186a1\r\n"), false, 413),
+                ("first chunk malformed", started(0, b"z\r\n"), false, 400),
+                ("later chunk malformed", started(100_000, b"z\r\n"), false, 400),
+                ("stops", long[..500_000].to_vec(), false, 408),
+                ("stops in chunks", chunks[..500_000].to_vec(), false, 408),
+                ("leaves", long[..500_000].to_vec(), true, 400),
+                ("leaves in chunks", chunks[..500_000].to_vec(), true, 400),
+            ] {
+                let went = async |keeps: bool| {
+                    let mut way = BodyWay::new(addr, keeps, if status == 408 { "client_body_timeout 1s;" } else { "" }).await;
+                    way.client.write_all(&sent).await.unwrap();
+                    let mut answer = Vec::new();
+                    if leaves {
+                        way.all_read().await;
+                        way.client.shutdown().await.unwrap();
+                    }
+                    way.client.read_to_end(&mut answer).await.unwrap();
+                    let log = way.logged().await;
+                    way.end().await;
+                    assert!(not_asked(&up).await, "{name} {keeps}");
+                    let answer = String::from_utf8(answer).unwrap();
+                    (answer.lines().filter(|l| !l.starts_with("Date: ")).collect::<Vec<_>>().join("\n"), log)
+                };
+                let both = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await;
+                let (dropped, kept) = both.unwrap_or_else(|| panic!("{name}"));
+                assert_eq!(dropped, kept, "{name}");
+                assert!(dropped.1.starts_with(&format!("{status} ")), "{name} {dropped:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn whole_path_of_a_dropped_body_over_http2_is_that_of_a_kept_one() {
+        let _busy = serving_on();
+        block_on(async {
+            let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = up.local_addr().unwrap();
+            let went = async |keeps: bool| {
+                let mut way = BodyWay::new(addr, keeps, "http2 on;").await;
+                way.client.write_all(&[crate::h2::PREFACE, b"\0\0\0\x04\0\0\0\0\0", &[0, 0, 6, 1, 4, 0, 0, 0, 1, 0x83, 0x86, 0x84, 0x41, 1, b'a']].concat()).await.unwrap();
+                let (mut left, mut windows, mut got) = (1_000_000, [65535_i64; 2], Vec::new());
+                let (mut answer, mut asked, mut ended) = (Vec::new(), None, false);
+                while !ended {
+                    while got.len() >= 9 {
+                        let n = usize::from(got[0]) << 16 | usize::from(got[1]) << 8 | usize::from(got[2]);
+                        if got.len() < 9 + n { break }
+                        let frame: Vec<u8> = got.drain(..9 + n).collect();
+                        let number = |at: usize| i64::from(u32::from_be_bytes(frame[at..at + 4].try_into().unwrap()));
+                        match frame[3] {
+                            0 | 1 => { answer.push(frame[9..].to_vec()); ended |= frame[4] & 1 != 0; }
+                            4 => for at in (9..9 + n).step_by(6).filter(|&at| frame[at..at + 2] == [0, 4]) { windows[1] += number(at + 2) - 65535; },
+                            8 => windows[usize::from(number(5) != 0)] += number(9),
+                            kind => panic!("{kind} {frame:?}"),
+                        }
+                    }
+                    let n = (left - 1).min(16384).min(windows[0]).min(windows[1]);
+                    if left == 1 && windows.iter().all(|&w| w > 0) {
+                        way.all_read().await;
+                        assert!(not_asked(&up).await, "{keeps}");
+                        way.client.write_all(&[0, 0, 1, 0, 1, 0, 0, 0, 1, b'x']).await.unwrap();
+                        left = 0;
+                        asked = Some(asked_once(&up).await);
+                    } else if n > 0 {
+                        let size = (n as u32).to_be_bytes();
+                        way.client.write_all(&[&size[1..], &[0, 0, 0, 0, 0, 1], &vec![b'x'; n as usize]].concat()).await.unwrap();
+                        (left, windows) = (left - n, windows.map(|w| w - n));
+                    } else if !ended {
+                        assert!(way.client.read_buf(&mut got).await.unwrap() > 0, "{keeps} {left}");
+                    }
+                }
+                let log = way.logged().await;
+                assert!(way.kept.as_ref().is_none_or(|dir| dir.exists()));
+                way.end().await;
+                (answer, asked, log)
+            };
+            let (dropped, kept) = within(Some(Duration::from_secs(60)), async { (went(false).await, went(true).await) }).await.unwrap();
+            assert_eq!(dropped, kept);
+            assert!(dropped.0.concat().ends_with(b"ok") && dropped.2.starts_with("200 "), "{dropped:?}");
+        });
+    }
+
     #[test]
     fn slices_start_where_a_single_range_starts() {
         let start = |h: &str| slice_start(&request(&format!("GET / HTTP/1.1\n{h}\n\n")).1);
