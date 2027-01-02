@@ -82,6 +82,7 @@ pub mod kind {
         type Proxy = Option<Arc<super::Proxy>>;
         type Passed = Option<Arc<super::Passed>>;
         type Short = Option<Arc<crate::http::Short>>;
+        type Check = Option<Arc<(usize, crate::http::Check)>>;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
         type ClientTls = Option<super::ssl_build::ClientSlot>;
         type ServerTls = Option<crate::tls::ServerTls>;

@@ -1,6 +1,6 @@
 mod kept;
 pub(crate) mod short;
-pub use short::{Ahead, Short};
+pub use short::{Ahead, Check, Short};
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -3304,7 +3304,20 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
+    let mut ahead = None;
+    if let Some((at, check)) = level.check.as_deref() && let Some(asked) = server.locations.get(*at).and_then(|at| check.ask(&at.level, to)) {
+        match asked.await {
+            Ok(yes) => {
+                for (name, value) in Check::values(&level.auth_request_set, yes.head()) {
+                    store(&mut Scope { to, level, now: crate::vars::Now::default(), held: None }, name, twinx_engine::script::Rendered { text: value, unknown: Vec::new() });
+                }
+                return None
+            }
+            Err(begun) => ahead = Some(begun),
+        }
+    }
     let mut sub = subrequest_of(to, uri, uri);
+    sub.shared.ahead.replace(ahead);
     sub.shared.geo.borrow_mut().clone_from(&to.shared.geo.borrow());
     let (mut resp, at, mut moved) = run_subrequest(server, &mut sub, true).await;
     if let Some(late) = sub_line(at, moved.as_deref().unwrap_or(&sub), &to.method, &mut resp, true) { late.write(0); }
