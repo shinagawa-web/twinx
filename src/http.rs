@@ -1092,16 +1092,16 @@ fn stays(level: &Level, requests: u64, connected: Instant) -> bool {
 
 type ShortAsked<'a> = (&'a [u8], u64, Instant, &'a crate::clock::Stamp, &'a crate::vars::Texts);
 
-async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, stream: &mut Stream, came: ShortAsked<'_>) -> Option<(&'a Level, short::Went)> {
+async fn short_answer<'a>(config: &'a Config, addrs: (&SocketAddr, &SocketAddr, &(SocketAddr, u64)), at: usize, (stream, phase): (&mut Stream, &mut Phase), came: ShortAsked<'_>) -> Option<(&'a Level, short::Went)> {
     let (level, stays, going) = short_going(config, addrs, std::future::poll_fn(|cx| {
         let keeps = |level: &Level| stays(level, came.1, came.2);
         Poll::Ready(short::answer(config, *addrs.0, (config.servers[at].level.header_buffer, came.0), stream, keeps, cx))
-    }).await?, stream, came)?;
+    }).await?, (stream, phase), came)?;
     let Some(going) = going else { return Some((level, short::Went::Sent(stays))) };
     Some((level, going.await))
 }
 
-fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, stream: &'f mut Stream, (buf, requests, connected, started, texts): ShortAsked<'f>) -> Option<(&'a Level, bool, Option<short::Going<'f>>)> {
+fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f SocketAddr, &'f (SocketAddr, u64)), found: short::Found<'a, 'f>, (stream, phase): (&'f mut Stream, &'f mut Phase), (buf, requests, connected, started, texts): ShortAsked<'f>) -> Option<(&'a Level, bool, Option<short::Going<'f>>)> {
     let from = (*addrs.1, *addrs.2, requests, *started, buf.len());
     let tell = move |level: &Level, severity: &str, msg: &str| short::told(config, addrs, (buf, "HTTP/1.1"), |r| log_lost(level, r, severity, msg));
     let short::Answered { server, level, asked, left, size } = match found {
@@ -1110,23 +1110,23 @@ fn short_going<'a: 'f, 'f>(config: &'a Config, addrs: (&'f SocketAddr, &'f Socke
             let Cow::Borrowed(path) = asked.path else { return None };
             let named = (path, asked.host, &server.name[..]);
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, true, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), stream, (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
+            return Some((level, true, Some(records.pass(level, (buf, named, (*addrs.1, addrs.2.0, texts)), (stream, phase), (move || stays(level, requests, connected), move || short::request(config, addrs, (buf, "HTTP/1.1"))), log)?)))
         }
         short::Found::Proxied(server, level, direct, asked) => {
             let host = asked.host;
             let log = move |size: &short::Size, passed: crate::vars::Passed| asked.log((server, level), (size, Some(passed)), from, |severity, msg| tell(level, severity, msg));
-            return Some((level, true, Some(direct.pass(level, (buf, host, &addrs.2.0), stream, move || stays(level, requests, connected), log)?)))
+            return Some((level, true, Some(direct.pass(level, (buf, host, &addrs.2.0), (stream, phase), move || stays(level, requests, connected), log)?)))
         }
     };
     let stays = !asked.close;
     let log = move || asked.log((server, level), (&size, None), from, |severity, msg| tell(level, severity, msg));
     if left.is_empty() && !stream.buffered() {
-        crate::shm::count(Stat::Requests);
+        phase.done();
         log();
         return Some((level, stays, None))
     }
     Some((level, stays, Some(Box::pin(async move {
-        let (mut phase, _busy) = (Phase::default(), Busy::new());
+        let (mut phase, _busy) = (std::mem::take(phase), Busy::new());
         phase.writing();
         let written = send_watched(stream, &[&left], &mut Pace::new(0, 0, 0), send_timeout(level)).await;
         log();
@@ -1189,7 +1189,7 @@ pub(crate) async fn connection(config: Arc<Config>, stream: Stream, (listen, loc
             came |= !buf.is_empty();
             let (ahead, answered) = if shortens && read_on && !in_pieces && ssl.as_ref().is_none_or(|s| !s.early) {
                 lend_timer(&mut timer);
-                let went = short_answer(config, (&listen, &local, &peer), at, &mut stream, (&buf, requests, connected, &started, &texts)).await;
+                let went = short_answer(config, (&listen, &local, &peer), at, (&mut stream, &mut phase), (&buf, requests, connected, &started, &texts)).await;
                 borrow_timer(&mut timer);
                 parted(went)
             } else { (None, None) };
@@ -9618,9 +9618,9 @@ pub(crate) mod tests {
                 let counts = || [Stat::Requests, Stat::Writing].map(crate::shm::own);
                 let ([requests, writing], started) = (counts(), crate::clock::Stamp::now());
                 let _client = tokio::net::TcpStream::connect(up).await.unwrap();
-                let mut stream = Stream::Tcp(backend.accept().await.unwrap().0);
+                let (mut stream, mut phase) = (Stream::Tcp(backend.accept().await.unwrap().0), Phase::default());
                 let (texts, peer) = (crate::vars::Texts::default(), (at, 1));
-                let begun = short_answer(&config, (&at, &at, &peer), 0, &mut stream, (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, Instant::now(), &started, &texts));
+                let begun = short_answer(&config, (&at, &at, &peer), 0, (&mut stream, &mut phase), (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 1, Instant::now(), &started, &texts));
                 let (went, _) = tokio::join!(begun, async {
                     let mut asked = Vec::new();
                     while !asked.ends_with(b"\r\n\r\n") { assert!(other.read_buf(&mut asked).await.unwrap() > 0); }
