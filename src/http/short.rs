@@ -2607,6 +2607,192 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy)]
+    struct Pair { name: &'static str, http: &'static str, server: &'static str, page: &'static str, asked: &'static str, said: &'static [u8], gives: &'static [u8], status: u16, passed: (u32, u32) }
+
+    async fn paired(listener: tokio::net::TcpListener, name: &'static str, told: Rc<RefCell<Vec<(&'static str, String)>>>, answers: Rc<Cell<[&'static [u8]; 2]>>) {
+        loop {
+            let (mut conn, told, answers) = (listener.accept().await.unwrap().0, told.clone(), answers.clone());
+            crate::clock::spawn_local(async move {
+                let mut got = Vec::new();
+                while conn.read_buf(&mut got).await.is_ok_and(|n| n > 0) {
+                    let Some(head) = got.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4) else { continue };
+                    let length = lines(&got).filter_map(named_line).find(|(name, _)| name.eq_ignore_ascii_case(b"content-length")).map_or(0, |(_, value)| number(value).unwrap());
+                    if got.len() < head + length { continue }
+                    let check = got.starts_with(b"GET /validate ");
+                    told.borrow_mut().push((name, got.escape_ascii().to_string()));
+                    got.clear();
+                    conn.write_all(answers.get()[usize::from(!check)]).await.unwrap();
+                }
+            });
+        }
+    }
+
+    fn whole_answer(got: &[u8], head: bool) -> Option<usize> {
+        let end = got.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        if head || got.starts_with(b"HTTP/1.1 204 ") { return Some(end) }
+        let length = lines(got).filter_map(named_line).find(|(name, _)| name.eq_ignore_ascii_case(b"content-length")).map(|(_, value)| number(value).unwrap());
+        match length {
+            Some(length) => Some(end + length).filter(|&end| end <= got.len()),
+            None => got[end..].windows(5).position(|w| w == b"0\r\n\r\n").map(|at| end + at + 5),
+        }
+    }
+
+    fn pairs() -> Vec<Pair> {
+        const YES: &[u8] = b"HTTP/1.1 204 No Content\r\nX-User: u\r\n\r\n";
+        const NO: &[u8] = b"HTTP/1.1 401 No\r\nX-User: n\r\nWWW-Authenticate: Bearer realm=\"a\"\r\nContent-Length: 2\r\n\r\nno";
+        const NEVER: &[u8] = b"HTTP/1.1 403 No\r\nX-User: n\r\nContent-Length: 0\r\n\r\n";
+        const MISSING: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+        const TWICE: &[u8] = b"HTTP/1.1 204 No Content\r\nX-User: u\r\nX-User: v\r\n\r\n";
+        const WIDE: &[u8] = "HTTP/1.1 204 No Content\r\nX-User: p\u{e9}\u{3042}\r\n\r\n".as_bytes();
+        const RAW: &[u8] = b"HTTP/1.1 204 No Content\r\nX-User: p\xe9\xff\r\n\r\n";
+        const TAB: &[u8] = b"HTTP/1.1 204 No Content\r\nX-User: a\tb\r\n\r\n";
+        const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nX-Page: 1\r\nContent-Length: 4\r\n\r\npage";
+        const CHUNKS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npage\r\n0\r\n\r\n";
+        const LOST: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: a/b\r\nContent-Length: 4\r\n\r\nlost";
+        const BROKEN: &[u8] = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: a/b\r\nContent-Length: 3\r\n\r\nbad";
+        const GET: &str = "GET /p HTTP/1.1\r\nHost: s.t:80\r\nCookie: a=b\r\n\r\n";
+        const PLAIN: Pair = Pair { name: "", http: "", server: "", page: "auth_request /check;", asked: GET, said: YES, gives: PAGE, status: 200, passed: (2, 0) };
+        const ADDED: &str = "auth_request /check; add_header X-User $user; add_header X-Always $user always; add_header X-Around '<$user>'; add_header X-Around-Always 'a $user b' always; add_header X-Fixed 1;";
+        const SENT: &str = "auth_request /check; proxy_set_header X-User $user; proxy_set_header X-Around '<$user>';";
+        const FORGED: &str = "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-User: forged\r\nx-around: forged\r\n\r\n";
+        let plain = |name, asked| Pair { name, asked, ..PLAIN };
+        let said = |name, said, status, passed| Pair { name, said, status, passed, ..PLAIN };
+        let gives = |name, gives, status| Pair { name, gives, status, passed: (1, 1), ..PLAIN };
+        let page = |name, page| Pair { name, page, ..PLAIN };
+        let mut all = vec![
+            said("200 with a body", b"HTTP/1.1 200 OK\r\nX-User: u\r\nContent-Type: a/b\r\nContent-Length: 2\r\n\r\nok", 200, (2, 0)),
+            said("200 without a body", b"HTTP/1.1 200 OK\r\nX-User: u\r\nContent-Length: 0\r\n\r\n", 200, (2, 0)),
+            said("202", b"HTTP/1.1 202 Accepted\r\nX-User: u\r\nContent-Length: 0\r\n\r\n", 200, (2, 0)),
+            said("204", YES, 200, (2, 0)),
+            said("302", b"HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\r\n", 500, (0, 1)),
+            said("401", NO, 401, (0, 1)),
+            said("403", NEVER, 403, (0, 1)),
+            said("500", b"HTTP/1.1 500 No\r\nX-User: n\r\nContent-Length: 2\r\n\r\nno", 500, (0, 1)),
+            gives("a page of 404", LOST, 404),
+            gives("a page of 500", BROKEN, 500),
+            gives("a page in chunks", CHUNKS, 200),
+            Pair { gives: LOST, status: 404, passed: (1, 1), ..page("added to a 404", ADDED) },
+            Pair { gives: CHUNKS, passed: (1, 1), ..page("added to chunks", ADDED) },
+            page("a fixed header alone", "auth_request /check; add_header X-Fixed 1; add_header X-Empty '';"),
+            page("a space before the variable", "auth_request /check; add_header X-User ' $user'; proxy_set_header X-User ' $user';"),
+            Pair { passed: (1, 0), ..plain("HEAD", "HEAD /p HTTP/1.1\r\nHost: s.t:80\r\n\r\n") },
+            Pair { passed: (0, 0), ..plain("a body", "POST /p HTTP/1.1\r\nHost: s.t:80\r\nContent-Length: 4\r\n\r\nbody") },
+            Pair { passed: (1, 0), asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\n\r\n", ..page("X-Forwarded-For once", "auth_request /check; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Real-IP $remote_addr;") },
+            Pair { passed: (1, 0), asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n", ..page("X-Forwarded-For twice", "auth_request /check; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Real-IP $remote_addr;") },
+            Pair { passed: (1, 0), ..plain("X-Forwarded-For twice, passed on", "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n") },
+            Pair { asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\n\r\n", ..page("X-Forwarded-For once without a log", "auth_request /check; access_log off; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;") },
+            Pair { asked: "GET /p HTTP/1.1\r\nHost: s.t:80\r\nX-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\r\n", ..page("X-Forwarded-For twice without a log", "auth_request /check; access_log off; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;") },
+            plain("arguments", "GET /p?a=1&b=%20c HTTP/1.1\r\nHost: s.t:80\r\n\r\n"),
+            Pair { passed: (1, 0), ..plain("%20", "GET /p%20q?a=%20 HTTP/1.1\r\nHost: s.t:80\r\n\r\n") },
+            Pair { server: "auth_request /check;", ..page("inherited", "proxy_set_header X-User $user;") },
+            Pair { server: "auth_request /check;", said: NO, status: 401, passed: (0, 1), ..page("inherited and a 401", "add_header X-User $user always;") },
+            Pair { server: "auth_request /check; add_header X-User '<$user>' always; proxy_set_header X-User $user;", ..page("everything inherited", "") },
+            Pair { said: NO, passed: (0, 1), ..page("a 401 to a text", "auth_request /check; error_page 401 = /login;") },
+            Pair { said: NO, status: 401, passed: (0, 1), ..page("a 401 to a text with its status", "auth_request /check; error_page 401 /login;") },
+            Pair { said: NO, passed: (0, 1), ..page("a 401 to a named proxy", "auth_request /check; error_page 401 = @back;") },
+            page("a yes with an error_page", "auth_request /check; error_page 401 = @back;"),
+            Pair { http: "map $user $who { default other; u known; }", passed: (1, 0), ..page("a map of the variable", "auth_request /check; add_header X-Who $who; proxy_set_header X-Who $who;") },
+            Pair { http: "map $uri $user { default mapped; }", ..page("a variable of a map", ADDED) },
+            Pair { http: "map $uri $user { default mapped; }", said: MISSING, ..page("a variable of a map without a value", ADDED) },
+            Pair { server: "set $user before;", passed: (0, 0), ..page("a set in the server", ADDED) },
+            Pair { server: "set $user before;", said: MISSING, passed: (0, 0), ..page("a set in the server without a value", SENT) },
+            Pair { passed: (1, 0), ..page("a set in the location", "auth_request /check; set $user before; add_header X-User $user; proxy_set_header X-User $user;") },
+            Pair { passed: (1, 0), said: MISSING, ..page("a set in the location without a value", "auth_request /check; set $user before; add_header X-User $user; proxy_set_header X-User $user;") },
+            Pair { http: "server { listen 81; location / { set $user other; return 200; } }", ..page("a set in another server", ADDED) },
+            page("a name with an underscore", "auth_request /check; auth_request_set $other $upstream_http_x_other; add_header X-Other '<$other>'; proxy_set_header X-Other '<$other>';"),
+            page("names of the head", "auth_request /check; auth_request_set $other '$upstream_http_set_cookie|$upstream_http_server|$upstream_http_connection|$upstream_http_content_length|$upstream_http_www_authenticate'; add_header X-Other $other; proxy_set_header X-Other $other;"),
+            page("a space after the variable", "auth_request /check; auth_request_set $user '$upstream_http_x_user '; add_header X-User '$user '; proxy_set_header X-User '$user ';"),
+            Pair { passed: (0, 0), ..page("a variable of the status", "auth_request /check; auth_request_set $user $upstream_status; add_header X-User $user; proxy_set_header X-User $user;") },
+            Pair { gives: LOST, passed: (1, 1), ..page("a 404 to a text", "auth_request /check; proxy_intercept_errors on; error_page 404 = /login;") },
+            page("the same variable set twice", "auth_request /check; auth_request_set $user a; auth_request_set $user 'b $upstream_http_x_user'; add_header X-User $user; proxy_set_header X-User $user;"),
+            Pair { passed: (1, 0), ..plain("two in one packet", "GET /p?1 HTTP/1.1\r\nHost: s.t:80\r\n\r\nGET /p?2 HTTP/1.1\r\nHost: s.t:80\r\n\r\n") },
+        ];
+        for (name, value) in [("one value", YES), ("no value", MISSING), ("two values", TWICE), ("a wide value", WIDE), ("a value of raw bytes", RAW), ("a value with a tab", TAB)] {
+            all.push(Pair { said: value, ..page(Box::leak(format!("{name}, added").into_boxed_str()), ADDED) });
+            all.push(Pair { said: value, asked: FORGED, ..page(Box::leak(format!("{name}, sent").into_boxed_str()), SENT) });
+        }
+        all.push(Pair { said: NO, status: 401, passed: (0, 1), ..page("added to a 401", ADDED) });
+        for case in &mut all {
+            if ["a name with an underscore", "names of the head"].contains(&case.name) { case.said = b"HTTP/1.1 200 Yes\r\nX_Other: u\r\nx-other: v\r\nServer: s\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2; Path=/\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok"; }
+        }
+        all
+    }
+
+    #[test]
+    fn a_check_and_its_page_on_the_short_path_are_answered_and_logged_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-pairs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "$request|$uri|$status|$body_bytes_sent|$bytes_sent|$remote_user|$host|$http_host|$http_x_forwarded_for|$upstream_addr|$upstream_status|$upstream_bytes_sent|$upstream_bytes_received|$request_length|$connection_requests";
+        let warm = pairs().into_iter().find(|case| case.name == "204").unwrap();
+        crate::stream::block_on(async {
+            let (told, answers, mut wrong) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new([warm.said, warm.gives])), Vec::new());
+            let mut ups = Vec::new();
+            for name in ["page", "check"] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ups.push(listener.local_addr().unwrap());
+                crate::clock::spawn_local(paired(listener, name, told.clone(), answers.clone()));
+            }
+            for (case, one, logs) in pairs().into_iter().flat_map(|case| [(case, true, false), (case, false, false), (case, true, true), (case, false, true)]) {
+                let name = format!("{}, one {one}, logs {logs}", case.name);
+                let silent = case.page.contains("access_log off;");
+                let (more, off) = if logs { ("|$user", "access_log off;") } else { ("", "") };
+                let mut both = Vec::new();
+                for short in [true, false] {
+                    let guard = kept_out(short);
+                    let http = format!("log_format l '{line}{more}'; upstream b {{ server {}; keepalive 4; }} upstream c {{ server {}; keepalive 4; }} {} server {{ server_name s.t; access_log DIR/access l; error_log DIR/error info; auth_request_set $user $upstream_http_x_user; {} location /p {{ {guard} {} proxy_pass http://b; }} location = /check {{ {guard} {off} internal; proxy_pass http://c/validate; proxy_pass_request_body off; proxy_set_header Content-Length ''; proxy_set_header X-Original-URI $request_uri; }} location = /login {{ auth_request off; return 200 'login $user'; }} location @back {{ auth_request off; proxy_set_header X-User $user; proxy_pass http://b; }} }}", ups[0], ups[1], case.http, case.server, case.page);
+                    let http = if one { http.replace("http://c", "http://b") } else { http }.replace("DIR", dir.to_str().unwrap());
+                    let config = Arc::new(built(&http));
+                    for file in ["access", "error"] { std::fs::write(dir.join(file), "").unwrap(); }
+                    let (mut client, server) = ends().await;
+                    let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), ("192.0.2.7:9".parse().unwrap(), 5)), Busy::new()));
+                    let mut given = Vec::new();
+                    for now in [&warm, &case] {
+                        answers.set([now.said, if now.asked.starts_with("HEAD ") { &now.gives[..now.gives.len() - 4] } else { now.gives }]);
+                        PASSED.set((0, 0));
+                        client.write_all(now.asked.as_bytes()).await.unwrap();
+                        let mut got = Vec::new();
+                        for _ in 0..now.asked.matches(" HTTP/1.1\r\n").count() {
+                            let end = loop {
+                                if let Some(end) = whole_answer(&got, now.asked.starts_with("HEAD ")) { break end }
+                                assert!(tokio::time::timeout(Duration::from_secs(5), client.read_buf(&mut got)).await.expect(&name).unwrap() > 0, "{name}");
+                            };
+                            let answer: Vec<u8> = got.drain(..end).collect();
+                            given.push(answer.split(|&c| c == b'\n').filter(|line| !line.starts_with(b"Date: ")).map(|line| line.escape_ascii().to_string()).collect::<Vec<_>>());
+                        }
+                        assert!(got.is_empty(), "{name}");
+                    }
+                    let went = PASSED.get();
+                    drop(client);
+                    task.await.unwrap();
+                    let wanted = match case.passed { _ if !short => (0, 0), _ if case.name == "two in one packet" => (2, 0), (2, 0) if logs && !silent => (1, 0), (1, 1) if logs => (1, 0), passed => passed };
+                    let missed = wanted == (1, 1);
+                    let right = if missed { went.0 > 0 && went.1 == 1 } else { went == wanted };
+                    if !right || !given[1][0].starts_with(&format!("HTTP/1.1 {} ", case.status)) { wrong.push(format!("{name}, short {short}: {went:?} and not {wanted:?}, {:?}", given[1][0])); }
+                    let access = std::fs::read(dir.join("access")).unwrap().escape_ascii().to_string();
+                    assert_eq!(access.matches("\\n").count(), if silent { 0 } else { given.len() }, "{name} {access}");
+                    let error = String::from_utf8_lossy(&std::fs::read(dir.join("error")).unwrap()).into_owned();
+                    let errors: Vec<String> = error.lines().map(|line| {
+                        let (level, rest) = line.split_once('[').unwrap().1.split_once("] ").unwrap();
+                        let rest = rest.split_once(": ").unwrap().1;
+                        format!("{level} {}", if rest.starts_with('*') { rest.split_once(' ').unwrap().1 } else { rest })
+                    }).collect();
+                    let mut heard = told.take();
+                    if case.passed == (1, 1) { heard.dedup(); heard.sort(); heard.dedup(); }
+                    both.push((given, access, errors, heard));
+                }
+                let (given, _, _, heard) = &both[0];
+                if case.name == "one value, added" { for line in ["X-User: u", "X-Always: u", "X-Around: <u>", "X-Around-Always: a u b", "X-Fixed: 1"] { assert!(given[1].iter().any(|l| l == &format!("{line}\\r")), "{line} {given:?}"); } }
+                if case.name == "one value, sent" { assert!(heard.last().unwrap().1.contains("X-User: u\\r\\nX-Around: <u>\\r\\n") && !heard.last().unwrap().1.contains("forged"), "{heard:?}"); }
+                if both[0] != both[1] { wrong.push(format!("{name}:\n{:#?}\n{:#?}", both[0], both[1])); }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Act { Sends(&'static str), Waits(u64), Closes, Resets }
 
