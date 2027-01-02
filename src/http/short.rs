@@ -333,7 +333,7 @@ fn join(to: &mut Vec<u8>, parts: &[&[u8]]) {
 }
 
 #[cfg(test)]
-thread_local! { static OVER_H2: Cell<bool> = const { Cell::new(false) } }
+thread_local! { pub(crate) static OVER_H2: Cell<bool> = const { Cell::new(false) } }
 
 fn asks_over_h2() -> bool {
     #[cfg(test)]
