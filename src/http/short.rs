@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, atomic::{AtomicU32, Ordering::Relaxed}};
 use std::task::{Context, Poll};
 
 use super::*;
@@ -11,6 +11,8 @@ use twinx_engine::{pattern::Regex, rewrite::Condition};
 const MOST_HEADERS: usize = 32;
 const MOST_LINES: usize = 64;
 const MOST_MOVES: usize = 3;
+const MOST_MISSES: u32 = 8;
+const TRIES_EVERY: u32 = 64;
 
 const NAMES: &[&str] = &[
     "host", "connection", "user-agent", "accept", "accept-encoding", "accept-language", "cache-control", "pragma",
@@ -40,7 +42,10 @@ thread_local! { static ROOM: RefCell<Vec<u8>> = const { RefCell::new(Vec::new())
 pub enum Short { Text(Arc<Text>), Files(Files), Proxy(Direct), Fastcgi(Records) }
 
 #[derive(Debug)]
-pub struct Direct { up: Arc<Upstream>, h2: Option<bool>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
+pub struct Direct { up: Arc<Upstream>, h2: Option<(bool, Misses)>, uri: Option<(String, usize)>, set: Vec<Bit>, own: Vec<String>, own_lengths: u64, hide: Vec<String>, server: &'static [u8], after: Vec<u8>, added: Vec<u8> }
+
+#[derive(Debug, Default)]
+struct Misses(AtomicU32);
 
 #[derive(Debug)]
 pub struct Records { up: Arc<Upstream>, params: crate::params::Ready, server: &'static [u8], after: Vec<u8>, first: usize, most: usize, chunked: bool, absolute: bool }
@@ -342,7 +347,28 @@ fn asks_over_h2() -> bool {
     false
 }
 
+impl Misses {
+    fn tries(&self) -> bool {
+        let count = self.0.load(Relaxed);
+        if count < MOST_MISSES { return true }
+        let tries = count + 1 >= MOST_MISSES + TRIES_EVERY;
+        self.0.store(if tries { MOST_MISSES } else { count + 1 }, Relaxed);
+        tries
+    }
+
+    fn missed(&self) {
+        let count = self.0.load(Relaxed);
+        if count < MOST_MISSES { self.0.store(count + 1, Relaxed); }
+    }
+
+    fn took(&self) {
+        if self.0.load(Relaxed) != 0 { self.0.store(0, Relaxed); }
+    }
+}
+
 impl Direct {
+    fn tries(&self) -> bool { self.h2.as_ref().is_none_or(|(_, misses)| misses.tries()) }
+
     fn of(level: &Level, path: &str) -> Option<Direct> {
         let p = level.proxy.as_deref()?;
         let up = &p.upstream;
@@ -379,7 +405,7 @@ impl Direct {
         if authority { text_on(&mut set, &host); }
         let own: Vec<String> = ["host", "connection", "te"].map(String::from).into_iter().chain(named()).collect();
         let own_lengths = own.iter().fold(0, |bits, name| bits | length_bit(name.len()));
-        Some(Direct { up: up.clone(), h2: level.proxy_h2.then_some(authority), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
+        Some(Direct { up: up.clone(), h2: level.proxy_h2.then(|| (authority, Misses::default())), uri: p.uri.clone().map(|uri| (uri, path.len())), set, own, own_lengths, hide: level.proxy_hide_header.clone(), server: server_line(level).as_bytes(), after: kept_alive(level).into(), added: crate::vars::bytes(&added(level, 200)?) })
     }
 
     fn given(&self, (host, host_line, target): (&str, &[u8], &[u8]), (peer, tls): (&SocketAddr, bool), to: &mut Vec<u8>, before: impl Fn(&mut Vec<u8>)) {
@@ -528,7 +554,7 @@ impl Direct {
 
     pub fn pass<'f>(&'f self, level: &'f Level, (buf, host, peer): (&[u8], (&str, &[u8]), &SocketAddr), (stream, phase): (&'f mut Stream, &'f mut Phase), stays: impl Fn() -> bool + 'f, log: impl Fn(&Size, Passed) + 'f) -> Option<Going<'f>> {
         let up = &self.up;
-        if !up.uncounted() { return None }
+        if !up.uncounted() || !self.tries() { return None }
         let (tag, held) = (level as *const Level as usize, up.held(0));
         let conn = up.take_for(&up.peers[0].addr, tag, self.h2.is_some());
         if conn.is_none() && (self.h2.is_some() || !up.crowded()) { return None }
@@ -536,11 +562,11 @@ impl Direct {
         self.asking(buf, (host, peer, matches!(stream, Stream::Server(..))), &mut text)?;
         let wait = Some(level.proxy_read_timeout).filter(|t| !t.is_zero());
         let answered = |answer: &[u8], to: &mut Vec<u8>| self.answered(answer, to).map(|rest| Made { status: 200, rest, body: answer.len() - rest, length: answer.len() - rest, more: None });
-        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, self.h2), text, (stream, phase), answered, (stays, || None, log))))
+        Some(Box::pin(passed((up, conn, held, tag), (level, wait, level.proxy_buffer_size, self.h2.as_ref()), text, (stream, phase), answered, (stays, || None, log))))
     }
 }
 
-async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, h2, mut phase): (Option<Duration>, usize, Option<bool>, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
+async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (wait, room, h2, mut phase): (Option<Duration>, usize, Option<&(bool, Misses)>, Phase), mut text: Vec<u8>, gone: impl Future<Output = ()>, answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked): (impl Fn() -> bool, impl Fn() -> Option<Request>)) -> Result<Heard, Box<Ahead>> {
     let (busy, begun, mut waited) = (Busy::new(), crate::clock::tick_instant(), false);
     phase.writing();
     let taken = match conn {
@@ -553,7 +579,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
         other => { recycle(text); return ahead(other, phase, held) }
     };
     let length = text.len();
-    if let Some(authority) = h2 {
+    if let Some(&(authority, _)) = h2 {
         let mut frame = crate::stream::buffer();
         let framed = conn.h2.as_ref().and_then(|session| session.ask(&text, authority, &mut frame));
         recycle(std::mem::replace(&mut text, frame));
@@ -590,6 +616,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
     let Some((mut made, r)) = ready else {
         #[cfg(test)]
         PASSED.set((PASSED.get().0, PASSED.get().1 + 1));
+        if let Some((_, misses)) = h2.filter(|_| !answer.is_empty()) { misses.missed(); }
         recycle(text);
         if let Some((_, plain)) = next { recycle(plain); }
         conn.ahead = Some(Box::new(crate::upstream::Sent { answer, went, rest, start, at, failed }));
@@ -597,6 +624,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
     };
     #[cfg(test)]
     PASSED.set((PASSED.get().0 + 1, PASSED.get().1));
+    if let Some((_, misses)) = h2 { misses.took(); }
     let mut received = answer.len();
     if let Some((next, plain)) = next {
         received = plain.len() - "OK".len();
@@ -611,7 +639,7 @@ async fn ask((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstre
     Ok(Heard { busy, phase, made, more, text, answer, start, took, went: length, received })
 }
 
-async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room, h2): (&Level, Option<Duration>, usize, Option<bool>), text: Vec<u8>, (stream, phase): (&mut Stream, &mut Phase), answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
+async fn passed((up, conn, held, tag): (&Arc<Upstream>, Option<Conn>, crate::upstream::Held, usize), (level, wait, room, h2): (&Level, Option<Duration>, usize, Option<&(bool, Misses)>), text: Vec<u8>, (stream, phase): (&mut Stream, &mut Phase), answered: impl Fn(&[u8], &mut Vec<u8>) -> Option<Made>, (stays, asked, log): (impl Fn() -> bool, impl Fn() -> Option<Request>, impl Fn(&Size, Passed))) -> Went {
     let heard = ask((up, conn, held, tag), (wait, room, h2, std::mem::take(phase)), text, crate::stream::gone(stream), answered, (stays, asked)).await;
     let Heard { busy: _busy, phase: _phase, made, more, text, answer, start, took, went, received } = match heard {
         Ok(heard) => heard,
@@ -1077,7 +1105,7 @@ pub(crate) enum Framed { Whole(usize, (Vec<u8>, Vec<u8>)), Proxied(usize) }
 pub(crate) fn answer_h2(config: &Config, addrs: &crate::h2::Addrs, header_buffers: (usize, usize), fields: &crate::h2::Block, counted: (u64, usize)) -> Option<Framed> {
     let started = crate::clock::Stamp::now();
     let (server, level, short, asked) = found_h2(config, addrs.0, header_buffers, (fields.fields(), fields.bytes.len()))?;
-    if let Short::Proxy(_) = short { return addrs.3.as_ref().is_none_or(|s| !s.early).then_some(Framed::Proxied(level.http2_chunk_size)) }
+    if let Short::Proxy(direct) = short { return (addrs.3.as_ref().is_none_or(|s| !s.early) && direct.tries()).then_some(Framed::Proxied(level.http2_chunk_size)) }
     let mut asked = Asked { tls: addrs.3.is_some(), ..asked };
     let file = |head: &[u8], data: &[u8]| Some((crate::h2::fixed_block(head)?, data.to_vec()));
     let (level, (answer, size)) = short.part((server, level), &mut asked, crate::h2::PIPE as u64, Short::over_h2, (Text::block_and_text, file))?;
@@ -1106,7 +1134,7 @@ pub(crate) async fn proxied_h2(config: &Config, addrs: &crate::h2::Addrs, header
         sized.set(Some(size));
         Some(made)
     };
-    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, direct.h2, Phase::default()), text, gone, answered, (|| true, || None)).await;
+    let heard = ask((up, conn, held, tag), (wait, level.proxy_buffer_size, direct.h2.as_ref(), Phase::default()), text, gone, answered, (|| true, || None)).await;
     let Heard { busy: _busy, phase: _phase, made, text, answer, took, went, received, .. } = heard.map_err(|ahead| Some((ahead, started)))?;
     let passed = Passed { addr: up.addr_text(0), status: made.status, times: [Duration::ZERO, took, took], bytes: [made.length, received, went] };
     if let Some(size) = sized.take() { asked.log_framed(config, (server, level), addrs, fields, (started, counted, (&size, Some(passed)))); }
@@ -2681,7 +2709,7 @@ mod tests {
         assert!(!short(""));
         OVER_H2.set(true);
         assert!(short("") && !short("proxy_pass_trailers on;"));
-        assert_eq!([direct(&config("")).h2, direct(&config("proxy_set_header Host x;")).h2], [Some(true), Some(false)]);
+        assert_eq!(["", "proxy_set_header Host x;"].map(|lines| direct(&config(lines)).h2.as_ref().map(|h2| h2.0)), [Some(true), Some(false)]);
         OVER_H2.set(false);
     }
 
@@ -2737,7 +2765,7 @@ mod tests {
                         let now = parts.borrow().clone();
                         let (mut all, mut at) = (now.concat(), 0);
                         while at < all.len() {
-                            if all[at + 8] != 0 { all[at + 8] = head[8]; }
+                            if all[at + 8] != 0 { all[at + 5..at + 9].copy_from_slice(&head[5..]); }
                             at += 9 + u32::from_be_bytes([0, all[at], all[at + 1], all[at + 2]]) as usize;
                         }
                         for (i, part) in now.iter().enumerate() {
@@ -2921,6 +2949,76 @@ mod tests {
             }
             assert_eq!(seen[1], seen[0]);
         });
+    }
+
+    async fn answer_over_h2(client: &mut TcpStream, stream: u32) -> Vec<(u8, u8, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)> {
+        let (mut got, mut frames) = (Vec::new(), Vec::new());
+        loop {
+            while let Some(head) = got.first_chunk::<9>().copied() {
+                let end = 9 + u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+                if got.len() < end { break }
+                let frame: Vec<u8> = got.drain(..end).collect();
+                if head[5..] != stream.to_be_bytes() { continue }
+                let (fields, data) = if head[3] == 1 { (crate::h2::block_fields(&frame[9..]), &[][..]) } else { (Vec::new(), &frame[9..]) };
+                frames.push((head[3], head[4], fields.into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).filter(|(name, _)| name != b"date").collect(), data.to_vec()));
+                if head[4] & 1 != 0 { return frames }
+            }
+            assert!(client.read_buf(&mut got).await.unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn a_location_that_keeps_missing_over_http2_is_tried_only_now_and_then_until_an_answer_is_taken() {
+        let _busy = super::super::tests::serving_on();
+        let (taken, missed) = (vec![h2_answer(1)], vec![[h2_frame(1, 4, 1, &[0x8d]), h2_frame(0, 1, 1, b"hello world")].concat()]);
+        let mut asks = vec![(&taken, (0, 0)), (&taken, (1, 0))];
+        asks.extend([(&missed, (0, 1)); 7]);
+        asks.push((&taken, (1, 0)));
+        asks.extend([(&missed, (0, 1)); 8]);
+        asks.extend([(&taken, (0, 0)); 63]);
+        asks.push((&missed, (0, 1)));
+        asks.extend([(&missed, (0, 0)); 63]);
+        asks.extend([(&taken, (1, 0)); 2]);
+        asks.extend([(&missed, (0, 1)); 8]);
+        asks.push((&taken, (0, 0)));
+        for framed in [false, true] {
+            let mut seen = Vec::new();
+            for short in [false, true] {
+                seen.push(crate::stream::block_on(async {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let log = super::super::tests::log_path("h2-misses");
+                    let config = over_h2_to(listener.local_addr().unwrap(), &log, "listen 80; http2 on;", short);
+                    let (parts, heard) = (Rc::<RefCell<Vec<Vec<u8>>>>::default(), Rc::<RefCell<Vec<Vec<Vec<u8>>>>>::default());
+                    let _backend = crate::clock::spawn_local(backend_over_h2(listener, parts.clone(), heard.clone(), Rc::default()));
+                    let (mut client, server) = ends().await;
+                    let task = crate::clock::spawn_local(serving(config, server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                    if framed { client.write_all(&[crate::h2::PREFACE, &h2_frame(4, 0, 0, &[])].concat()).await.unwrap(); }
+                    let mut got = Vec::new();
+                    for (i, (answer, passed)) in asks.iter().enumerate() {
+                        parts.borrow_mut().clone_from(answer);
+                        PASSED.set((0, 0));
+                        if framed {
+                            let id = 2 * i as u32 + 1;
+                            let mut frame = headers_frame(&[(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "a")]);
+                            frame[5..9].copy_from_slice(&id.to_be_bytes());
+                            client.write_all(&frame).await.unwrap();
+                            got.push((Vec::new(), answer_over_h2(&mut client, id).await));
+                        } else {
+                            client.write_all(ASKED.as_bytes()).await.unwrap();
+                            let mut text = Vec::new();
+                            while !is_whole(&text) { assert!(client.read_buf(&mut text).await.unwrap() > 0); }
+                            got.push((undated(&text), Vec::new()));
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        assert_eq!(PASSED.get(), if short { *passed } else { (0, 0) }, "{framed} {i}");
+                    }
+                    drop(client);
+                    task.await.unwrap();
+                    (got, super::super::tests::logged(&log).lines().map(|l| l.split(' ').enumerate().filter(|(i, _)| !matches!(i, 5 | 6 | 11)).map(|(_, part)| part.to_string()).collect()).collect::<Vec<Vec<_>>>(), heard.take())
+                }));
+            }
+            assert!(seen[1] == seen[0], "{framed}");
+        }
     }
 
     async fn backend(listener: tokio::net::TcpListener, asked: Rc<Cell<u32>>) {
