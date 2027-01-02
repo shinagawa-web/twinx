@@ -1448,7 +1448,11 @@ impl Turns {
                 if unread == 0 { break }
                 out = Vec::with_capacity(unread.min(FILE_PIECE));
             }
-            if let Some(plain) = plain { plain.finish(); }
+            if let Some(plain) = plain {
+                plain.finish();
+                #[cfg(test)]
+                tests::PLAIN.set(tests::PLAIN.get() + 1);
+            }
             match ended {
                 Some(Ended::Whole(_)) => return,
                 Some(Ended::Cut) => { let _ = send.reset(INTERNAL_ERROR.into()); return }
@@ -3218,6 +3222,46 @@ mod tests {
                 assert_eq!(told[0].1.matches(" HTTP/3.0 /moved.css 200 ").count(), if lines.contains("moved") { 3 } else { 0 }, "{}", told[0].1);
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    thread_local! { pub(super) static PLAIN: Cell<usize> = const { Cell::new(0) } }
+
+    #[test]
+    fn a_large_file_and_its_log_line_are_the_same_on_the_plain_and_the_usual_path() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-plain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..60_000).flat_map(|i| format!("{i:07},").into_bytes()).collect();
+        std::fs::write(dir.join("large"), &data).unwrap();
+        let mut told = Vec::new();
+        for (usual, plain) in [("", 2), ("limit_rate 999m;", 0)] {
+            let log = dir.join("access.log");
+            let _ = std::fs::remove_file(&log);
+            let config = configured(&dir, &format!("root {}; location / {{ {usual} }}", dir.display()));
+            let (seen, got) = (Rc::new(RefCell::new(Vec::new())), &data);
+            let bodies = seen.clone();
+            PLAIN.set(0);
+            over_quic(config, |conn| async move {
+                for (extra, from, to) in [(&[][..], 0, got.len()), (&[("range", "bytes=40000-399999")][..], 40_000, 400_000)] {
+                    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                    send.write_all(&head("/large", extra)).await.unwrap();
+                    send.finish().unwrap();
+                    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_to_end(1 << 20)).await.unwrap().unwrap();
+                    let (mut at, mut body, mut blocks) = (0, Vec::new(), 0);
+                    while at < answer.len() {
+                        let (kind, length) = (read_varint(&answer, &mut at).unwrap(), read_varint(&answer, &mut at).unwrap() as usize);
+                        if kind == DATA { body.extend_from_slice(&answer[at..at + length]) } else { blocks += 1 }
+                        at += length;
+                    }
+                    assert!(blocks == 1 && body == got[from..to], "{usual} {from} {}", body.len());
+                    bodies.borrow_mut().push(body.len());
+                }
+            });
+            assert_eq!(PLAIN.take(), plain, "{usual}");
+            told.push((seen.take(), std::fs::read_to_string(&log).unwrap()));
+        }
+        assert_eq!(told[0], told[1]);
+        assert_eq!(told[0].1, "/large:200:OK\n/large:206:OK\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

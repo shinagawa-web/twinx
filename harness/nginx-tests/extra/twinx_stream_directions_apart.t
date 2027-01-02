@@ -19,7 +19,7 @@ select STDOUT; $| = 1;
 
 $SIG{PIPE} = 'IGNORE';
 
-my $t = Test::Nginx->new()->has(qw/stream/)->plan(2);
+my $t = Test::Nginx->new()->has(qw/stream/)->plan(4);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -45,21 +45,26 @@ $t->run_daemon(\&twice_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
 my $size = 12 * 1024 * 1024;
+my $data = join '', map { sprintf '%07d,', $_ } 1 .. $size / 8;
+my $twice = join '', map { $_ x 2 } unpack '(a8)*', $data;
 
-is(exchange(port(8080), $size, 0), 2 * $size, 'client reads all along');
-is(exchange(port(8080), $size, 1), 2 * $size, 'client reads after a second');
+for (['client reads all along', 0], ['client reads after a second', 1]) {
+	my ($name, $pause) = @$_;
+	my $got = exchange(port(8080), $pause);
+	is(length $got, 2 * $size, $name);
+	ok($got eq $twice, "$name - data");
+}
 
 sub exchange {
-	my ($port, $size, $pause) = @_;
+	my ($port, $pause) = @_;
 
 	my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port")
 		or die "Can't connect: $!\n";
 	$s->blocking(0);
 
-	my $data = 'x' x $size;
-	my ($sent, $read, $start) = (0, 0, time());
+	my ($got, $sent, $start) = ('', 0, time());
 
-	while ($read < 2 * $size && time() - $start < 15) {
+	while (length $got < 2 * $size && time() - $start < 15) {
 		my $in = time() - $start >= $pause ? IO::Select->new($s) : undef;
 		my $out = $sent < $size ? IO::Select->new($s) : undef;
 		my ($r, $w) = IO::Select->select($in, $out, undef, 0.1);
@@ -69,13 +74,12 @@ sub exchange {
 		}
 
 		if ($r && @$r) {
-			my $n = sysread($s, my $buf, 65536);
+			my $n = sysread($s, $got, 65536, length $got);
 			last if defined $n && $n == 0;
-			$read += $n || 0;
 		}
 	}
 
-	return $read;
+	return $got;
 }
 
 sub twice_daemon {
@@ -91,8 +95,10 @@ sub twice_daemon {
 	setsockopt($server, SOL_SOCKET, $_, 32768) for SO_RCVBUF, SO_SNDBUF;
 
 	while (my $client = $server->accept()) {
-		while (sysread($client, my $buf, 16384)) {
-			my $out = $buf x 2;
+		my $buf = '';
+		while (sysread($client, $buf, 16384, length $buf)) {
+			my $whole = substr $buf, 0, length($buf) & ~7, '';
+			my $out = join '', map { $_ x 2 } unpack '(a8)*', $whole;
 			while (length $out) {
 				my $n = syswrite($client, $out) or last;
 				substr($out, 0, $n) = '';

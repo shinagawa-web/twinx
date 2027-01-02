@@ -1456,6 +1456,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             if let Some((fields, header_buffers)) = s.short.take().zip(c.shorts) {
                 match crate::http::short::answer_h2(&config, &addrs, header_buffers, &fields, (s.number, s.block)) {
                     Some(crate::http::short::Framed::Whole(chunk, (block, data))) => {
+                        #[cfg(test)]
+                        tests::QUICK.set(tests::QUICK.get() + 1);
                         (s.reading, s.chunk) = (Some(Reading::Discarded), chunk);
                         crate::shm::count(crate::shm::Stat::Requests);
                         let _ = tx.send((sid, s.exchange, Told::Answer(Part { head: Some((block, false)), data, ended: Some(Ended::Whole(Vec::new())), ..Part::default() })));
@@ -4388,6 +4390,8 @@ mod tests {
         });
     }
 
+    thread_local! { pub(super) static QUICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) } }
+
     #[test]
     fn a_proxied_stream_is_told_and_logged_as_on_the_usual_path_and_asked_once() {
         let _alone = crate::http::tests::alone();
@@ -4420,7 +4424,7 @@ mod tests {
                 let mut other = None;
                 for (pieces, leaves, shorts) in [(vec![&answer[..]], false, (0, 0)), (vec![&answer[..]], false, (1, 0)), (vec![&answer[..30], &answer[30..]], false, (0, 1)), (vec![&answer[..answer.len() - 3], &answer[answer.len() - 3..]], false, (0, 1)), (vec![], true, (0, 1))] {
                     let told = format!("{usual} {} {leaves} {shorts:?}", pieces.len());
-                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::stat);
+                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::own);
                     let [requests, writing] = counts();
                     std::fs::write(&log, "").unwrap();
                     std::fs::write(format!("{}.times", log.display()), "").unwrap();
@@ -4545,7 +4549,7 @@ mod tests {
                     std::fs::write(&log, "").unwrap();
                     *barrier.borrow_mut() = Arc::new(tokio::sync::Barrier::new(streams));
                     crate::http::short::PASSED.set((0, 0));
-                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::stat);
+                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::own);
                     let [requests, writing] = counts();
                     let ssl = early.map(|early| Arc::new(crate::tls::Session { early, ..Default::default() }));
                     let (ours, mut client) = tokio::io::duplex(1 << 18);
@@ -4564,7 +4568,7 @@ mod tests {
                     task.await.unwrap();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     assert_eq!(crate::http::short::PASSED.get(), (if usual { 0 } else { shorts }, 0), "{usual} {name}");
-                    assert_eq!(counts(), [requests + streams as u64, writing], "{usual} {name}");
+                    assert_eq!(counts(), [requests + streams as i64, writing], "{usual} {name}");
                     assert_eq!(opened.get(), conns, "{usual} {name}");
                     let mut lines: Vec<String> = line.lines().map(str::to_string).collect();
                     lines.sort();
@@ -4650,7 +4654,7 @@ mod tests {
                     let config = Arc::new(crate::conf::build(&crate::config::parse(&http, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                     assert_eq!(config.servers[0].locations[0].level.short.is_some(), !usual && !two);
                     let lines = || std::fs::read_to_string(&log).unwrap();
-                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::stat);
+                    let counts = || [crate::shm::Stat::Requests, crate::shm::Stat::Writing].map(crate::shm::own);
                     let begin = |sent: Vec<u8>| {
                         let (ours, client) = tokio::io::duplex(1 << 18);
                         (crate::clock::spawn_local(serve(config.clone(), Stream::Pipe(ours.into()), sent, (addr, addr, ("192.0.2.7:9".parse().unwrap(), 5), None), None)), client)
@@ -4716,7 +4720,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         drop((client, other));
                         task.await.unwrap();
-                        assert_eq!(counts(), [requests + streams as u64, free], "{told}");
+                        assert_eq!(counts(), [requests + streams as i64, free], "{told}");
                         (got, early)
                     };
                     let (got, early) = tokio::time::timeout(Duration::from_secs(5), body).await.unwrap_or_else(|_| panic!("{told}: {:?} {}", asked.borrow(), lines()));
@@ -4787,16 +4791,19 @@ mod tests {
                     ([window(3), get(1, "GET", "/a.html")].concat(), 1),
                     ([get(1, "GET", "/a.html"), framed(RST_STREAM, 0, 1, &8u32.to_be_bytes())].concat(), 0),
                 ] {
+                    let quick = if logged < 7 { logged.min(1) } else if lines.contains("moved") { 7 } else if lines.contains("$uri/ ") { 6 } else { 5 };
                     let mut tries = 0;
                     let (short, usual) = loop {
                         let second = crate::clock::seconds();
                         crate::http::short::TRIED.set(0);
+                        QUICK.set(0);
                         let short = served(false, lines, sent.clone()).await;
+                        assert_eq!(QUICK.take(), quick, "{lines} {logged}");
                         let tried = crate::http::short::TRIED.take();
                         assert_eq!(tried > 0, lines.contains("try_files") && logged > 0 || logged == 7, "{lines}");
                         if lines.contains("$uri/ ") && logged == 7 { assert_eq!(tried, 5, "{lines}") }
                         let usual = served(true, lines, sent.clone()).await;
-                        assert_eq!(crate::http::short::TRIED.take(), 0, "{lines}");
+                        assert_eq!((crate::http::short::TRIED.take(), QUICK.take()), (0, 0), "{lines}");
                         tries += 1;
                         if short == usual || crate::clock::seconds() == second || tries == 9 { break (short, usual) }
                     };
