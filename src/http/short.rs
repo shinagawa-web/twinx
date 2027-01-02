@@ -92,7 +92,11 @@ pub struct Files {
     after: Vec<u8>,
     plain: bool,
     indexed: bool,
+    zips: Option<Zips>,
 }
+
+#[derive(Debug)]
+struct Zips { other: bool, unlike: Vec<String>, index: bool, asked_first: bool }
 
 const CLOSE: &str = "Connection: close\r\n";
 
@@ -211,8 +215,26 @@ impl Short {
     }
 }
 
-fn zipped(level: &Level, uri: &str) -> bool {
-    level.gzip && gzip_typed(level, &content_type(level, exten(uri)))
+impl Zips {
+    fn of(level: &Level) -> Option<Zips> {
+        if !level.gzip { return None }
+        let typed = |ext: &str| gzip_typed(level, &content_type(level, ext));
+        let other = typed("");
+        let mut unlike: Vec<String> = match &level.types {
+            Some(types) => types.keys().filter(|ext| typed(ext) != other).cloned().collect(),
+            None => ["html", "gif", "jpg"].into_iter().filter(|ext| typed(ext) != other).map(String::from).collect(),
+        };
+        unlike.sort_unstable();
+        let mut zips = Zips { other, unlike, index: false, asked_first: false };
+        zips.index = !level.index.is_empty() && level.index.iter().all(|name| name.fixed().is_some_and(|name| zips.touches(name)));
+        zips.asked_first = level.try_files.as_ref().is_some_and(|tf| matches!(tf.files.first(), Some((name, false)) if matches!(name.0[..], [Part::Var(_)])));
+        Some(zips)
+    }
+
+    fn touches(&self, uri: &str) -> bool {
+        let ext = exten(uri);
+        self.other != (!ext.is_empty() && self.unlike.iter().any(|unlike| unlike.eq_ignore_ascii_case(ext)))
+    }
 }
 
 fn idle(op: &Op) -> bool {
@@ -890,7 +912,21 @@ impl Files {
             base: base.clone(), cut, most: if level.sendfile { PIECE / 2 } else { PIECE },
             before: started(level, 200).into(), partial: started(level, 206).into(), kept: kept_alive(level).into(), expires, after: crate::vars::bytes(&added(level, 200)?), plain: simple(level),
             indexed: !level.random_index && level.index.iter().all(|name| name.fixed().is_some()),
+            zips: Zips::of(level),
         })
+    }
+
+    fn zipped(&self, uri: &str) -> bool {
+        self.zips.as_ref().is_some_and(|zips| zips.touches(uri))
+    }
+
+    fn leaves(&self, level: &Level, path: &str) -> bool {
+        let Some(zips) = &self.zips else { return false };
+        match (path.ends_with('/'), &level.try_files) {
+            (true, None) => zips.index,
+            (true, Some(_)) => false,
+            (false, tries) => (tries.is_none() || zips.asked_first) && zips.touches(path),
+        }
     }
 
     fn open(&self, level: &Level, path: &std::path::Path, range: Option<Span>) -> crate::ofc::Opened {
@@ -923,7 +959,6 @@ impl Files {
     fn found<'a>(&self, level: &'a Level, asked: &Asked) -> Tried<'a> {
         let Some(tf) = &level.try_files else {
             if asked.path.ends_with('/') { return self.index(level, &asked.path).map_or(Tried::Left, Tried::Moved) }
-            if zipped(level, &asked.path) { return Tried::Left }
             let Some(rest) = asked.path.get(self.cut..) else { return Tried::Left };
             return self.open(level, &twinx_engine::try_files::under(&self.base, rest), asked.range).map_or(Tried::Left, Tried::File)
         };
@@ -933,7 +968,7 @@ impl Files {
                 parts => Cow::Owned(parts.iter().map(|part| match part { Part::Text(text) => text.as_str(), Part::Var(_) => &asked.path }).collect()),
             };
             let path = twinx_engine::try_files::under(&self.base, &name);
-            let zipped = !*wants_dir && zipped(level, &name);
+            let zipped = !*wants_dir && self.zipped(&name);
             let got = if (*wants_dir || zipped) && level.open_file_cache.is_none() { std::fs::metadata(&path).map(|meta| (None, meta)) } else { self.open(level, &path, asked.range).map(|(file, meta)| (Some(file), meta)) };
             match got {
                 Ok((_, meta)) if meta.is_dir() != *wants_dir => {}
@@ -953,6 +988,7 @@ impl Files {
     fn settled<'a, 'b>(&'a self, (server, level): (&'a Server, &'a Level), asked: &mut Asked<'b>, fits: impl Fn(&Level) -> bool) -> Option<(&'a Level, &'a Files, Opened)> where 'a: 'b {
         let (mut level, mut files) = (level, self);
         for moves in 0..=MOST_MOVES {
+            if files.leaves(level, &asked.path) { return None }
             if level.try_files.is_none() && !fits(level) && !asked.path.ends_with('/') { return None }
             match files.found(level, asked) {
                 Tried::File(file) => return fits(level).then_some((level, files, file)),
@@ -1177,28 +1213,29 @@ fn pseudo(name: &[u8]) -> Option<usize> {
     [&b"method"[..], b"scheme", b"path", b"authority"].iter().position(|p| *p == name)
 }
 
-fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
+fn found_fields<'a, 'b>(config: &'a Config, socket: (SocketAddr, bool), (first, large): (usize, usize), (mut fields, size): (impl Iterator<Item = (&'b [u8], &'b [u8])>, usize)) -> Option<(&'a Server, &'a Level, &'a Short, Asked<'b>)> {
     if size > first.max(large) { return None }
-    let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 0);
+    let shown = |value: &[u8]| value.iter().all(|c| (b' '..=b'~').contains(c));
+    let (mut own, mut referer, mut agent, mut seen, mut count) = ([None; 4], None, None, 0u32, 4);
+    for (name, value) in fields.by_ref().take(4) {
+        if !shown(value) || own[pseudo(name.strip_prefix(b":")?)?].replace(value).is_some() { return None }
+    }
+    let [Some(method @ (b"GET" | b"HEAD")), Some(b"http" | b"https"), Some(whole), Some(host)] = own else { return None };
+    let (path, dot, rest) = target(whole)?;
+    if !rest.is_empty() { return None }
+    let mut asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer: None, agent: None, tls: socket.1, unlogged: false, range: None, close: false };
+    let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
+    if matches!(short, Short::Files(files) if files.leaves(level, path)) { return None }
     for (name, value) in fields {
         count += 1;
-        if count > MOST_HEADERS || !value.iter().all(|c| (b' '..=b'~').contains(c)) { return None }
-        if let Some(name) = name.strip_prefix(b":") {
-            if own[pseudo(name)?].replace(value).is_some() { return None }
-            continue;
-        }
-        if own.contains(&None) { return None }
+        if count > MOST_HEADERS || !shown(value) { return None }
         let Plain::Known(known) = plain_name(name)? else { continue };
         if seen & 1 << known != 0 && name != b"cookie" { return None }
         seen |= 1 << known;
         match known { 2 => agent = Some(value.trim_ascii()), 8 => referer = Some(value.trim_ascii()), _ => {} }
     }
-    let [Some(method @ (b"GET" | b"HEAD")), Some(b"http" | b"https"), Some(whole), Some(host)] = own else { return None };
-    let (path, dot, rest) = target(whole)?;
-    if !rest.is_empty() { return None }
+    (asked.referer, asked.agent) = (referer, agent);
     let size = size + 4 * count + 32;
-    let asked = Asked { head: method == b"HEAD", path: path.into(), found: Default::default(), dot, host: plain_host(host)?, host_line: host, target: whole, version: if socket.1 { "HTTP/3.0" } else { "HTTP/2.0" }, referer, agent, tls: socket.1, unlogged: false, range: None, close: false };
-    let (server, level, short) = placed(config, socket, &asked, MOST_HEADERS)?;
     let fits = size <= first.min(server.level.header_buffer) || size <= large.min(server.level.large_header_buffers.1);
     (fits && server.level.ssl_verify_client == 0).then_some((server, level, short, asked))
 }
@@ -1718,8 +1755,11 @@ mod tests {
         for (name, value) in fields {
             coded.push(0);
             for text in [name, value] {
-                assert!(text.len() < 127);
-                coded.push(text.len() as u8);
+                match text.len() {
+                    len @ ..127 => coded.push(len as u8),
+                    len @ ..255 => coded.extend([127, (len - 127) as u8]),
+                    len => coded.extend([127, ((len - 127) % 128) as u8 | 128, u8::try_from((len - 127) / 128).unwrap()]),
+                }
                 coded.extend_from_slice(text.as_bytes());
             }
         }
@@ -3967,6 +4007,85 @@ mod tests {
                             assert_eq!(head.contains("content-encoding: gzip"), value == "gzip, br", "{said} {head}");
                         }
                     }
+                }
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const BROWSER: &[(&str, &str)] = &[
+        ("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
+        ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+        ("accept-language", "ja,en-US;q=0.9,en;q=0.8"),
+        ("cache-control", "max-age=0"),
+        ("dnt", "1"),
+        ("priority", "u=0, i"),
+        ("referer", "https://shop.example.com/products?category=furniture&page=1"),
+        ("sec-ch-ua", "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\""),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Windows\""),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-user", "?1"),
+        ("upgrade-insecure-requests", "1"),
+        ("sec-gpc", "1"),
+        ("cookie", "session=7d1f0c52a94e4b0c8f3b6a1e2d5c9087; _ga=GA1.1.1482093377.1764547200; _ga_K3V9X2M1QZ=GS2.1.s1766361600$o4$g1$t1766362211$j52$l0$h0; cart=3f9a1c; theme=light"),
+    ];
+
+    #[test]
+    fn a_file_that_gzip_touches_leaves_before_its_headers_and_is_answered_as_on_the_usual_path() {
+        let _busy = super::super::tests::serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-short-leaves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets/dir")).unwrap();
+        for name in ["site.css", "S.CSS", "hero.jpg", "page.html", "odd", "dir/index.html"] { std::fs::write(dir.join("assets").join(name), "abcdefg\n".repeat(512)).unwrap(); }
+        let types = "types { text/css css; image/jpeg jpg; text/html html; } default_type application/octet-stream;";
+        let cases = [
+            ("expires 30d; try_files $uri =404;", ["site.css", "S.CSS", "none.css", "page.html"].as_slice(), ["hero.jpg", "odd"].as_slice()),
+            ("expires 30d; try_files $uri $uri/ /assets/hero.jpg;", &["site.css", "none.css", "page.html"], &["hero.jpg", "odd", "none"]),
+            ("", &["site.css", "S.CSS", "none.css", "page.html", "dir/"], &["hero.jpg", "odd"]),
+            ("gzip_types application/octet-stream;", &["odd", "none", "page.html", "dir/"], &["site.css", "hero.jpg"]),
+            ("gzip_types *;", &["odd", "site.css", "hero.jpg", "dir/"], &[]),
+            ("try_files /assets/hero.jpg $uri =404;", &[], &["site.css", "hero.jpg", "none"]),
+            ("gzip off; try_files $uri =404;", &[], &["site.css", "hero.jpg", "page.html"]),
+        ];
+        crate::stream::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for (lines, leave, stay) in cases {
+                let configs = ["short", "usual"].map(|name| {
+                    let also = if name == "usual" { "access_log /dev/null p;" } else { "" };
+                    let more = if lines.contains("gzip_types") { "" } else { "gzip_types text/css application/javascript;" };
+                    Arc::new(built(&format!("{types} log_format p '$pipe'; gzip on; gzip_vary on; gzip_min_length 1024; server {{ http2 on; root {0}; error_log /dev/null; access_log {0}/{name}.log; {also} add_header X-Content-Type-Options nosniff always; location /assets/ {{ {more} {lines} }} }}", dir.display())))
+                });
+                for (name, left) in leave.iter().map(|name| (name, true)).chain(stay.iter().map(|name| (name, false))) {
+                    let (said, path) = (format!("{lines} {name}"), format!("/assets/{name}"));
+                    let fields = [&[(":method", "GET"), (":scheme", "http"), (":path", path.as_str()), (":authority", "a")], BROWSER].concat();
+                    let read = Cell::new(0);
+                    let counted = fields.iter().map(|(name, value)| { read.set(read.get() + 1); (name.as_bytes(), value.as_bytes()) });
+                    let size = fields.iter().map(|(name, value)| name.len() + value.len()).sum();
+                    assert_eq!(found_h2(&configs[0], address(), (1024, 8192), (counted, size)).is_none(), left, "{said}");
+                    assert_eq!(read.get(), if left { 4 } else { fields.len() }, "{said}");
+                    let mut got = Vec::new();
+                    for (config, which) in configs.iter().zip(["short", "usual"]) {
+                        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                        let server = listener.accept().await.unwrap().0;
+                        TRIED.set(0);
+                        let task = crate::clock::spawn_local(serving(config.clone(), server.into(), false, (address(), address(), (address(), 0)), Busy::new()));
+                        client.write_all(&[crate::h2::PREFACE, &[0, 0, 0, 4, 0, 0, 0, 0, 0], &headers_frame(&fields)].concat()).await.unwrap();
+                        let frames = answer_over_h2(&mut client, 1).await;
+                        drop(client);
+                        task.await.unwrap();
+                        assert_eq!(TRIED.take() > 0, which == "short" && !left, "{which} {said}");
+                        let log = dir.join(format!("{which}.log"));
+                        let logged = std::fs::read_to_string(&log).unwrap();
+                        std::fs::write(&log, "").unwrap();
+                        let untimed = logged.split_once('[').zip(logged.split_once(']')).map(|(before, after)| [before.0, after.1].concat());
+                        let head = frames[0].2.iter().filter(|(name, _)| name != b"expires").cloned().collect::<Vec<_>>();
+                        got.push((head, frames[1..].iter().flat_map(|frame| frame.3.clone()).collect::<Vec<u8>>(), untimed.unwrap()));
+                    }
+                    assert!(got[0] == got[1], "{said}\n{got:?}");
                 }
             }
         });
