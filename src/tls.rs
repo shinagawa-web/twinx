@@ -3438,7 +3438,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         }).collect()
     }
 
-    fn joined(suite: rustls::SupportedCipherSuite, version: &'static rustls::SupportedProtocolVersion) -> (rustls::ServerConnection, rustls::ClientConnection) {
+    pub(crate) fn joined(suite: rustls::SupportedCipherSuite, version: &'static rustls::SupportedProtocolVersion) -> (rustls::ServerConnection, rustls::ClientConnection) {
         let given = Arc::new(CryptoProvider { cipher_suites: vec![suite], ..(*provider()).clone() });
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
         let cert = rustls::pki_types::CertificateDer::from_pem_slice(CERT.as_bytes()).unwrap();
@@ -3453,7 +3453,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         (server, client)
     }
 
-    fn over<A, B>(from: &mut rustls::ConnectionCommon<A>, to: &mut rustls::ConnectionCommon<B>) -> (Vec<(u8, usize)>, Vec<u8>) where B: rustls::SideData {
+    pub(crate) fn over<A, B>(from: &mut rustls::ConnectionCommon<A>, to: &mut rustls::ConnectionCommon<B>) -> (Vec<(u8, usize)>, Vec<u8>) where B: rustls::SideData {
         let (mut wire, mut plain) = (Vec::new(), Vec::new());
         while from.wants_write() { from.write_tls(&mut wire).unwrap(); }
         let (mut rest, mut records) = (&wire[..], Vec::new());

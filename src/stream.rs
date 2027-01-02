@@ -280,6 +280,11 @@ impl Plain {
         self.took(got, want)
     }
 
+    pub unsafe fn read_to(&mut self, places: &[libc::iovec], want: usize) -> usize {
+        let got = unsafe { crate::http::read_to_places(&self.file, places, self.start + self.at) };
+        self.took(got, want)
+    }
+
     fn took(&mut self, got: std::io::Result<usize>, want: usize) -> usize {
         let piece = crate::http::PIECE as usize;
         let whole = match got { Ok(n) if n == want => n, Ok(n) => n / piece * piece, Err(_) => 0 };

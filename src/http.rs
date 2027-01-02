@@ -2225,6 +2225,11 @@ pub(crate) fn read_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usi
     got
 }
 
+pub(crate) unsafe fn read_to_places(file: &crate::ofc::Handle, places: &[libc::iovec], from: u64) -> std::io::Result<usize> {
+    let got = unsafe { libc::preadv(std::os::fd::AsRawFd::as_raw_fd(file), places.as_ptr(), places.len() as libc::c_int, from as libc::off_t) };
+    usize::try_from(got).map_err(|_| std::io::Error::last_os_error())
+}
+
 pub(crate) fn read_apart_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, len: usize, from: u64, (part, gap): (usize, usize)) -> std::io::Result<usize> {
     let begun = buf.len();
     let places = len.div_ceil(part);
@@ -2236,8 +2241,7 @@ pub(crate) fn read_apart_behind(file: &crate::ofc::Handle, buf: &mut Vec<u8>, le
         head.fill(std::mem::MaybeUninit::new(0));
         parts.push(libc::iovec { iov_base: data.as_mut_ptr().cast(), iov_len: data.len() });
     }
-    let got = usize::try_from(unsafe { libc::preadv(std::os::fd::AsRawFd::as_raw_fd(file), parts.as_ptr(), places as libc::c_int, from as libc::off_t) });
-    let got = got.map_err(|_| std::io::Error::last_os_error());
+    let got = unsafe { read_to_places(file, &parts, from) };
     if matches!(got, Ok(n) if n == len) { unsafe { buf.set_len(begun + len + gap * places) } }
     got
 }

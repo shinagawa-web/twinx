@@ -738,6 +738,100 @@ fn read_frames(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, sid: u32, wh
     n
 }
 
+const LAID_WHOLE: usize = crate::http::PIECE as usize / READ_IN_PLACE;
+
+#[derive(Default)]
+struct Laid { room: Option<(usize, usize, usize)>, records: Vec<Vec<u8>>, len: usize }
+
+impl Laid {
+    fn ready(&mut self, stream: &Stream) {
+        if self.len > 0 { return }
+        self.room = match stream { Stream::Server(s, None) => s.get_ref().1.in_place(0), _ => None };
+        #[cfg(test)]
+        if tests::OLD_WAY.get() { self.room = None; }
+    }
+
+    fn add(&mut self, (front, most, tail): (usize, usize, usize), end: usize) {
+        while self.records.len() * most < end {
+            let mut record = Vec::with_capacity(front + most + tail);
+            record.resize(front, 0);
+            self.records.push(record);
+        }
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) {
+        let Some(room) = self.room else { return };
+        self.add(room, self.len + bytes.len());
+        while !bytes.is_empty() {
+            let (now, rest) = bytes.split_at(bytes.len().min(room.1 - self.len % room.1));
+            self.records[self.len / room.1].extend_from_slice(now);
+            self.len += now.len();
+            bytes = rest;
+        }
+    }
+
+    fn read(&mut self, plain: &mut crate::stream::Plain, sid: u32, whole: usize, ends: bool) -> usize {
+        let Some(room @ (front, most, _)) = self.room else { return 0 };
+        let want = plain.left().min(crate::http::PIECE) as usize;
+        let (begun, end) = (self.len, self.len + want + 9 * want.div_ceil(whole));
+        self.add(room, end);
+        let starts: Vec<*mut u8> = self.records.iter_mut().map(|r| r.as_mut_ptr()).collect();
+        let spans = |mut at: usize, len: usize| {
+            let (starts, to) = (&starts, at + len);
+            std::iter::from_fn(move || {
+                let n = (most - at % most).min(to - at);
+                let place = (n > 0).then(|| (unsafe { starts[at / most].add(front + at % most) }, n));
+                at += n;
+                place
+            })
+        };
+        let (mut at, mut places) = (begun, Vec::with_capacity(want.div_ceil(whole) + 4));
+        for from in (0..want).step_by(whole) {
+            let len = whole.min(want - from);
+            let last = ends && from + len == want && want as u64 == plain.left();
+            let (head, mut done) = (frame_head(DATA, if last { END_STREAM } else { 0 }, sid, len), 0);
+            for (place, n) in spans(at, 9) {
+                unsafe { std::ptr::copy_nonoverlapping(head[done..done + n].as_ptr(), place, n) }
+                done += n;
+            }
+            places.extend(spans(at + 9, len).map(|(place, n)| libc::iovec { iov_base: place.cast(), iov_len: n }));
+            at += 9 + len;
+        }
+        let n = unsafe { plain.read_to(&places, want) };
+        if n == 0 { self.records.truncate(begun.div_ceil(most)); return 0 }
+        for (i, record) in self.records.iter_mut().enumerate().skip(begun / most) { unsafe { record.set_len(front + most.min(end - i * most)) } }
+        self.len = end;
+        n
+    }
+
+    fn take(&mut self) -> Vec<Vec<u8>> {
+        self.len = 0;
+        std::mem::take(&mut self.records)
+    }
+
+    fn back(&mut self, out: &mut Vec<u8>) {
+        let Some((front, ..)) = self.room.filter(|_| self.len > 0) else { return };
+        let mut all = Vec::with_capacity(self.len + out.len());
+        self.take().iter().for_each(|r| all.extend_from_slice(&r[front..]));
+        all.append(out);
+        *out = all;
+    }
+
+    fn queue(&mut self, stream: &mut Stream, out: &mut Vec<u8>) -> Option<usize> {
+        let len = self.len + out.len();
+        match stream {
+            Stream::Server(s, None) if self.len > 0 && self.room.is_some() && s.get_ref().1.in_place(len) == self.room => {
+                self.push(out);
+                out.clear();
+                #[cfg(test)]
+                tests::LAID.set(tests::LAID.get() + 1);
+                s.get_mut().1.write_in_place(self.take()).then_some(len)
+            }
+            _ => { self.back(out); Some(0) }
+        }
+    }
+}
+
 fn read_and_move(out: &mut Vec<u8>, plain: &mut crate::stream::Plain, whole: usize) -> usize {
     let begun = out.len();
     out.extend_from_slice(&[0; 9]);
@@ -762,10 +856,13 @@ fn header_frames(out: &mut Vec<u8>, sid: u32, block: &[u8], frame_size: usize, e
     }
 }
 
+fn frame_head(kind: u8, flags: u8, sid: u32, len: usize) -> [u8; 9] {
+    let ([_, a, b, c], [d, e, f, g]) = ((len as u32).to_be_bytes(), sid.to_be_bytes());
+    [a, b, c, kind, flags, d, e, f, g]
+}
+
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, sid: u32, payload: &[u8]) {
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
-    out.extend_from_slice(&[kind, flags]);
-    out.extend_from_slice(&sid.to_be_bytes());
+    out.extend_from_slice(&frame_head(kind, flags, sid, payload.len()));
     out.extend_from_slice(payload);
 }
 
@@ -950,6 +1047,7 @@ impl Priorities {
 
 struct Connection {
     out: Vec<u8>,
+    laid: Laid,
     streams: BTreeMap<u32, Open>,
     ready: Vec<u32>,
     bad: Vec<u32>,
@@ -992,6 +1090,8 @@ struct Connection {
 }
 
 impl Connection {
+    fn gathered(&self) -> usize { self.laid.len + self.out.len() }
+
     fn close(&mut self, sid: u32) {
         if let Some(mut s) = self.streams.remove(&sid) { s.pass(); }
         self.owed.remove(&sid);
@@ -1117,7 +1217,7 @@ impl Connection {
         self.overrun = self.answers.len() + self.unwritten >= MOST_ANSWERS;
         if self.overrun { return Err(INTERNAL_ERROR) }
         frame(&mut self.out, kind, ACK, 0, p);
-        self.answers.push(self.out.len());
+        self.answers.push(self.gathered());
         self.received += 9 + p.len() as u64;
         Ok(())
     }
@@ -1323,7 +1423,8 @@ impl Connection {
         order.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let comes = |sid| self.streams.get(sid).map_or(0, |s| (s.answer.as_ref().map_or(0, |body| body.len() - s.sent) + s.plain.as_ref().map_or(0, |f| f.left().min(WAITING as u64) as usize)).min(s.send.max(0) as usize));
         let comes = order.iter().map(|(_, sid)| comes(sid)).sum::<usize>().min(self.send.max(0) as usize);
-        grow(&mut self.out, comes);
+        if self.laid.len == 0 && (comes <= SMALL || !order.iter().any(|(_, sid)| self.streams.get(sid).is_some_and(|s| s.send > 0 && s.plain.as_ref().is_some_and(|f| f.left() > 0)))) { self.laid.room = None; }
+        if self.laid.room.is_none() { grow(&mut self.out, comes); }
         (self.budget, self.goes_on) = (WAITING, false);
         let (mut claimed, mut hungry) = (0, false);
         for (_, sid) in order {
@@ -1351,7 +1452,7 @@ impl Connection {
     fn send(&mut self, sid: u32, claimed: i64) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         let Some(body) = &mut s.answer else { return };
-        let (before, whole) = (s.send, self.frame_size.min(s.chunk));
+        let (before, whole, lays) = (s.send, self.frame_size.min(s.chunk), self.laid.room.is_some());
         loop {
             while s.sent < body.len() {
                 let rest = body.len() - s.sent;
@@ -1359,7 +1460,11 @@ impl Connection {
                 let (n, comes) = (rest.min(whole).min(room), s.more || s.plain.is_some() && rest < WAITING.min(room));
                 if n == 0 || comes && n == rest && n < whole { break }
                 s.closed = s.sent + n == body.len() && s.plain.is_none() && s.end == Some(Ended::Whole(Vec::new()));
-                frame(&mut self.out, DATA, if s.closed { END_STREAM } else { 0 }, sid, &body[s.sent..s.sent + n]);
+                let (flags, data) = (if s.closed { END_STREAM } else { 0 }, &body[s.sent..s.sent + n]);
+                if lays {
+                    for part in [&self.out[..], &frame_head(DATA, flags, sid, n), data] { self.laid.push(part); }
+                    self.out.clear();
+                } else { frame(&mut self.out, DATA, flags, sid, data); }
                 (s.sent, s.send, self.send, s.untold) = (s.sent + n, s.send - n as i64, self.send - n as i64, s.untold + n);
                 self.payload += n as u64;
             }
@@ -1368,7 +1473,12 @@ impl Connection {
             let Some(plain) = &mut s.plain else { break };
             let comes = plain.left().min(crate::http::PIECE) as usize;
             let straight = rest == 0 && room >= comes && (comes.is_multiple_of(whole) || comes as u64 == plain.left());
-            let n = if straight { read_frames(&mut self.out, plain, sid, whole) } else {
+            let placed = straight && lays && whole >= LAID_WHOLE;
+            let n = if placed {
+                self.laid.push(&self.out);
+                self.out.clear();
+                self.laid.read(plain, sid, whole, s.end == Some(Ended::Whole(Vec::new())))
+            } else if straight { read_frames(&mut self.out, plain, sid, whole) } else {
                 body.drain(..std::mem::take(&mut s.sent));
                 plain.read(body, comes)
             };
@@ -1379,8 +1489,10 @@ impl Connection {
             if n > 0 && plain.left() > 0 { continue }
             s.plain = None;
             if straight && n > 0 && s.end == Some(Ended::Whole(Vec::new())) {
-                let last = self.out.len() - 9 - (n - 1) % whole - 1;
-                self.out[last + 4] = END_STREAM;
+                if !placed {
+                    let last = self.out.len() - 9 - (n - 1) % whole - 1;
+                    self.out[last + 4] = END_STREAM;
+                }
                 s.closed = true;
             }
         }
@@ -1423,9 +1535,9 @@ impl Hearing {
         if c.overrun { Poll::Ready(()) } else { Poll::Pending }
     }
 
-    async fn write(&mut self, c: &mut Connection, stream: &mut Stream, buf: &mut Vec<u8>, out: &[u8], time: Option<Duration>) -> bool {
+    async fn write(&mut self, c: &mut Connection, stream: &mut Stream, buf: &mut Vec<u8>, (out, queued): (&[u8], usize), time: Option<Duration>) -> bool {
         let (ends, mut at) = (std::mem::take(&mut c.answers), 0);
-        c.unwritten = ends.len();
+        c.unwritten = ends.len() - ends.partition_point(|&end| end <= queued);
         loop {
             let done = at == out.len();
             let step = within(time, std::future::poll_fn(|cx| {
@@ -1452,7 +1564,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false };
+    let mut c = Connection { out: Vec::new(), laid: Laid::default(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: crate::clock::tick_instant(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false, paused: false, skipping: 0, received: buf.len() as u64, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false };
     if crate::http::short::over_h2(&config, addrs.0) {
         let own = &crate::http::default_server(&config, addrs.0).level;
         c.shorts = Some((own.header_buffer, own.large_header_buffers.1));
@@ -1467,6 +1579,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
         let read = if failed.is_some() { Ok(()) } else if preface { c.read(&mut buf) } else if buf.len() < PREFACE.len() { Ok(()) } else if buf.starts_with(PREFACE) { preface = true; buf.drain(..PREFACE.len()); c.read(&mut buf) } else { Err(PROTOCOL_ERROR) };
         if c.overrun { return }
         if c.flooded() {
+            c.laid.back(&mut c.out);
             frame(&mut c.out, GOAWAY, 0, 0, &[c.last_sid.to_be_bytes(), NO_ERROR.to_be_bytes()].concat());
             if write_all(&mut stream, &c.out, send).await { crate::http::close(&mut stream, None).await; }
             return;
@@ -1522,6 +1635,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
             heard = true;
         }
         if heard && c.paused { continue }
+        c.laid.ready(&stream);
         c.send_data();
         let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
         partial = started.filter(|&sid| c.dropped != Some(sid)).map(|sid| partial.filter(|p| p.0 == sid).unwrap_or((sid, Instant::now())));
@@ -1530,24 +1644,26 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, mu
         let wake = partial.map(|p| p.1 + header_timeout).into_iter().chain(bodies).chain(stalled).min();
         failed = failed.or(read.err());
         if let Some(code) = failed.filter(|_| !c.streams.values().any(|s| s.at_once)) {
+            c.laid.back(&mut c.out);
             frame(&mut c.out, GOAWAY, 0, 0, &[c.last_sid.to_be_bytes(), code.to_be_bytes()].concat());
             if !write_all(&mut stream, &c.out, send).await { return }
             return crate::http::close(&mut stream, lingers).await;
         }
         if buf.is_empty() { recycle(std::mem::take(&mut buf)); }
-        if c.goes_on && failed.is_none() && c.out.len() < 2 * WAITING {
+        if c.goes_on && failed.is_none() && c.gathered() < 2 * WAITING {
             tokio::task::yield_now().await;
             continue;
         }
-        if reads && failed.is_none() && !c.paused && (1..WAITING).contains(&c.out.len()) && let Some(n) = at_once(lend(&mut stream, &mut buf, usize::MAX)).await {
+        if reads && failed.is_none() && !c.paused && (1..WAITING).contains(&c.gathered()) && let Some(n) = at_once(lend(&mut stream, &mut buf, usize::MAX)).await {
             match n { Ok(n) if n > 0 => c.received += n as u64, _ => return }
             crate::tls::past_early(&mut addrs.3);
             continue;
         }
         reads = false;
-        let out = std::mem::take(&mut c.out);
+        let mut out = std::mem::take(&mut c.out);
+        let Some(queued) = c.laid.queue(&mut stream, &mut out) else { return };
         let mut hearing = Hearing { hears: preface && failed.is_none(), heard: false, failed: None };
-        if !out.is_empty() && !hearing.write(&mut c, &mut stream, &mut buf, &out, send).await { return }
+        if (queued > 0 || !out.is_empty()) && !hearing.write(&mut c, &mut stream, &mut buf, (&out, queued), send).await { return }
         give(out);
         c.written();
         failed = failed.or(hearing.failed);
@@ -4790,6 +4906,214 @@ mod tests {
         }
     }
 
+    thread_local! { pub(super) static LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    const ROOM: (usize, usize, usize) = (5, 16384, 17);
+
+    fn pass_laid(c: &mut Connection, room: Option<(usize, usize, usize)>, out: &mut Vec<u8>) -> Vec<Vec<u8>> {
+        c.laid.room = room;
+        c.send_data();
+        if c.laid.len == 0 { out.append(&mut c.out); return Vec::new() }
+        let rest = std::mem::take(&mut c.out);
+        c.laid.push(&rest);
+        let (len, records) = (c.laid.len, c.laid.take());
+        assert_eq!(records.len(), len.div_ceil(ROOM.1));
+        for (i, record) in records.iter().enumerate() {
+            assert!(record.len() == ROOM.0 + ROOM.1.min(len - i * ROOM.1) && record.capacity() - record.len() >= ROOM.2);
+            out.extend_from_slice(&record[ROOM.0..]);
+        }
+        records
+    }
+
+    #[test]
+    fn a_file_laid_out_in_records_gives_the_bytes_and_records_of_the_usual_way() {
+        let suite = crate::tls::provider().cipher_suites.iter().copied().find(|s| s.tls13().is_some()).unwrap();
+        let [mut new, mut old] = [(); 2].map(|()| crate::tls::tests::joined(suite, &rustls::version::TLS13));
+        for server in [&mut new.0, &mut old.0] { server.set_buffer_limit(Some(2 * WAITING + 16384)); }
+        for (pair, _) in [(&mut new, 0), (&mut old, 0)] { crate::tls::tests::over(&mut pair.0, &mut pair.1); }
+        for chunk in [511, 1024, 8192, 16384] {
+            let edges = [16384, 32768, WAITING, 2 * WAITING].into_iter().flat_map(|n| [n - 1, n, n + 1, n - 9 * n.div_ceil(chunk), n + chunk + 1]);
+            for len in edges.chain([200 << 10, 1 << 20]) {
+                let (_, _, body, path) = plain_file("laid", len);
+                let run = |room| {
+                    let file = crate::ofc::Handle::from(std::fs::File::open(&path).unwrap());
+                    let (plain, _following) = crate::stream::Plain::new(file, 0, len as u64);
+                    let (mut c, mut passes, mut laid) = (connection(), Vec::new(), Vec::new());
+                    c.send = 1 << 30;
+                    opened_with(&mut c, 1, plain, Open { send: 1 << 30, chunk, ..Open::default() });
+                    while !c.streams.is_empty() {
+                        let mut out = Vec::new();
+                        laid.push(pass_laid(&mut c, room, &mut out));
+                        passes.push(out);
+                    }
+                    (passes, laid)
+                };
+                let ((want, _), (passes, laid)) = (run(None), run(Some(ROOM)));
+                assert!(passes == want, "{chunk} {len}");
+                assert!(frames_in(&want.concat()).iter().flat_map(|f| f.3.to_vec()).eq(body), "{chunk} {len}");
+                assert!(chunk < 512 || laid[0].is_empty() == (len <= SMALL), "{chunk} {len}");
+                for (bytes, records) in want.iter().zip(laid) {
+                    if records.is_empty() { continue }
+                    assert!(new.0.write_in_place(records));
+                    assert_eq!(std::io::Write::write(&mut old.0.writer(), bytes).unwrap(), bytes.len());
+                    let got = crate::tls::tests::over(&mut new.0, &mut new.1);
+                    assert!(got.1 == *bytes && got == crate::tls::tests::over(&mut old.0, &mut old.1), "{chunk} {len}");
+                }
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn windows_resets_and_files_that_change_are_laid_out_as_the_usual_way() {
+        let mut laid = 0;
+        for chunk in [1024, 8192, 16384] {
+            for change in ["", "shorter", "empty", "longer", "reset"] {
+                for (own, all) in [1, 8193, 32769, 65537].into_iter().flat_map(|own| [(own, 1 << 20), (1 << 20, own), (own, own)]) {
+                    let mut run = |room: Option<_>| {
+                        let mut c = connection();
+                        c.send = all;
+                        c.tree.open(1, None);
+                        c.tree.open(3, Some((0, 200)));
+                        let mut kept = Vec::new();
+                        for sid in [1, 3] {
+                            let (plain, following, _, path) = plain_file(&format!("laid-same-{sid}"), 100_000);
+                            opened_with(&mut c, sid, plain, Open { send: own, chunk, ..Open::default() });
+                            kept.push((following, path));
+                        }
+                        let mut out = Vec::new();
+                        laid += pass_laid(&mut c, room, &mut out).len();
+                        let resize = |to| std::fs::File::options().write(true).open(&kept[0].1).unwrap().set_len(to).unwrap();
+                        match change {
+                            "shorter" => resize(99_999),
+                            "empty" => resize(0),
+                            "longer" => resize(150_000),
+                            "reset" => { let _ = c.read(&mut framed(RST_STREAM, 0, 1, &[0, 0, 0, 8])); }
+                            _ => {}
+                        }
+                        for _ in 0..12 {
+                            for sid in [0, 1, 3] { let _ = c.window_update(sid, 50_001); }
+                            let _ = c.read(&mut framed(PING, 0, 0, b"12345678"));
+                            laid += pass_laid(&mut c, room, &mut out).len();
+                        }
+                        let ends: Vec<_> = kept.iter().map(|(following, _)| following.sent()).collect();
+                        kept.iter().for_each(|(_, path)| std::fs::remove_file(path).unwrap());
+                        (out, c.send, c.payload, c.goes_on, ends, c.streams.iter().map(|(sid, s)| (*sid, s.send, s.fed)).collect::<Vec<_>>())
+                    };
+                    let want = run(None);
+                    assert!(run(Some(ROOM)) == want, "{chunk} {change} {own} {all}");
+                }
+            }
+        }
+        assert!(laid > 500, "{laid}");
+    }
+
+    #[test]
+    fn a_read_that_fails_leaves_the_records_as_they_were() {
+        let (_, _, _, path) = plain_file("laid-short", 20_000);
+        for before in [0, 100, 16384, 20_000] {
+            for (path, len) in [(path.clone(), 30_000), (path.clone(), 50_000), (std::env::temp_dir(), 50_000)] {
+                let file = crate::ofc::Handle::from(std::fs::File::open(&path).unwrap());
+                let (mut plain, mut following) = crate::stream::Plain::new(file, 0, len);
+                let mut laid = Laid { room: Some(ROOM), ..Laid::default() };
+                laid.push(&vec![b'x'; before]);
+                assert_eq!((laid.read(&mut plain, 7, 8192, true), plain.left(), laid.len), (0, len, before));
+                laid.push(b"after");
+                let mut out = b"rest".to_vec();
+                laid.back(&mut out);
+                assert!(out == [&vec![b'x'; before][..], b"afterrest"].concat() && laid.records.is_empty());
+                drop(plain);
+                assert!(matches!(crate::stream::block_on(following.end()), Some(Err(_))));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn files_over_tls_go_laid_out_in_records_and_arrive_as_the_usual_way() {
+        use tokio::io::AsyncReadExt;
+        let _busy = serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-h2-served-laid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..1usize << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        let at: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let run = |old: bool, protocols: &str, chunk: &str, lens: &[usize], (window, slow, change): (u32, bool, &str)| {
+            for (i, len) in lens.iter().enumerate() { std::fs::write(dir.join(format!("f{i}")), &data[..*len]).unwrap(); }
+            let text = format!("events {{ }} http {{ access_log off; server {{ listen 127.0.0.1:1; http2 on; http2_chunk_size {chunk}; root {}; }} }}", dir.display());
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
+            OLD_WAY.set(old);
+            LAID.set(0);
+            let got = crate::stream::block_on(async {
+                let (stream, mut client) = crate::tls::tests::pair_with(protocols, "").await;
+                if slow { stream.socket(|s| s.set_send_buffer_size(20_000)).unwrap().unwrap(); }
+                let task = crate::clock::spawn_local(serve(config, stream, Vec::new(), (at, at, (at, 1), None), None));
+                let mut asks = [PREFACE, &framed(SETTINGS, 0, 0, &[&[0, 4][..], &window.to_be_bytes()].concat()), &framed(WINDOW_UPDATE, 0, 0, &(1u32 << 30).to_be_bytes())].concat();
+                for i in 0..lens.len() {
+                    let block = [&[0x86, 0x82, 0x41, 1, b'h', 4, 3, b'/', b'f', b'0' + i as u8][..]].concat();
+                    asks.extend(framed(HEADERS, END_HEADERS | END_STREAM | PRIORITY_FLAG, 2 * i as u32 + 1, &[&[0, 0, 0, 0, 50 * (i as u8 + 1)][..], &block].concat()));
+                }
+                client.write_all(&asks).await.unwrap();
+                client.flush().await.unwrap();
+                if slow { tokio::time::sleep(Duration::from_millis(100)).await; }
+                let (mut buf, mut all) = (Vec::new(), vec![(Vec::new(), Vec::new(), None); lens.len()]);
+                let mut changed = false;
+                while all.iter().any(|(_, _, end)| end.is_none()) {
+                    let n = within(Some(Duration::from_secs(10)), client.read_buf(&mut buf)).await.expect("nothing comes").unwrap();
+                    assert!(n > 0, "closed");
+                    let frames = frames_in(&buf);
+                    buf.drain(..frames.iter().map(|f| 9 + f.3.len()).sum::<usize>());
+                    for (kind, flags, sid, payload) in frames {
+                        if sid == 0 { continue }
+                        let (body, sizes, end) = &mut all[sid as usize / 2];
+                        if kind == DATA { body.extend_from_slice(&payload); sizes.push(payload.len()); }
+                        if kind == RST_STREAM || flags & END_STREAM != 0 { *end = Some(kind); }
+                    }
+                    if !changed && window < 1 << 20 && all.iter().all(|(body, ..)| body.len() == window as usize) {
+                        changed = true;
+                        let file = std::fs::File::options().write(true).open(dir.join("f0")).unwrap();
+                        match change { "cut" => file.set_len(150_000).unwrap(), "grown" => file.set_len(1 << 21).unwrap(), _ => {} }
+                        if change == "reset" {
+                            client.write_all(&framed(RST_STREAM, 0, 1, &[0, 0, 0, 8])).await.unwrap();
+                            all[0].2 = Some(RST_STREAM);
+                        }
+                        for i in usize::from(change == "reset")..lens.len() { client.write_all(&framed(WINDOW_UPDATE, 0, 2 * i as u32 + 1, &(1u32 << 30).to_be_bytes())).await.unwrap(); }
+                        client.flush().await.unwrap();
+                    }
+                }
+                drop(client);
+                within(Some(Duration::from_secs(5)), task).await.unwrap().unwrap();
+                all
+            });
+            OLD_WAY.set(false);
+            (got, LAID.get())
+        };
+        let free = (1 << 30, false, "");
+        let same = |protocols: &str, chunk: &str, lens: &[usize], how: (u32, bool, &str)| {
+            let ((want, none), (got, laid)) = (run(true, protocols, chunk, lens, how), run(false, protocols, chunk, lens, how));
+            assert!(got == want, "{protocols} {chunk} {lens:?} {how:?}");
+            assert_eq!((none, laid > 0), (0, protocols == "TLSv1.3"), "{chunk} {lens:?} {how:?}");
+            got
+        };
+        for chunk in ["1k", "8k", "16k"] {
+            for len in [49_151, 65_535, 65_536, 65_537, 131_072, 200 << 10, 1 << 20] {
+                let got = same("TLSv1.3", chunk, &[len], free);
+                assert!(got[0].0 == data[..len] && got[0].2 == Some(DATA), "{chunk} {len}");
+            }
+            for how in [free, (70_000, false, ""), (1 << 30, true, "")] {
+                let got = same("TLSv1.3", chunk, &[300_000, 200_000, 100_000], how);
+                assert!(got.iter().zip([300_000, 200_000, 100_000]).all(|(g, len)| g.0 == data[..len] && g.2 == Some(DATA)), "{chunk} {how:?}");
+            }
+            for (change, end, kept) in [("cut", RST_STREAM, None), ("grown", DATA, Some(300_000)), ("reset", RST_STREAM, Some(70_000))] {
+                let got = same("TLSv1.3", chunk, &[300_000, 200_000], (70_000, false, change));
+                assert!(got[0].2 == Some(end) && got[0].0 == data[..kept.unwrap_or(got[0].0.len())] && got[0].0.len() <= 300_000, "{chunk} {change}");
+                assert!(change != "cut" || got[0].0.len() <= 150_000);
+                assert!(got[1].0 == data[..200_000] && got[1].2 == Some(DATA), "{chunk} {change}");
+            }
+        }
+        assert!(same("TLSv1.2", "8k", &[1 << 20], free)[0].0 == data);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_short_or_failed_read_into_place_leaves_the_buffer_and_tells_as_before() {
         let (_, _, _, path) = plain_file("short-read", 20_000);
@@ -5911,7 +6235,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false }
+        Connection { out: Vec::new(), laid: Laid::default(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, partial: None, last_sid: 0, table, tree: Priorities::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true, paused: false, skipping: 0, received: 0, payload: 0, untold: Vec::new(), owed: BTreeSet::new(), gathers: Vec::new(), shorts: None, budget: 0, goes_on: false, answers: Vec::new(), unwritten: 0, overrun: false }
     }
 
     fn parents(t: &Priorities, sids: &[u32]) -> Vec<Option<u32>> {
