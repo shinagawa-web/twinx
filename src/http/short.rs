@@ -629,7 +629,7 @@ impl Check {
         };
         (level.internal, level.auth_request) = (false, None);
         level.unguarded = unguarded(&level);
-        let Some(Short::Proxy(direct)) = Short::of(&level) else { return None };
+        let Some(Short::Proxy(direct)) = Short::of(&level, &at.path) else { return None };
         Some(Check { direct, first: crate::vars::bytes(&format!("{method} {to} HTTP/1.1\r\n")).to_vec(), head: method == "HEAD", room: level.proxy_buffer_size })
     }
 
