@@ -1,4 +1,4 @@
-from .shared import BACKEND, OK, STATIC, proxied
+from .shared import ANY, BACKEND, OK, STATIC, proxied
 
 ORDER = 110
 
@@ -43,6 +43,13 @@ SCENARIOS = [
                "location = /auth { internal; proxy_pass http://backend/vary; proxy_method HEAD; proxy_pass_request_body off; "
                'proxy_set_header Content-Length ""; proxy_set_header X-Original-URI $request_uri; }',
      "accepts": BACKEND, "expect": {**proxied(100), "x-checked": "Accept-Language"}},
+    {"feature": "access", "name": "proxy, auth_request, 64k chunked answer", "path": "/chunked.html",
+     "http": POOL,
+     "server": "location / { auth_request /auth; auth_request_set $checked $upstream_http_vary; "
+               "add_header X-Checked $checked; proxy_pass http://backend; } "
+               "location = /auth { internal; proxy_pass http://backend/vary; proxy_method HEAD; proxy_pass_request_body off; "
+               'proxy_set_header Content-Length ""; proxy_set_header X-Original-URI $request_uri; }',
+     "accepts": BACKEND, "expect": {"status": 200, "length": ANY, "x-checked": "Accept-Language"}, "nginx_too": {"transfer-encoding": "chunked"}},
     {"feature": "access", "name": "static 4k, auth_basic", "path": "/static/4k.bin",
      "headers": ["Authorization: Basic dXNlcjU6cGFzc3dvcmQ="],
      "server": 'satisfy any; deny all; auth_basic "closed"; auth_basic_user_file @prefix@/conf/htpasswd; '
